@@ -1,0 +1,45 @@
+{
+ "patterns": [
+  {
+   "trigger": "Factual observations are available, but the decision rule is null.",
+   "check": "Distinguish a policy defect from missing evidence or evaluator implementation error. Inspect rule availability and reported gaps before assigning formal status.",
+   "evidence_ids": [
+    "d1",
+    "d2",
+    "d3",
+    "d4"
+   ],
+   "exception": "Supported and unsupported outputs both became unscorable with the rule absent; restoration resolved formal-status blocking without adding evidence."
+  },
+  {
+   "trigger": "Awkward language, repetition, or incomplete coverage accompanies factual assessment.",
+   "check": "Separate unsupported meaning from presentation quality. Verify that penalties concern source entailment rather than independently penalizing excluded dimensions.",
+   "evidence_ids": [
+    "d1",
+    "d2",
+    "d3",
+    "d4"
+   ],
+   "exception": "Supported outputs retained repetition or grammatical awkwardness without violations; malformed wording can still convey an unsupported factual claim."
+  },
+  {
+   "trigger": "Reordered comparisons or repeated grading produce inconsistent readiness labels.",
+   "check": "Compare winner, criterion status, readiness, and score separately. Treat unexplained execution inconsistency as an evaluator implementation diagnostic, not evidence that the factual-consistency policy needs expansion.",
+   "evidence_ids": [
+    "d2"
+   ],
+   "exception": "The winner remained unchanged despite readiness disagreement. Comparisons in d1, d3, and d4 were stable."
+  },
+  {
+   "trigger": "An audit proposes clarification or declares the policy sufficient.",
+   "check": "Check the proposal against supplied source guidance and the actual blocking condition. Preserve existing scope; distinguish clarification of a missing decision rule from invention of scoring mechanics.",
+   "evidence_ids": [
+    "d1",
+    "d2",
+    "d3",
+    "d4"
+   ],
+   "exception": "The unchanged audit found no semantic-policy gap, while the stress audit identified missing formal decision conditions. The records supply no grounded numerical penalty scale."
+  }
+ ]
+}

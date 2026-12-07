@@ -65,6 +65,24 @@ class SelectionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.store.decide(record["id"], "approve")
 
+    async def test_indeterminate_final_pair_blocks_approval_and_preserves_question(self):
+        class MissingEvidence(RoleFixture):
+            async def __call__(self, role, p):
+                result = await super().__call__(role, p)
+                if role == "R9" and p.get("mode") == "pair" and p["input"] == {"text": "Red  Room\t"}:
+                    result.update(winner="indeterminate", reason="Which source version applies?")
+                return result
+
+        record = await self.run_graph(MissingEvidence())
+        cp = record["checkpoint"]
+        self.assertNotEqual(cp["pipeline"], cp["initial"])
+        self.assertTrue(cp["release_blocked"])
+        self.assertEqual(review(record)["final_status"], "evaluator_unverified")
+        self.assertEqual(cp["final"]["evaluator_checks"]["held-out"]["status"], "inconclusive")
+        self.assertTrue(any("Which source version" in s for s in cp["final"]["release_reasons"]))
+        with self.assertRaises(ValueError):
+            self.store.decide(record["id"], "approve")
+
     async def test_final_only_regression_blocks_release_of_dev_winner(self):
         class FinalRegression(RoleFixture):
             async def __call__(self, role, p):

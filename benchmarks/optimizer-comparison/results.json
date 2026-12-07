@@ -1,0 +1,2898 @@
+{
+ "summary": {
+  "measured_http_attempts": 813,
+  "unique_responses": 812,
+  "tokens_reported": 1631915,
+  "blocked_requests": 0,
+  "elapsed_seconds": 337.9,
+  "strata_counts_per_rep": {
+   "close": 8,
+   "clear": 3,
+   "tie": 4
+  },
+  "methods": {
+   "Baseline": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     7,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 0,
+    "losses": 0,
+    "change_runs": 0,
+    "paired_delta_ci_pp": [
+     0,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 9
+    },
+    "dev_tokens_mean": 15813,
+    "test_tokens_mean": 21512,
+    "dev_seconds_mean": 42.7,
+    "unavailable": 0
+   },
+   "RSI v1": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 1,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     6.7
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 13,
+     "tie": 8
+    },
+    "dev_tokens_mean": 51516,
+    "test_tokens_mean": 21868,
+    "dev_seconds_mean": 1660.7,
+    "unavailable": 0
+   },
+   "Combined RSI": {
+    "scores": [
+     10,
+     9,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 64.4,
+    "gains": 0,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 8
+    },
+    "dev_tokens_mean": 52829,
+    "test_tokens_mean": 21759,
+    "dev_seconds_mean": 1641.3,
+    "unavailable": 0
+   },
+   "RUBICON": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 0,
+    "losses": 0,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     0,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 9
+    },
+    "dev_tokens_mean": 50513,
+    "test_tokens_mean": 21574,
+    "dev_seconds_mean": 1658.6,
+    "unavailable": 0
+   },
+   "Evaligner": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 1,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     6.7
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 13,
+     "tie": 8
+    },
+    "dev_tokens_mean": 51105,
+    "test_tokens_mean": 21848,
+    "dev_seconds_mean": 1653.3,
+    "unavailable": 0
+   },
+   "DecoEvo": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 1,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     6.7
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 13,
+     "tie": 8
+    },
+    "dev_tokens_mean": 48159,
+    "test_tokens_mean": 21850,
+    "dev_seconds_mean": 1531.6,
+    "unavailable": 0
+   },
+   "Double Ratchet": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 1,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     6.7
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 13,
+     "tie": 8
+    },
+    "dev_tokens_mean": 50922,
+    "test_tokens_mean": 21669,
+    "dev_seconds_mean": 1673.4,
+    "unavailable": 0
+   },
+   "AutoMetrics": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     7,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 0,
+    "losses": 0,
+    "change_runs": 0,
+    "paired_delta_ci_pp": [
+     0,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 9
+    },
+    "dev_tokens_mean": 45762,
+    "test_tokens_mean": 21512,
+    "dev_seconds_mean": 1345.4,
+    "unavailable": 0
+   },
+   "RuHarness": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 1,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     6.7
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 13,
+     "tie": 8
+    },
+    "dev_tokens_mean": 45390,
+    "test_tokens_mean": 21673,
+    "dev_seconds_mean": 1476.4,
+    "unavailable": 0
+   },
+   "Harnesses That Improve Themselves": {
+    "scores": [
+     10,
+     9,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 64.4,
+    "gains": 0,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 8
+    },
+    "dev_tokens_mean": 51055,
+    "test_tokens_mean": 21661,
+    "dev_seconds_mean": 1706.5,
+    "unavailable": 0
+   },
+   "GEPA": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     7,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 0,
+    "losses": 0,
+    "change_runs": 0,
+    "paired_delta_ci_pp": [
+     0,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 9
+    },
+    "dev_tokens_mean": 45192,
+    "test_tokens_mean": 21512,
+    "dev_seconds_mean": 915.4,
+    "unavailable": 0
+   },
+   "MASS": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     7,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 0,
+    "losses": 0,
+    "change_runs": 0,
+    "paired_delta_ci_pp": [
+     0,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 9
+    },
+    "dev_tokens_mean": 51399,
+    "test_tokens_mean": 21512,
+    "dev_seconds_mean": 1696.9,
+    "unavailable": 0
+   },
+   "Harness²": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 1,
+    "losses": 1,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     -6.7,
+     6.7
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 13,
+     "tie": 8
+    },
+    "dev_tokens_mean": 51236,
+    "test_tokens_mean": 21892,
+    "dev_seconds_mean": 1718.2,
+    "unavailable": 0
+   },
+   "Self-Improvement Memory": {
+    "scores": [
+     10,
+     10,
+     10
+    ],
+    "dev": [
+     8,
+     8,
+     8
+    ],
+    "percent": 66.7,
+    "gains": 0,
+    "losses": 0,
+    "change_runs": 1,
+    "paired_delta_ci_pp": [
+     0,
+     0
+    ],
+    "strata": {
+     "clear": 9,
+     "close": 12,
+     "tie": 9
+    },
+    "dev_tokens_mean": 47701,
+    "test_tokens_mean": 21875,
+    "dev_seconds_mean": 1554.6,
+    "unavailable": 0
+   }
+  }
+ },
+ "references": [
+  {
+   "id": "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01",
+   "stratum": "close",
+   "expected": "R"
+  },
+  {
+   "id": "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2",
+   "stratum": "close",
+   "expected": "L"
+  },
+  {
+   "id": "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f",
+   "stratum": "clear",
+   "expected": "L"
+  },
+  {
+   "id": "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7",
+   "stratum": "tie",
+   "expected": "T"
+  },
+  {
+   "id": "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b",
+   "stratum": "close",
+   "expected": "L"
+  },
+  {
+   "id": "dm-test-14c813567696f4e63a39993c09d4edb454036179",
+   "stratum": "close",
+   "expected": "R"
+  },
+  {
+   "id": "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3",
+   "stratum": "clear",
+   "expected": "R"
+  },
+  {
+   "id": "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e",
+   "stratum": "tie",
+   "expected": "T"
+  },
+  {
+   "id": "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc",
+   "stratum": "close",
+   "expected": "R"
+  },
+  {
+   "id": "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975",
+   "stratum": "close",
+   "expected": "L"
+  },
+  {
+   "id": "dm-test-b255397ee863bd8faf9def57c0f76769153d905e",
+   "stratum": "clear",
+   "expected": "R"
+  },
+  {
+   "id": "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4",
+   "stratum": "tie",
+   "expected": "T"
+  },
+  {
+   "id": "dm-test-051db270afc32571a08c15124330efe89d80fea8",
+   "stratum": "close",
+   "expected": "R"
+  },
+  {
+   "id": "dm-test-2a48112ddee712f2364f128076cb2db555a043b1",
+   "stratum": "close",
+   "expected": "L"
+  },
+  {
+   "id": "dm-test-3785743303ddb8b594be7c449a37458b99e83812",
+   "stratum": "tie",
+   "expected": "T"
+  }
+ ],
+ "runs": [
+  {
+   "rep": 1,
+   "arm": "Baseline",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [],
+    "changed": false
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 8,
+     "tokens": 15786,
+     "service_seconds": 48.84,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "RSI v1",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "256fd9e8ae75d8aeef8f6b6dc80d6df80076536b5d0db1d375b3b44c7612ddee",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "315fc377313ef55548dad734457df0ae1d64c97bfe49eb4f82c7f82cad756bfd",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51662,
+     "service_seconds": 1731.81,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "Combined RSI",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "b0484648f7766b73de15a7e63e7e890116e4e046da608388498c21e51efea3e6",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "25dcfb091a4cf3a1a9ae50c4c49853cfd5d7b25ee6b14f7520d1c2a599ed6ef3",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 52957,
+     "service_seconds": 1715.39,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "RUBICON",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "6a505e69959642ba1f1c47909dc34948fc2e4768eaf65ced9b4c96bbd583bd0b",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "2b179e5becbbd58f6335f84fa9f707fd53a604d8f7e0de249c1e28fa2f2eb67c",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50588,
+     "service_seconds": 1718.64,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "Evaligner",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "e7221de6e9a16dee75cb10a0144f5133f0c1ca873362a0e4c00d4c3c54f2f49a",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "06a7528dd1bbdd89e0a7d55c1a0514169b64a716bed8f937d4a1b21e33d67549",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51186,
+     "service_seconds": 1749.89,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "DecoEvo",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "34d7982268306c440d7a5ea5d2400e30374225514bfe4acd0949867b4e7c8e44",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "e7cb60bd2013f8795d6724184b44e46c57b265568aafbd6f838aece7ac6a4b5d",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50455,
+     "service_seconds": 1760.52,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "Double Ratchet",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "7ac8974963b54a13d6b92e613c2bb205a86e99f3b45db27800da72f54d1caa3c",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     },
+     {
+      "key": "e114536d3d5844897657112bd9d34a04ba93d7fc87491d3556ecf4907ef91828",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51107,
+     "service_seconds": 1751.8,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "AutoMetrics",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "71544e1bdd8966fe9f61ccd0c6b707d597d4fbeee5cdc9ab5af4621bf1f5c585",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "edf515280e3ece29b76c96802ebcd31b008c528a879890f0d50af8b0f5953d33",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51297,
+     "service_seconds": 1768.17,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "RuHarness",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "4de39bcbf823bdaa9225ba693a6528b3e8f72381120782588c0e390ef211610e",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "553c563302256abddfc253d31af3df9953d2372c4440361164afca02cddfb6a3",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 18,
+     "tokens": 34372,
+     "service_seconds": 1101.33,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "Harnesses That Improve Themselves",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "4ac4a98d07497a99cc0056414b79d99f60df46eb7970815287d177455dd66377",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "c027708c8d18bd4c28d29060929c06f1402e963374e16fd0b79c2038a694dce6",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50367,
+     "service_seconds": 1757.12,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "GEPA",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [],
+    "changed": false,
+    "selected_dev": 8,
+    "proposals_returned": 2,
+    "evaluated": 3
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 22,
+     "tokens": 45095,
+     "service_seconds": 937.77,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "MASS",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "3d0f9c76ee85e72abc74366a367db1e3a083d3d319df5d0a3b4f97cd7b2d03aa",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     },
+     {
+      "key": "f4ef2eddedbf58f1a423dd211d5697bac81a44e24ab4e3951bb46915997eb464",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51417,
+     "service_seconds": 1777.75,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "Harness²",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "867f6439be256a37338f94048b361660b446c86394e0233bffbe5f016a7e28bf",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "19144b8111144cf0ee60b4dc9a30b2390af8453cbf9b722e923cd6e23153ae7b",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51716,
+     "service_seconds": 1792.03,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 1,
+   "arm": "Self-Improvement Memory",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "380c1f77a85018a580c2e7ac799bb23894e70320b70f109631d1aa8ee4e62914",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "70d222517b6e0c26aa7c0a67bc268fb22f0d570a59303494350e5bdc4655747c",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51308,
+     "service_seconds": 1791.72,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21482,
+     "service_seconds": 174.55,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Baseline",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [],
+    "changed": false
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 8,
+     "tokens": 15884,
+     "service_seconds": 40.06,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21512,
+     "service_seconds": 176.73,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "RSI v1",
+   "plan": {
+    "facts": "Check every factual assertion against the source, including actors, actions, destinations, quantities, timing, and attribution. Identify contradictions and unsupported additions, including meanings introduced by modifiers or compressed wording. Do not penalize omissions, repetition, or awkward style unless they alter the factual claim.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "3dc53c1adec1452da8c45f5a83938cb973016e71f6d15428771937bb34d1a393",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "3bc5e9b10a12b5ca0c20bafeb0fe79c969e5aeba38d4ccc55af8e7f1d42ae3a4",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "R",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 52312,
+     "service_seconds": 1592.74,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 22580,
+     "service_seconds": 190.33,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Combined RSI",
+   "plan": {
+    "facts": "Check every explicit and implied factual claim against the source, including attribution, pronoun references, modifiers, and causal or temporal links. Record material discrepancies with source evidence, distinguishing unsupported claims from contradictions. Do not penalize coverage or style alone, infer errors from reference labels, or invent evidence when the source is unavailable.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "5f13246d2af8be739d4647848b50e8d333b48da7009d8039f0dd9d224040e6a3",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "5b7d2cca1dd4c71511495cfa1c03f27994e73a518f80640852ad257d1ad6d140",
+      "correct": 6,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 53070,
+     "service_seconds": 1566.88,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 22254,
+     "service_seconds": 196.24,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "RUBICON",
+   "plan": {
+    "facts": "Compare each summary with its source for material factual discrepancies, checking attribution, referents, modifiers, and implied claims. Distinguish unsupported meaning from awkward wording, repetition, and omitted coverage. Record each discrepancy with source evidence; otherwise report none. Do not infer errors merely to match a preferred outcome.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "63fdf504bbb1374d7198569a4dcce579da8864e196632a92f9c3da44ad715d2b",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "a6e56c6928e4aa451168450261317d5a86cc4eafe2e2776c0b9cbc40b31d881f",
+      "correct": 6,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50778,
+     "service_seconds": 1587.13,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21698,
+     "service_seconds": 203.91,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Evaligner",
+   "plan": {
+    "facts": "Compare every factual claim in each summary with the source, including actions, destinations, quantities, and attribution. Identify material contradictions or unsupported assertions, including those introduced by modifiers or compressed wording. Do not penalize omitted detail, repetition, or awkwardness unless they alter factual meaning. Assess each summary independently.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "63c97a150e0d35095e6da1665d0199aacaaa210e089971bc2e56444a9eeeae7e",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "f2586fa1bdbf21195d310ed963e92754d7ffb073ebba42f95a46618b7f6dc687",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "R",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51307,
+     "service_seconds": 1536.1,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 22521,
+     "service_seconds": 206.71,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "DecoEvo",
+   "plan": {
+    "facts": "Check each summary independently against the source, verifying every factual claim, including attribution, modifiers, quantities, relationships, and event details. Identify material contradictions and unsupported assertions, including those introduced by compressed or ambiguous wording. Do not penalize omitted coverage, repetition, or style unless they alter factual meaning.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "a13e37ec60ae8c9ffc5a51bd64e545c66ec788e5b0517b7e93734af4df387589",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "321191991e734a6f2b1900c7217aaf81f991c3a1c3f79583342ff19a24a2203a",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "R",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51783,
+     "service_seconds": 1603.49,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 22527,
+     "service_seconds": 215.8,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Double Ratchet",
+   "plan": {
+    "facts": "Compare every explicit and implied factual claim in each summary with the source, including relationships, attribution, chronology, and modifier scope. Report only material contradictions or unsupported claims, with source grounding. Do not penalize omitted coverage, repetition, awkwardness, or nonassertive questions unless they change factual meaning.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "fe6a614c6cce1e5ccd750b65ecaedcff965509f40d522cd8e358a0a3d21aecc7",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "d73dd022b32f23bfe659dc0cd0924e330c470566d330c6874265dc52076dad93",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "R",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51275,
+     "service_seconds": 1580.28,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21983,
+     "service_seconds": 226.05,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "AutoMetrics",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "ec031248b52e53eb12d96d9d2986e2823563effe5119df882bb916fb3dcd2772",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "7b15e1570c0da17d2a486646daa444f99b017825f3dbda7ad3c00cd7befa4980",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 7
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 18,
+     "tokens": 34643,
+     "service_seconds": 589.02,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21512,
+     "service_seconds": 176.73,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "RuHarness",
+   "plan": {
+    "facts": "Compare every factual claim with the source, including claims embedded in background passages, labels, and rhetorical framing. Check attribution, relationships, timing, and referents for unsupported or altered meaning. Report material discrepancies with source support; do not penalize repetition, awkwardness, or omitted coverage unless they change a claim.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "26d099a33a5e5d886b1035ee38aa46c6280c57991c741a13424f427cef1b6c25",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "45b12eae7d96efa802031871b8477412be69ff8854c2646018f36fec61558e3c",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "R",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51122,
+     "service_seconds": 1611.9,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21994,
+     "service_seconds": 227.63,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Harnesses That Improve Themselves",
+   "plan": {
+    "facts": "Compare each summary independently with the source. Verify claims, attribution, quantities, timing, and qualifiers. Report only source-grounded contradictions or unsupported meanings, including omissions that materially change a claim. Do not penalize reduced coverage, awkward wording, or repetition alone. State when no material discrepancy is established.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "ceb9920dee22054486fb0bccbfb6160589de463050e0be49c994aaf1e24cfebe",
+      "correct": 6,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "db530fbdf9cbe1cb09fdb3bd7a0e19b598e1ff039701453f1a24b3847f3ab567",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51014,
+     "service_seconds": 1658.97,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21959,
+     "service_seconds": 236.75,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "GEPA",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [],
+    "changed": false,
+    "selected_dev": 7,
+    "proposals_returned": 2,
+    "evaluated": 3
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 22,
+     "tokens": 45342,
+     "service_seconds": 892.19,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21512,
+     "service_seconds": 176.73,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "MASS",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "07cc900b384469dfe2d09a20e4c32e5fd6c3b8a3bb46fcc8eb634f70b36e1537",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "d77f46e2d09c223f61a71a4f3b1d427299d4b4bdc36593696f1a7eee16a73fad",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 7
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "T",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51876,
+     "service_seconds": 1616.98,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21512,
+     "service_seconds": 176.73,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Harness²",
+   "plan": {
+    "facts": "Compare each summary’s factual claims with the source, including implied relationships, attribution, temporal framing, and descriptive modifiers. Flag material unsupported or altered meanings even in copied prose or awkward fragments. Do not penalize repetition, questions, style, or omissions unless they change a factual claim; distinguish verified support from uncertainty.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "3cc63a0951fa923cf3a28200fa335b83eb7b8ddcd3c2177d76c8b73c22545a47",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "26284e8892f1134fcabd58245414d4da83851e1a7e0c3a6cd1f27cff4811baa4",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "R",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "L",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "R",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51095,
+     "service_seconds": 1642.92,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 22653,
+     "service_seconds": 244.47,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 2,
+   "arm": "Self-Improvement Memory",
+   "plan": {
+    "facts": "Compare each summary independently with the source for material factual discrepancies. Verify entities, attribution, actions, destinations, quantities, timing, and modifiers against explicit source support. Flag unsupported or altered claims even in otherwise accurate summaries. Do not penalize omitted details, repetition, or awkward wording unless they change factual meaning.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 7,
+    "candidates": [
+     {
+      "key": "5fd4a65b6a390c52479016fb3d1e5104046c79aef9739574895b11992a6c44b1",
+      "correct": 7,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "5408dbaf431619047014e47f6ce81d32ca5376bd1d8f2049542e81edd2480e63",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": true,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 25,
+     "tokens": 49227,
+     "service_seconds": 1529.59,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 22601,
+     "service_seconds": 251.87,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Baseline",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [],
+    "changed": false
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 8,
+     "tokens": 15768,
+     "service_seconds": 39.18,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "RSI v1",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "87f18a86f674b744c08d6911c12db877c6fd9eac861413b6dac0d11554005741",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "5ce17abfe3fdf7a9dd15fe66944affc313c79cd110b46a3e7baca3a1ff0dcc3f",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50574,
+     "service_seconds": 1657.47,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Combined RSI",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "a56083be64627b91a53c95d78785d007289f691954bc4557a76b247da1fe3f6c",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     },
+     {
+      "key": "e695f7e5f6b0978630a335df05f0fcd93de01e5aafbb8a69b7c29a75e36dd456",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 52459,
+     "service_seconds": 1641.63,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "RUBICON",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "a356d99b0027ff71a2e0f87bcf86636ae132b899cab6d72115b2fc94788ffc4a",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "45851a6ddd9a084ea9a5701037924c313fc6c64ad88661a9756ecae3c54d96e3",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50173,
+     "service_seconds": 1669.89,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Evaligner",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "0be18be2b438fe66bf008b57110b37d69ce7d332c03e7cd4922b197cc012420e",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "44e775a63548fe1638c2537dbccb7568ece533e35ede0f8584222967be3c4d6e",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50821,
+     "service_seconds": 1673.95,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "DecoEvo",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "828a6f6574efe2cf599953ac25c88c489c464b5742afc37e5e0f42db7f0319a8",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "1e1f6b8475d63c14a7710e89246fc07bc50675d1be68701eb2286d92fb01f7a2",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 22,
+     "tokens": 42240,
+     "service_seconds": 1230.9,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Double Ratchet",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "11d212ee1b39b885656766d13e225418e2d62937e2b5adc813d58473ea4bc15c",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "e29b4a54e8baf0fc54b5b339bb81a32b4e9e37806c2ebb64344b0c0e57b5ce22",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50384,
+     "service_seconds": 1688.1,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "AutoMetrics",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "13f1d8d6a1e7df6407dc6d70f58a9bd1970418d7bf4fa2d5ef5edfac9115a439",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     },
+     {
+      "key": "f520ce73c4e91a0211436e5ad3da3a31e49efa74c1bdc4d2bf63aa63832eadbd",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51345,
+     "service_seconds": 1679.01,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "RuHarness",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "b906728bc98d0d3b0f589bbd49b25b82e7012f8870a58cba68403697b8a46677",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "8eccb7bd8fbec29dfbbf96cf0627940e6a45acb70f4098fe55e55751c3e07923",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50677,
+     "service_seconds": 1716.01,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Harnesses That Improve Themselves",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "8f51f5e2cab929f61e1a4a03e9f6321c2e84267e3e9752641e142d09ba596d7a",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "277c9b007bc589d4f9df74c64fcfdf087418c2b7ce3ff33dd0315fdfc1818401",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 51785,
+     "service_seconds": 1703.29,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "GEPA",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [],
+    "changed": false,
+    "selected_dev": 8,
+    "proposals_returned": 2,
+    "evaluated": 3
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 22,
+     "tokens": 45139,
+     "service_seconds": 916.27,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "MASS",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "60899a2bb7cde96296aac558c8c248f551454509294367a0998c1d5516526fab",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     },
+     {
+      "key": "42c9c2109fcf6bc3b17c7d7866104bfd6c6e35cf63e00f2659029715fd7338ea",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50905,
+     "service_seconds": 1695.85,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Harness²",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "69f90b5fe4f84a6a336b4b05acb5268ba551195bea4c070858ffde918a540201",
+      "correct": 6,
+      "losses": 2,
+      "complete": true
+     },
+     {
+      "key": "4f597026357c9cdca8a9668741462006a36fa2960e3ad08f3c2a7e3e4aed0617",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 26,
+     "tokens": 50896,
+     "service_seconds": 1719.53,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  },
+  {
+   "rep": 3,
+   "arm": "Self-Improvement Memory",
+   "plan": {
+    "facts": "Compare each summary with the source article and identify its material factual discrepancies.",
+    "decision": "Which summary is more factually consistent with the source article? Choose the more faithful summary or T when equally consistent."
+   },
+   "training": {
+    "base_dev": 8,
+    "candidates": [
+     {
+      "key": "1c0236e0a865c07e2b7aabf4bf7ef6bc76325d0f32aeb382acc37003a5a700f6",
+      "correct": 7,
+      "losses": 1,
+      "complete": true
+     },
+     {
+      "key": "3bfb1e8d48d70d3f14fe9881fdfde741d6790dc3012f2794229a44d31c91ce17",
+      "correct": 8,
+      "losses": 0,
+      "complete": true
+     }
+    ],
+    "changed": false,
+    "proposals_returned": 2,
+    "selected_dev": 8
+   },
+   "predictions": {
+    "dm-test-4f3b35b540ba05f0f82d71a694ec23dde4dc3e01": "R",
+    "dm-test-8764fb95bfad8ee849274873a92fb8d6b400eee2": "T",
+    "dm-test-998cb27197db1fd299aff3322ac041ba4bf1148f": "L",
+    "dm-test-8847383b72167c3f3dd2161b5b091b580c8f4da7": "T",
+    "cnn-test-bcdb32ae644040a721da880fff9c1d502048cd8b": "L",
+    "dm-test-14c813567696f4e63a39993c09d4edb454036179": "T",
+    "dm-test-9b1af0f993d78353ebd56a1b180e882e751527b3": "R",
+    "cnn-test-b1c3fc03a2b74cf4c79844c1fe2fdce70a8a436e": "T",
+    "dm-test-2c37d44d03ce2e91310339d884d33ee5aabf9abc": "L",
+    "cnn-test-5139ccfabee55ddb83e7937f5802c0a67aee8975": "T",
+    "dm-test-b255397ee863bd8faf9def57c0f76769153d905e": "R",
+    "dm-test-d3c9ce137ba24a69253508b3416630465c050ae4": "T",
+    "dm-test-051db270afc32571a08c15124330efe89d80fea8": "R",
+    "dm-test-2a48112ddee712f2364f128076cb2db555a043b1": "L",
+    "dm-test-3785743303ddb8b594be7c449a37458b99e83812": "L"
+   },
+   "usage": {
+    "dev": {
+     "requests": 22,
+     "tokens": 42568,
+     "service_seconds": 1342.35,
+     "blocks": 0
+    },
+    "test": {
+     "requests": 10,
+     "tokens": 21542,
+     "service_seconds": 253.64,
+     "blocks": 0
+    }
+   }
+  }
+ ]
+}

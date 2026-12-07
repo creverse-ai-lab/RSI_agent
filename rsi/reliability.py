@@ -313,8 +313,13 @@ def repeat_status(first_grade, repeat_grade):
 async def verify_pair(call, spec, case, before, after):
     """Blindly judge both orders, then map A/B back to the same two actual outputs."""
     grades = [row.get("grade", {}) for row in (before, after)]
-    if any("error" in row or grade.get("score") is None for row, grade in zip((before, after), grades)):
+    if any("error" in row or "score" not in grade for row, grade in zip((before, after), grades)):
         return {"status": "error", "reason": "Both outputs need a completed grade under the same rubric."}
+    if any(grade["score"] is None for grade in grades):
+        questions = [q for grade in grades for field in ("rubric_gaps", "evidence_gaps")
+                     for q in grade.get(field, [])]
+        return {"status": "inconclusive", "reason": " | ".join(dict.fromkeys(questions))
+                or "A single-output grade could not be determined."}
     if spec["metric"] == "exact":
         return {"status": "stable", "reason": "Exact comparison is deterministic."}
     if any("execution_error" in row for row in (before, after)):
@@ -327,11 +332,11 @@ async def verify_pair(call, spec, case, before, after):
     async def judge(a, b, a_key, b_key):
         reply = await call("R9", {"mode": "pair", "spec": semantic_spec(spec), "input": case["input"],
                                   "expected": case.get("expected"), "A": a, "B": b})
-        if (not isinstance(reply, dict) or reply.get("winner") not in ("A", "B", "tie")
+        if (not isinstance(reply, dict) or reply.get("winner") not in ("A", "B", "tie", "indeterminate")
                 or any(reply.get(key) not in READINESS for key in ("A", "B"))
                 or not isinstance(reply.get("reason"), str) or not reply["reason"].strip()):
             raise ValueError("Invalid R9 pair verdict")
-        return {"winner": {"A": a_key, "B": b_key, "tie": "tie"}[reply["winner"]],
+        return {"winner": {"A": a_key, "B": b_key, "tie": "tie", "indeterminate": "indeterminate"}[reply["winner"]],
                 a_key: reply["A"], b_key: reply["B"], "reason": reply["reason"]}
 
     forward, reverse = await asyncio.gather(judge(left, right, "before", "after"),
@@ -340,6 +345,12 @@ async def verify_pair(call, spec, case, before, after):
               for order, row in (("forward", forward), ("reverse", reverse))}
     if any("error" in row for row in orders.values()):
         return {"status": "error", "reason": "Could not complete both blind judgments.", "orders": orders}
+
+    # Earlier judges could encode missing evidence as a tie with unscorable readiness.
+    gaps = [f"{order}: {row['reason']}" for order, row in orders.items()
+            if row["winner"] == "indeterminate" or "unscorable" in (row["before"], row["after"])]
+    if gaps:
+        return {"status": "inconclusive", "reason": " | ".join(gaps), "orders": orders}
 
     delta = grades[1]["score"] - grades[0]["score"]
     scored_winner = "after" if delta > 0 else "before" if delta < 0 else "tie"

@@ -548,14 +548,17 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
             if pair.get("delta", 0) < 0 or pair.get("new_violations") or pair.get("readiness_regressed"):
                 reasons.append(f"final/{key}: 기존 기준판 대비 회귀")
         checks = {}
+        status = "rubric_unresolved" if final_gap else "evidence_unavailable" if evidence_gap else "budget_exhausted" if missing else "complete"
         if not reasons and cp["initial"] != cp["pipeline"]:
             checks = await pair_checks(call, cp["spec"], manifest["final"], initial, final)
             reasons.extend(f"final/{key}: {row['status']} / {row['reason']}"
                            for key, row in checks.items() if row["status"] != "stable")
+            if reasons:
+                status = "evaluator_unverified"
         complete = {**cp, "phase": "review", "rubric_blocked": final_gap, "release_blocked": bool(reasons),
                     "final": {"baseline": initial, "working": final, "comparison": review,
                               "release_reasons": reasons, "evaluator_checks": checks,
-                              "status": "rubric_unresolved" if final_gap else "evidence_unavailable" if evidence_gap else "budget_exhausted" if missing else "complete"}}
+                              "status": status}}
         return commit(complete, "freeze_pool")
 
     async def freeze_pool(state):

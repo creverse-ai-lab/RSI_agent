@@ -56,6 +56,35 @@ class ReliabilityTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("error", result["orders"]["reverse"])
                 self.assertEqual(result["orders"]["forward"]["winner"], "after")
 
+    async def test_supported_tie_requires_equal_scores_and_both_orders(self):
+        tie = {"winner": "tie", "A": "edit", "B": "edit", "reason": "Same material omission."}
+        result = await verify_pair(AsyncMock(return_value=tie), self.spec, self.case,
+                                   run("first", 0.7, "edit"), run("second", 0.7, "edit"))
+        self.assertEqual(result["status"], "stable")
+        self.assertEqual((await self.verify(AsyncMock(return_value=tie)))["status"], "unstable")
+
+    async def test_one_undecidable_order_holds_even_at_equal_scores(self):
+        tie = {"winner": "tie", "A": "edit", "B": "edit", "reason": "Same material omission."}
+        for gap in ({**tie, "winner": "indeterminate"}, {**tie, "A": "unscorable"}):
+            with self.subTest(gap=gap):
+                call = AsyncMock(side_effect=[tie, {**gap, "reason": "Which deadline applies?"}])
+                result = await verify_pair(call, self.spec, self.case,
+                                           run("first", 0.7, "edit"), run("second", 0.7, "edit"))
+                self.assertEqual(result["status"], "inconclusive")
+                self.assertIn("reverse: Which deadline applies?", result["reason"])
+                self.assertEqual(result["orders"]["forward"]["winner"], "tie")
+
+    async def test_single_grade_gap_carries_the_question_without_pair_calls(self):
+        call = AsyncMock()
+        known = run("first", 0.7, "edit")
+        unknown = run("second", None, "unscorable")
+        unknown["grade"]["evidence_gaps"] = ["Which version is current?"]
+        result = await verify_pair(call, self.spec, self.case, known, unknown)
+        self.assertEqual(result, {"status": "inconclusive", "reason": "Which version is current?"})
+        missing = await verify_pair(call, self.spec, self.case, known, {"output": "second"})
+        self.assertEqual(missing["status"], "error")
+        call.assert_not_awaited()
+
     async def test_deterministic_and_identical_outputs_avoid_pair_calls(self):
         call = AsyncMock()
         before = run("same", 0.7, "edit")

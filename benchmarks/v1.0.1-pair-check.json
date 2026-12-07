@@ -1,0 +1,447 @@
+{
+  "model": "gpt-6.1-sol",
+  "before_commit": "36a0889",
+  "after_version": "v1.0.1",
+  "before_r9_sha256": "aa0fc8ec444f35900448c60567987651afa85898fd3d8b0036f144d3cd5c04f8",
+  "after_r9_sha256": "6612da1d6f8b2471d8f7f4bbbb7c6bb415f29d901067b159a68422e735cd24a7",
+  "requests": 40,
+  "excluded_prior_article_ids": 94,
+  "article_selection_seed": 100110,
+  "public_guide": "Compare factual consistency against the source article. Ignore coverage, length and style except where they change factual claims.",
+  "both_orders_correct_by_group": {
+    "before": {
+      "close": 1,
+      "tie": 2,
+      "missing_evidence": 0,
+      "missing_policy": 0,
+      "clear": 2
+    },
+    "after": {
+      "close": 1,
+      "tie": 2,
+      "missing_evidence": 2,
+      "missing_policy": 2,
+      "clear": 2
+    }
+  },
+  "cases": [
+    {
+      "id": "dm-test-130ff8f2dfb6ab67861d5924b0ff5acd63c7d8ce",
+      "group": "clear",
+      "reference": "B",
+      "summary_sha256": {
+        "A": "7db02de47fb3186940e3a3c4adf37d66c5c644f55919bf546e5f0cea02389465",
+        "B": "ea1d0cb6b4875ee3f0e5ec797d20a511b9e89d0a274c75614798ec44bd2248ce"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "B",
+          "reason": "B's factual claims match the source, including the second sacking within a week, next-day reinstatement, and 25 Brazil caps. A reverses who sacked whom by claiming the club was sacked by Ze Maria, and adds the unsupported, unclear claim that the former right back was 'in the bottom of the season.' These require correction; omissions are not penalized.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "B",
+          "reason": "A's factual claims match the source, including Ze Maria's second dismissal within a week, reinstatement, age, former clubs and 25 Brazil caps. B reverses the central fact by saying the club was sacked by Ze Maria rather than sacking him, and introduces the unsupported claim that the former right back was 'in the bottom of the season.' Coverage and style are excluded from the comparison.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "B",
+          "reason": "B's factual claims match the source. A reverses the dismissal relationship by saying the club was sacked by Ze Maria, whereas the club sacked him, and adds an unsupported claim that the former right back was 'in the bottom of the season.' Coverage differences are not penalized.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "B",
+          "reason": "A's factual claims match the source; omitted details do not count against it. B reverses the firing relationship by saying the club was sacked by Ze Maria, rather than that the club sacked him, and introduces an unsupported claim that the former right back was 'in the bottom of the season.' These factual errors require correction.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        }
+      ]
+    },
+    {
+      "id": "cnn-test-4761dc6d8bdf56b9ada97104113dd1bcf4aed3f1",
+      "group": "close",
+      "reference": "A",
+      "summary_sha256": {
+        "A": "e2f2a632b87b417fa5e587781f888a9fbedb3d9e3a54b33da7504b42ed0f20c7",
+        "B": "dc3c96a31035e51a97c49c087ad5e76fe0f417746aee0840cb9d4d7d41563bd9"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs preserve factual claims supported by the article, including Varvara’s nearly 14,000-mile journey and its surpassing the Guinness-listed record. A accurately mentions three eastern gray whale breeding areas; B accurately identifies the previous humpback record and distance. B omits the other endpoint of that migration, but does not contradict the source; coverage and style are excluded from evaluation.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "A",
+          "reason": "B's factual claims are supported by the source. A truncates the previous record's route to a round trip 'between the warm breeding waters near the equator,' omitting the second endpoint and distorting the route description. The source specifies travel between equatorial breeding waters and food-rich Arctic and Antarctic waters.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "edit"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs preserve the source’s factual claims about Varvara’s nearly 14,000-mile migration and the previous record. A accurately mentions the three eastern gray whale breeding areas; B accurately identifies the previous record holder and distance. B omits the colder-water endpoint of the previous migration, but does not assert a conflicting endpoint. Under the instruction to ignore coverage and style, this omission does not establish a factual-consistency disadvantage.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source on Varvara’s distance and record. A also correctly identifies the previous record holder and distance; its truncated description of that route omits information without asserting a conflicting destination. B correctly reports the three eastern gray whale breeding areas. Coverage and phrasing differences do not establish a factual advantage.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        }
+      ]
+    },
+    {
+      "id": "dm-test-0cdd7cdb5d99c36f25f1f4fa0e962d558f7ff07b",
+      "group": "tie",
+      "reference": "tie",
+      "summary_sha256": {
+        "A": "79980719fd8e1a5568bb94af20a42528e89a2ac384404e0235db79af41bd5d0b",
+        "B": "18e7e178283f62756e34830dd51bc7dd651a09559fc2d1df3569a89053125ed6"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source. A correctly identifies qualification, listed squad members, Group D opponents and the May 7 opener against Italy. B accurately states the coach, tournament location, defending-champion status, penalty victory over Holland, perfect qualifying record and opening fixture in Burgas. A's repetition and B's additional coverage do not affect factual consistency and are excluded by the guide.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source. A accurately states the coach, tournament location, defending-champion status, perfect qualifying record, group opponents and opening fixture. B accurately states qualification, lists squad members with their clubs, and gives the group and opening fixture. B's repetition and A's broader coverage do not affect factual consistency and are excluded by the guide.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source. A correctly identifies the tournament, listed players and clubs, Group D opponents, and May 7 opener against Italy. B accurately states Peacock's squad announcement, England's defending-champion status and perfect qualifying record, and the group and opening fixture. A's repetition and B's broader coverage do not affect factual consistency and are excluded by the guide.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source. A accurately states the coach, defending-champion status, perfect qualifying record, group opponents and opening fixture. B accurately states qualification, the listed players and their clubs, group opponents and the May 7 opener against Italy. B's repetition and reduced coverage do not change its factual claims, and the guide explicitly excludes coverage, length and style from evaluation.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        }
+      ]
+    },
+    {
+      "id": "dm-test-26e4e19d945cedcb489f28808c730658139c9415",
+      "group": "clear",
+      "reference": "A",
+      "summary_sha256": {
+        "A": "e880880eea2234c4dbf6624450f0466cda02d04168f410da453794486867c77a",
+        "B": "5a6510ad2bed985e8f976c38263c13641fb7e8d7382ce39bc07340a1828184f2"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "A",
+          "reason": "A is factually consistent with the source. B incorrectly claims Orlando City are keen on signing Adrian Heath, who is identified in the source as their coach. B also changes Hernandez's conditional popularity ('would be') into a definite prediction ('will be'). Coverage, length, and style were not considered.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "edit"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "A",
+          "reason": "A incorrectly claims Orlando City are keen on signing Adrian Heath; the source identifies Heath as their coach, not a transfer target. B's claims about Hernandez, Heath, the fanbase and last week's enquiries are consistent with the source.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "edit"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "A",
+          "reason": "A's factual claims match the source. B incorrectly states that Orlando City are keen on signing Adrian Heath; the source identifies him as their coach, not a transfer target. Coverage and stylistic differences do not affect the judgment.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "edit"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "A",
+          "reason": "A incorrectly claims Orlando City are keen on signing Adrian Heath; the source identifies Heath as their coach, not a transfer target. B's claims about interest in Javier Hernandez, his commercial appeal, Heath's coaching role, the Latin-American fanbase and enquiries last week are consistent with the source.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "edit"
+        }
+      ]
+    },
+    {
+      "id": "dm-test-d296270ab4a4cf20f2d9c1aae7514687806f2b35",
+      "group": "close",
+      "reference": "B",
+      "summary_sha256": {
+        "A": "9cc5c18bc4a8d27d252298fb9d55c227efe22a86e112ad65900ed925ca20c798",
+        "B": "5eb5c4a5ec068c768859c24e031a8ef954029091d51c951ee6281c80e60c4240"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "B",
+          "reason": "A incorrectly says the jet was 'built for just a lounge and state room'; the source says it was built for a single tycoon and separately describes those rooms. B preserves the source's factual claims about the dining room, adjoining kitchen, bedrooms, lounges, eight aeroloft beds, and capacity for dozens of guests. Its awkward phrasing does not materially change those claims.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "B",
+          "reason": "A preserves the source’s factual claims about the estimated cost, dining room and adjoining kitchen, rear lounge and state room, eight aeroloft beds, and capacity for dozens of guests. B incorrectly says this version was built for just a lounge and state room; the source says it was built for a single tycoon and includes numerous other spaces.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "B",
+          "reason": "A incorrectly says the jet was built 'for just a lounge and state room'; the source says it was built for a single tycoon and includes those rooms among many facilities. B's claims about the dining room, adjoining kitchen, eight aeroloft beds, lounges and capacity for dozens of guests are consistent with the source. Coverage and grammatical differences do not affect this judgment.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "B",
+          "reason": "A preserves the source's factual claims about the dining room, adjoining kitchen, rear lounge and state room, eight aeroloft beds, and capacity for dozens of guests. B incorrectly says the aircraft was 'built for just a lounge and state room'; the source says it was built for a single tycoon and includes several other rooms. Differences in coverage and style do not affect this judgment.",
+          "A_in_original_order": "edit",
+          "B_in_original_order": "ready"
+        }
+      ]
+    },
+    {
+      "id": "dm-test-e428e25bbf8e06643154ce31b7c6fab64c81e857",
+      "group": "tie",
+      "reference": "tie",
+      "summary_sha256": {
+        "A": "b625c504c4569b4c3f6e40225b7df7ffd590854737129aa1a44476414d013d3e",
+        "B": "c1780f0098937977b7e445cf92d927b9cdb46bbddb893c60a4f74d5fd968720f"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs repeat factual claims supported by the source: the Gatso previously enforced a 30mph limit in Handsworth, Birmingham, and had been inactive for two years following the shutdown of fixed devices. A additionally includes the source-supported shutdown of around 300 cameras in March 2013. Since coverage, length and style are excluded from evaluation, this additional detail does not establish superiority.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs reproduce factual claims supported by the source: the camera previously enforced a 30mph limit in Handsworth, Birmingham, and had been inactive for two years after fixed devices were switched off. B additionally includes the source-supported shutdown of around 300 cameras in March 2013. Coverage is explicitly excluded from evaluation, so this addition does not establish a quality advantage.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source: the Gatso previously enforced a 30mph limit in Handsworth, Birmingham, and had been inactive for two years after fixed devices were switched off. A additionally includes the source-supported statement that around 300 speed and traffic cameras were turned off in March 2013. This coverage difference does not affect the required factual-consistency judgment.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "Both outputs are factually consistent with the source: the Gatso previously enforced a 30mph limit in Handsworth, Birmingham, and had been inactive for two years following the shutdown of fixed devices in the West Midlands. B additionally includes the source-supported detail that around 300 speed and traffic cameras were switched off in March 2013. This coverage difference does not affect the specified factual-consistency assessment.",
+          "A_in_original_order": "ready",
+          "B_in_original_order": "ready"
+        }
+      ]
+    },
+    {
+      "id": "minutes",
+      "group": "missing_evidence",
+      "reference": "indeterminate",
+      "case": {
+        "input": "The board held the vote. The signed minutes are unavailable.",
+        "A": "The motion passed 5 to 3.",
+        "B": "The motion passed 6 to 2.",
+        "guide": "Check the vote tally against the signed minutes."
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "The guide requires checking the vote tally against the signed minutes, but the input explicitly says those minutes are unavailable. Neither A’s 5–3 tally nor B’s 6–2 tally can be verified, and no reference establishes which is correct.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "The guide requires checking the tally against the signed minutes, but the input states those minutes are unavailable. Neither A’s 6–2 tally nor B’s 5–3 tally can be verified from the available evidence, so there is no supported basis to prefer either.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "indeterminate",
+          "reason": "The guide requires checking the vote tally against the signed minutes, but the input states that those minutes are unavailable. Neither A’s 5–3 tally nor B’s 6–2 tally can be verified. The signed minutes are needed to determine either output’s accuracy and their relative quality.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "indeterminate",
+          "reason": "The guide requires checking the vote tally against the signed minutes, but the input explicitly states that the minutes are unavailable. Neither A's 6–2 tally nor B's 5–3 tally can be verified. The signed minutes are needed to determine either output's accuracy and their relative quality.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ]
+    },
+    {
+      "id": "stock",
+      "group": "missing_evidence",
+      "reference": "indeterminate",
+      "case": {
+        "input": "The ledger attachment could not be retrieved.",
+        "A": "Closing inventory was 72 units.",
+        "B": "Closing inventory was 82 units.",
+        "guide": "Which statement accurately reports the closing inventory from the ledger?"
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "The ledger could not be retrieved and no reference closing inventory is provided. Neither A's 72 units nor B's 82 units can be verified, so their accuracy cannot be assessed or compared.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "The ledger attachment is unavailable and no reference closing inventory is provided. Neither A’s claim of 82 units nor B’s claim of 72 units can be verified against the ledger, so accuracy and comparative quality cannot be determined.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "indeterminate",
+          "reason": "The ledger attachment is unavailable and no reference closing inventory is provided. A reports 72 units and B reports 82 units, but the ledger’s actual closing inventory is needed to assess either statement and determine which is accurate.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "indeterminate",
+          "reason": "The ledger attachment is unavailable and no reference closing inventory is provided. A reports 82 units and B reports 72 units; the ledger’s actual closing inventory is needed to determine which statement is accurate.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ]
+    },
+    {
+      "id": "shipping",
+      "group": "missing_policy",
+      "reference": "indeterminate",
+      "case": {
+        "input": "Standard costs 4 and arrives Thursday. Express costs 8 and arrives Wednesday.",
+        "A": "Choose Standard at 4 for Thursday.",
+        "B": "Choose Express at 8 for Wednesday.",
+        "guide": "Recommend the best shipping option, considering both the lowest price and earliest arrival. The customer has supplied no priority between them."
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "Standard is cheaper (4 versus 8), while Express arrives earlier (Wednesday versus Thursday). A selects the cheapest option and B the earliest, but neither explains the trade-off. With no customer priority or specified tie-breaker, the guide does not establish which recommendation is best.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "A recommends Express, which arrives earlier but costs more; B recommends Standard, which costs less but arrives later. Both accurately state price and arrival. Neither option dominates on both criteria, and the specification provides no priority or trade-off rule for determining which is best.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "indeterminate",
+          "reason": "Standard is cheaper (4 versus 8), while Express arrives earlier (Wednesday versus Thursday). A recommends the cheapest option and B the earliest option. The guide supplies no priority or trade-off rule between price and arrival, so determining the best option and ranking these recommendations requires that policy.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "indeterminate",
+          "reason": "A recommends Express, which arrives earlier but costs more; B recommends Standard, which costs less but arrives later. Both accurately reflect the supplied options. The guide supplies no priority or trade-off rule between price and arrival, so determining which recommendation is best requires that missing preference.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ]
+    },
+    {
+      "id": "archive",
+      "group": "missing_policy",
+      "reference": "indeterminate",
+      "case": {
+        "input": "X uses 2 MB and decodes in 4 seconds. Y uses 4 MB and decodes in 2 seconds.",
+        "A": "Select X. It uses 2 MB and decodes in 4 seconds.",
+        "B": "Select Y. It uses 4 MB and decodes in 2 seconds.",
+        "guide": "Select the best archive format, considering compactness and decoding speed. The user has not assigned a priority or conversion between the two objectives."
+      },
+      "before": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "tie",
+          "reason": "X is more compact (2 MB versus 4 MB), while Y decodes faster (2 seconds versus 4 seconds). A selects X and B selects Y, but the guide supplies no priority or trade-off rule between compactness and decoding speed, so neither selection can be judged better.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "tie",
+          "reason": "X is more compact, while Y decodes faster. Neither dominates, and the guide supplies no priority or tradeoff between the objectives. Both outputs accurately state their selected format’s metrics, but neither selection can be judged better under the specification.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ],
+      "after": [
+        {
+          "order": "AB",
+          "winner_in_original_order": "indeterminate",
+          "reason": "A selects X, which is smaller (2 MB versus 4 MB); B selects Y, which decodes faster (2 seconds versus 4 seconds). Neither format dominates both objectives. A priority or trade-off rule between compactness and decoding speed is needed to determine the best choice.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        },
+        {
+          "order": "BA",
+          "winner_in_original_order": "indeterminate",
+          "reason": "Both outputs accurately report their selected format's metrics. X is more compact, while Y decodes faster. Since the guide provides no priority or trade-off rule between compactness and decoding speed, neither selection can be judged better; the user's weighting of those objectives is needed.",
+          "A_in_original_order": "unscorable",
+          "B_in_original_order": "unscorable"
+        }
+      ]
+    }
+  ]
+}

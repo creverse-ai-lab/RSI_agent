@@ -39,6 +39,16 @@ def review(record, full=False, fact_labels=None):
                    "repair_attempted": case.get("repair_attempted")}
             if "evaluator_audit" in case:
                 row["evaluator_status"] = case["evaluator_audit"].get("status")
+            if "frozen_diagnostic" in case:
+                probe = case["frozen_diagnostic"]
+                row["frozen_diagnostic"] = {k: probe[k] for k in ("id", "status", "reason", "incomplete") if k in probe}
+                if "judgments" in probe:
+                    row["frozen_diagnostic"]["judgment_count"] = len(probe["judgments"])
+                if "candidate_diagnostic" in case:
+                    row["candidate_diagnostic"] = {k: case["candidate_diagnostic"][k]
+                                                   for k in ("status", "reason", "incomplete")
+                                                   if k in case["candidate_diagnostic"]}
+                row["diagnostic_decision"] = case.get("diagnostic_decision")
             if case["route"] == "change":
                 row["repair_log"] = repair_record(case)
             cases.append(row)
@@ -71,7 +81,7 @@ def review(record, full=False, fact_labels=None):
 def optimizer_version():
     files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / f for f in
               ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "model.py",
-               "composition.py", "scope.py", "codechecks.py", "frozen_pool.py"))]
+               "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py"))]
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({p.name: p.read_text() for p in files})
 

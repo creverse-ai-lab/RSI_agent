@@ -15,7 +15,7 @@ from .reliability import semantic_spec
 
 MODEL = "gpt-6.1-sol"
 PROMPT_DIR = Path(__file__).parent / "prompts"
-ROLES = frozenset(["TASK", "CONTROL", "R7_compose", "R9_reference"] + [f"R{i}" for i in range(1, 11)])
+ROLES = frozenset(["TASK", "CONTROL", "R7_compose", "R9_reference", "DIAGNOSTIC_JUDGE"] + [f"R{i}" for i in range(1, 11)])
 
 
 class BudgetExceeded(RuntimeError):

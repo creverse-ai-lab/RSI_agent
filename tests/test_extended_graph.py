@@ -3,7 +3,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
+from rsi.__main__ import review
 from rsi.composition import merge_repairs
 from rsi.store import Store
 from .test_workflow import RoleFixture
@@ -102,6 +104,56 @@ class ExtendedGraphTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["route"] for r in cp["rounds"][1]["cases"]], ["scope_hold", "keep"])
         self.assertIsNone(cp["rounds"][1]["selected"])
         self.assertIsNone(cp["final"]["comparison"])
+
+    async def test_same_scope_hold_only_probes_frozen_output_and_remains_blocked(self):
+        criteria = {"boundaries": "양쪽 공백만 제거", "inner": "내부 공백과 대소문자는 보존한다."}
+        self.m.update(metric="semantic", diagnostic_criteria=criteria, frozen_diagnostic={
+            "kind": "choice_context", "id": "boundary-test", "description": "Inspect a boundary discrepancy.",
+            "text_field": "text", "options_field": "choices", "answer_field": "answer", "marker": "____",
+            "radius": 1, "repair_step": "draft", "repair_hint": "compare boundaries", "depends_on": ["boundaries"]})
+        for case in self.m["dev"]:
+            case["scope"] = "text"
+        question = "How should inner whitespace be handled?"
+
+        class Held(RoleFixture):
+            async def __call__(self, role, p):
+                if role == "R10":
+                    self.calls.append((role, p))
+                    return {"reason": "Clarify inner rules", "proposals": [], "unresolved": [
+                        {"question": question, "case_ids": ["already-clean"],
+                         "affected_criteria": ["inner"], "criterion_sources": {"inner": criteria["inner"]},
+                         "criterion_reason": "Boundary inspection does not inspect interior text."}]}
+                reply = await super().__call__(role, p)
+                if role == "R9" and "output" in p and p["input"] == {"text": "A  B"}:
+                    reply.update(score=None, readiness="unscorable", rubric_gaps=[question])
+                return reply
+
+        call = Held()
+        observation = {"case_id": "leading", "route": "diagnostic", "items": [], "reason": "Boundary inspected."}
+        with patch("rsi.workflow.diagnose_frozen_hold", new=AsyncMock(return_value=observation)) as probe:
+            await self.prepare(call, 3).ainvoke({"checkpoint": {}})
+        cp = self.saved()
+        first, second = cp["rounds"]
+        self.assertIsNone(cp["runs"]["already-clean"]["grade"]["score"])
+        self.assertTrue(cp["release_blocked"])
+        self.assertEqual(cp["final"]["status"], "rubric_unresolved")
+        self.assertIsNone(cp["final"]["comparison"])
+        self.assertEqual(first["rubric_audit"]["unresolved"][0]["dependent_experiments"], [])
+        self.assertEqual(second["rubric_audit"], first["rubric_audit"])
+        self.assertIsNone(second["selected"])
+        self.assertEqual(second["candidates"], {})
+        summary = review(self.store.get(self.key))
+        self.assertEqual(summary["rounds"][-1]["comparisons"], {})
+        self.assertIsNone(summary["recommended"])
+        self.assertEqual([case["route"] for case in second["cases"]], ["diagnostic", "scope_hold"])
+        probe.assert_awaited_once()
+        _, _, case, pipeline, frozen, saved_case = probe.await_args.args
+        self.assertEqual(case["id"], "leading")
+        self.assertEqual(pipeline, cp["initial"])
+        self.assertEqual(frozen, cp["initial_dev"]["leading"])
+        self.assertEqual(saved_case, first["cases"][0])
+        with self.assertRaises(ValueError):
+            self.store.decide(self.key, "approve")
 
     async def test_failed_independent_control_keeps_dev_winner_out_of_release(self):
         self.m["frozen_controls"] = [{"id": "control", "input": {"text": " independent "},

@@ -5,6 +5,7 @@ import json
 import re
 from copy import deepcopy
 
+from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, run_frozen_diagnostic
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, validate_pipeline
 from .reliability import grade_error, grade_output, readiness, repeat_status, same_output, semantic_spec
@@ -349,7 +350,7 @@ async def verify_item(call, spec, case, base, baseline_run, item, visible_litera
         validity["reference_grounding"] = {"reference": reference}
     toolbh = features.get("toolbh")
     if toolbh:
-        operational["inspect_prerequisites"] = True
+        operational.update(inspect_prerequisites=True, allowed_operation_ids=sorted(OPS))
     valid, feasible = await asyncio.gather(
         verdict(call, "R4", validity, {"confirmed", "rejected", "unknown"},
                 (lambda data: atomic_claims(data, baseline_run["output"], reference)) if refcheck else None),
@@ -465,7 +466,7 @@ def splice_pipeline(pipeline, edits):
 
 def single_experiment(route, items):
     if not isinstance(route, dict) or route.get("route") not in {
-        "change", "observe", "evaluator", "rubric_gap", "defer", "keep"
+        "change", "diagnostic", "observe", "evaluator", "rubric_gap", "defer", "keep"
     }:
         raise ValueError("Unknown experiment route")
     for key in ("reason", "hypothesis", "falsifier"):
@@ -575,7 +576,9 @@ def repair_record(case):
               "reason": case.get("reason"), "side_effects": case.get("side_effects", []), "changes": changes}
     if experiment.get("deferred_reasons"):
         record["deferred_reasons"] = experiment["deferred_reasons"]
-    for key in ("repair_stage", "probe_mode", "before_output", "probe_error", "preservation_checks"):
+    for key in ("repair_stage", "probe_mode", "before_output", "probe_error", "preservation_checks",
+                "diagnostic_decision", "diagnostic_match", "frozen_diagnostic", "candidate_diagnostic", "trial_feasibility",
+                "intervention_check", "incomplete", "marker_move"):
         if key in case:
             record[key] = case[key]
     if "output" in case.get("probe", {}):
@@ -756,6 +759,206 @@ async def evaluator_audit(call, spec, case, baseline_run):
         return {**audit, **grade_error(error), "status": "error", "reason": f"Frozen-output regrade incomplete: {error}"}
 
 
+async def route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable):
+    items = result["items"]
+    route = await call("R6", routing)
+    selected = single_experiment(route, items)
+    config = spec.get("frozen_diagnostic")
+    pending = []
+    match = None
+    if route["route"] == "diagnostic":
+        if len(selected) != 1 or selected[0]["validity"]["status"] != "confirmed":
+            raise ValueError("A frozen diagnostic needs exactly one confirmed item")
+        config = diagnostic_for(spec, selected[0], route.get("criterion_id"))
+        if config is None:
+            raise ValueError("No applicable diagnostic criterion for this item")
+        pending = selected
+        match = {"item_id": selected[0]["id"], "reason": route["reason"]}
+    elif config and route["route"] == "change":
+        # Ask whether the intended change addresses the configured diagnostic, not merely the same step.
+        pending = [i for i in selected if i["step"] == config["repair_step"]]
+    elif config and route["route"] in ("observe", "defer"):
+        pending = [i for i in items if i["step"] == config["repair_step"] and i["validity"]["status"] == "confirmed"
+                   and i["feasibility"]["status"] != "possible"]
+
+    checked_config = None
+    if pending:
+        diagnostic = await diagnose_frozen_hold(call, spec, case, base, baseline_run, {"items": pending},
+                                                config=config, match=match)
+        if "diagnostic_match" in diagnostic:
+            result["diagnostic_match"] = diagnostic["diagnostic_match"]
+        if diagnostic.get("incomplete") or diagnostic["route"] == "diagnostic" or match is not None:
+            result.update({k: v for k, v in diagnostic.items() if k != "items"})
+            if route["route"] != "change":
+                await apply_diagnostic_repair(call, spec, case, base, baseline_run, result, run_pipeline, history)
+                return
+            if result["diagnostic_decision"] != "test_repair":
+                return
+            # Keep R6's entire, already-feasible edit contract, selected IDs and protected paths.
+            checked_config = config
+            route = {**route, "diagnostic_evidence": result["frozen_diagnostic"]}
+    if (not config and route["route"] == "keep" and route.get("deferred_reasons")
+            and (actionable or readiness(baseline_run["grade"]) != "ready")):
+        # Older router responses used keep for both clean cases and deferred repairs.
+        route = {**route, "route": "defer", "ids": []}
+        selected = []
+    result.update(route=route["route"], reason=route["reason"], experiment=route)
+    deferred = route.get("deferred_reasons", {})
+    if not isinstance(deferred, dict):
+        raise ValueError("deferred_reasons must map checklist IDs to reasons")
+    selected_ids = {item["id"] for item in selected}
+    for item in items:
+        if item["validity"]["status"] == "confirmed" and item["feasibility"]["status"] == "possible":
+            if item["id"] in selected_ids:
+                item["reason"] = f"{route['route']} experiment: {route['reason']}"
+            else:
+                reason = deferred.get(item["id"])
+                if not isinstance(reason, str) or not reason.strip():
+                    reason = "Not selected; R6 supplied no item-specific reason"
+                    result.setdefault("diagnostic_gaps", []).append({"id": item["id"], "reason": reason})
+                item["reason"] = reason
+    if route["route"] == "change":
+        # A new experiment must authorize its edit surface before R7 sees it.
+        # Older stored experiments can still be inspected/replayed independently.
+        for key in ("expected_behavior", "risk"):
+            required_text(route, key)
+        if "component_roles" not in route or "preserve" not in route:
+            raise ValueError("Change requires explicit component roles and preservation checks")
+        await change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history)
+        if checked_config:
+            await verify_diagnostic_candidate(call, checked_config, case, baseline_run, result)
+    elif route["route"] == "observe":
+        replay = await run_pipeline(base, case["input"])
+        result["observation"] = {"trace": replay["trace"], "output": replay["output"],
+                                 "output_changed": replay["output"] != baseline_run["output"]}
+    elif route["route"] == "evaluator":
+        report = await evaluator_audit(call, spec, case, baseline_run)
+        result["evaluator_audit"] = report
+        if report["status"] == "error":
+            result.update(incomplete=True, reason=report["reason"])
+    elif route["route"] == "rubric_gap":
+        if spec["metric"] == "exact":
+            raise ValueError("A fixed exact-match metric has no model-defined rubric to amend")
+        result["rubric_question"] = route["rubric_question"]
+
+
+async def diagnose_frozen_hold(call, spec, case, base, baseline_run, previous_case, *, config=None, match=None):
+    """Investigate a confirmed symptom on the saved output without authorizing a patch."""
+    # Hold continuations must use the project's configured, dependency-checked experiment.
+    if config is None:
+        config = spec["frozen_diagnostic"]
+    # A historical checklist may also include attempted edits and audits. Start a fresh experiment.
+    items = [{k: deepcopy(v) for k, v in item.items()
+              if k in ("id", "step", "claim", "evidence", "alternative", "need", "runtime_excerpt",
+                       "validity", "feasibility")}
+             for item in previous_case.get("items", [])]
+    for item in items:
+        item.update(status="deferred", repair_attempted=False)
+    row = {"case_id": case["id"], "items": items, "route": "defer", "candidate": None,
+           "repair_attempted": False, "repair_outcome": "unattempted",
+           "diagnostic_decision": "inconclusive", "reason": "No matching confirmed item."}
+    matches = {i["id"]: i for i in items if i["step"] == config["repair_step"]
+               and i["validity"]["status"] == "confirmed"}
+    if not matches or config["repair_step"] not in {s["id"] for s in base["steps"]}:
+        return row
+    needed = diagnostic_min_calls(config)
+    remaining = getattr(call, "remaining", None)
+    if match is None:
+        if isinstance(remaining, int) and remaining < 1:
+            return {**row, "reason": "Insufficient budget to match the frozen diagnostic.", "incomplete": True}
+        match = await call("R6", {"mode": "match_frozen_diagnostic", "description": config["description"],
+                                  "items": [{k: i[k] for k in ("id", "claim", "evidence")} for i in matches.values()]})
+        if isinstance(remaining, int):
+            remaining -= 1
+    reason = required_text(match, "reason")
+    if "item_id" not in match:
+        raise ValueError("Diagnostic matching requires an item_id or null")
+    key = match["item_id"]
+    row["diagnostic_match"] = {"item_id": key, "reason": reason, "diagnostic_id": config["id"]}
+    if key is None:
+        return {**row, "reason": reason}
+    if not isinstance(key, str) or key not in matches:
+        raise ValueError("Diagnostic matched an unconfirmed or unrelated component")
+    if isinstance(remaining, int) and remaining < needed:
+        return {**row, "reason": "Insufficient budget for the frozen diagnostic.", "incomplete": True}
+    probe = await run_frozen_diagnostic(call, config, baseline_run["output"], case_input=case["input"])
+    decision = {"supported": "test_repair", "not_supported": "retain", "inconclusive": "inconclusive"}[probe["status"]]
+    return {**row, "route": "diagnostic", "diagnostic_config": config, "frozen_diagnostic": probe,
+            "diagnostic_decision": decision, "incomplete": decision == "inconclusive" or bool(probe.get("incomplete")),
+            "experiment": {"route": "diagnostic", "ids": [key], "reason": reason, "diagnostic_id": config["id"]},
+            "reason": probe["reason"]}
+
+
+async def verify_diagnostic_candidate(call, config, case, baseline_run, result):
+    """Retain the candidate only if the intervention is valid and its frozen recheck clears the defect."""
+    if result["candidate"] is None:
+        return
+    output = result["probe"]["output"]
+    check = check_intervention(config, baseline_run["output"], output)
+    result["intervention_check"] = check
+    if not check["passed"]:
+        result.update(candidate=None, reason=check["reason"])
+        return
+    remaining = getattr(call, "remaining", None)
+    if isinstance(remaining, int) and remaining < diagnostic_min_calls(config):
+        probe = {"status": "inconclusive", "incomplete": True, "reason": "Insufficient budget for the candidate recheck."}
+    else:
+        try:
+            probe = await run_frozen_diagnostic(call, config, output, case_input=case["input"])
+        except Exception as error:
+            probe = {"status": "inconclusive", "incomplete": True, "reason": f"Candidate recheck incomplete: {error}"}
+    result["candidate_diagnostic"] = probe
+    if probe["status"] == "inconclusive":
+        result.update(candidate=None, incomplete=True, diagnostic_decision="candidate_unverified", reason=probe["reason"])
+    elif probe["status"] != "not_supported":
+        result.update(candidate=None, reason="The candidate still exhibits the diagnosed defect: " + probe["reason"])
+
+
+async def apply_diagnostic_repair(call, spec, case, base, baseline_run, result, run_pipeline, history):
+    """A supported diagnostic justifies a small test. R5 checks its runtime prerequisites."""
+    if result.get("diagnostic_decision") != "test_repair":
+        return
+    config = result.get("diagnostic_config") or spec["frozen_diagnostic"]
+    key, = result["experiment"]["ids"]
+    item = next(i for i in result["items"] if i["id"] == key)
+    payload = {"mode": "trial_feasibility", "input": case["input"], "pipeline": base,
+               "repair_step": config["repair_step"], "experiment": config["repair_hint"],
+               "observed": result["frozen_diagnostic"], "inspect_prerequisites": True,
+               "allowed_operation_ids": sorted(OPS)}
+    feasible = await verdict(call, "R5", payload, {"possible", "impossible", "unknown"}, operational_prerequisites)
+    result["trial_feasibility"] = feasible
+    if feasible["status"] != "possible":
+        result.update(diagnostic_decision="defer_repair", reason=feasible["reason"])
+        if feasible.get("incomplete"):
+            result["incomplete"] = True
+        return
+    route = {**result["experiment"], "route": "change", "hypothesis": config["repair_hint"],
+             "expected_behavior": config["repair_hint"], "falsifier": "The frozen evidence still supports the diagnosed defect after the edit.",
+             "component_roles": {config["repair_step"]: config["repair_hint"]}, "preserve": [],
+             "risk": "The change may break other requirements or previously successful cases.",
+             "diagnostic_evidence": result["frozen_diagnostic"], "trial_feasibility": feasible}
+    result.update(route="change", experiment=route)
+    await change_candidate(call, spec, case, base, baseline_run, route, [item], result, run_pipeline, history)
+    await verify_diagnostic_candidate(call, config, case, baseline_run, result)
+    finish_repair_record(result, actionable=True)
+
+
+def finish_repair_record(result, actionable):
+    result["repair_attempted"] = any(item["repair_attempted"] for item in result["items"])
+    if result["candidate"] is not None:
+        outcome = "candidate"
+    elif result.get("diagnostic_decision") == "candidate_unverified":
+        outcome = "unverified_candidate"
+    elif result["repair_attempted"]:
+        outcome = "attempted_no_candidate"
+    elif (actionable or result["route"] == "defer" or result.get("incomplete")
+          or result.get("diagnostic_decision") in ("test_repair", "defer_repair")):
+        outcome = "unattempted"
+    else:
+        outcome = "not_applicable"
+    result["repair_outcome"] = outcome
+
+
 async def explore(call, spec, case, base, baseline_run, history, remaining, run_pipeline, *,
                   case_facts=None, fact_extraction_error=None):
     """Return a case result, retaining all known dispositions even if a later call fails."""
@@ -792,48 +995,22 @@ async def explore(call, spec, case, base, baseline_run, history, remaining, run_
                 gaps.append({"lens": "upstream diagnosis", "reason": str(error)})
             result["upstream_feedback"] = routing["upstream_feedback"] = feedback
             routing["remaining_calls"] = getattr(call, "remaining", remaining)
-        route = await call("R6", routing)
-        selected = single_experiment(route, items)
-        if route["route"] == "keep" and (actionable or readiness(baseline_run["grade"]) != "ready"):
-            # Older router responses used keep for both clean cases and deferred repairs.
-            route = {**route, "route": "defer", "ids": []}
-            selected = []
-        result.update(route=route["route"], reason=route["reason"], experiment=route)
-        deferred = route.get("deferred_reasons", {})
-        if not isinstance(deferred, dict):
-            raise ValueError("deferred_reasons must map checklist IDs to reasons")
-        selected_ids = {item["id"] for item in selected}
-        for item in items:
-            if item["validity"]["status"] == "confirmed" and item["feasibility"]["status"] == "possible":
-                if item["id"] in selected_ids:
-                    item["reason"] = f"{route['route']} experiment: {route['reason']}"
+        project_probe = spec.get("frozen_diagnostic")
+        if project_probe:
+            routing["available_diagnostic"] = {k: project_probe[k] for k in ("id", "description", "repair_step")}
+        steps = {s["id"] for s in base["steps"]}
+        if project_probe:
+            steps.discard(project_probe["repair_step"])
+        if (spec.get("metric") == "semantic" and spec.get("guide")
+                and any(i["validity"]["status"] == "confirmed" and i["step"] in steps for i in items)):
+            criteria = [r["id"] for r in diagnostic_rules(spec)]
+            if criteria or not spec.get("scoring_sheet"):
+                review = {"kind": "evidence_review", "criteria": criteria}
+                if project_probe:
+                    routing["available_diagnostic"]["other_steps"] = review
                 else:
-                    reason = deferred.get(item["id"])
-                    if not isinstance(reason, str) or not reason.strip():
-                        reason = "Not selected; R6 supplied no item-specific reason"
-                        result.setdefault("diagnostic_gaps", []).append({"id": item["id"], "reason": reason})
-                    item["reason"] = reason
-        if route["route"] == "change":
-            # A new experiment must authorize its edit surface before R7 sees it.
-            # Older stored experiments can still be inspected/replayed independently.
-            for key in ("expected_behavior", "risk"):
-                required_text(route, key)
-            if "component_roles" not in route or "preserve" not in route:
-                raise ValueError("Change requires explicit component roles and preservation checks")
-            await change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history)
-        elif route["route"] == "observe":
-            replay = await run_pipeline(base, case["input"])
-            result["observation"] = {"trace": replay["trace"], "output": replay["output"],
-                                     "output_changed": replay["output"] != baseline_run["output"]}
-        elif route["route"] == "evaluator":
-            report = await evaluator_audit(call, spec, case, baseline_run)
-            result["evaluator_audit"] = report
-            if report["status"] == "error":
-                result.update(incomplete=True, reason=report["reason"])
-        elif route["route"] == "rubric_gap":
-            if spec["metric"] == "exact":
-                raise ValueError("A fixed exact-match metric has no model-defined rubric to amend")
-            result["rubric_question"] = route["rubric_question"]
+                    routing["available_diagnostic"] = review
+        await route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable)
         if gaps or any(item[field].get("incomplete") for item in items for field in ("validity", "feasibility")):
             result["incomplete"] = True
     except Exception as error:
@@ -849,14 +1026,5 @@ async def explore(call, spec, case, base, baseline_run, history, remaining, run_
         result["post_repair_fact_coverage"] = await recheck_fact_coverage(
             call, diagnostic_facts(spec, case_facts), case["input"], result["fact_coverage"],
             baseline_run["output"], result.get("probe", {}), remaining)
-    result["repair_attempted"] = any(item["repair_attempted"] for item in result["items"])
-    if result["candidate"] is not None:
-        outcome = "candidate"
-    elif result["repair_attempted"]:
-        outcome = "attempted_no_candidate"
-    elif actionable or result["route"] == "defer" or result.get("incomplete"):
-        outcome = "unattempted"
-    else:
-        outcome = "not_applicable"
-    result["repair_outcome"] = outcome
+    finish_repair_record(result, actionable)
     return result

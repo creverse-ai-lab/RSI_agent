@@ -1,6 +1,38 @@
 """Limit exploratory work after a localized rubric hold. Release stays on hold."""
 
 
+def diagnostic_impact(issue, spec):
+    """Return a conservative dependency record for a project-defined diagnostic."""
+    probe = spec.get("frozen_diagnostic")
+    if not probe:
+        return {}
+    criteria = spec["diagnostic_criteria"]
+    affected = issue.get("affected_criteria")
+    sources = issue.get("criterion_sources")
+    reason = issue.get("criterion_reason")
+    if (not isinstance(affected, list) or not affected
+            or any(not isinstance(key, str) or key not in criteria for key in affected)
+            or not isinstance(sources, dict) or set(sources) != set(affected)
+            or any(sources[key] != criteria[key] or criteria[key] not in spec["guide"] for key in affected)
+            or not isinstance(reason, str) or not reason.strip()):
+        return {"criterion_impact": "unknown", "dependent_experiments": [probe["id"]]}
+    return {"criterion_impact": "grounded", "affected_criteria": sorted(set(affected)),
+            "criterion_sources": sources, "criterion_reason": reason,
+            "dependent_experiments": [probe["id"]] if set(affected).intersection(probe["depends_on"]) else []}
+
+
+def independent_frozen_diagnostic(report, ungraded):
+    """Every policy gap, including gaps that prevented scoring an output, needs an attribution."""
+    issues = report.get("unresolved")
+    if (report["status"] != "unresolved" or not issues or report.get("rescore_errors")
+            or any(i.get("criterion_impact") != "grounded" or i.get("dependent_experiments") != [] for i in issues)):
+        return False
+    covered = {(key, " ".join(i["question"].split())) for i in issues for key in i["case_ids"]}
+    return all(not row["evidence_gaps"] and row["questions"]
+               and all((row["case_id"], " ".join(q.split())) in covered for q in row["questions"])
+               for row in ungraded)
+
+
 def scoped_hold(report, dev):
     """Return blocked scopes only when each unresolved question has an explicit impact boundary.
 

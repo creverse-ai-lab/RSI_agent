@@ -222,7 +222,7 @@ def same_output(left, right):
 def semantic_spec(spec):
     # The grader must not learn which diagnostic lenses ran or which facts R3 flagged.
     private = ("research_features", "required_facts", "required_facts_error", "reference_input_path",
-               "evalgen_error", "evalgen_verifications")
+               "evalgen_error", "evalgen_verifications", "frozen_diagnostic")
     clean = {key: value for key, value in spec.items() if key not in private}
     if not spec.get("research_features", {}).get("evalgen"):
         return clean

@@ -6,15 +6,16 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from .cases import evaluator_audit, explore, extract_case_facts, extract_required_facts, review_repair
+from .cases import diagnose_frozen_hold, evaluator_audit, explore, extract_case_facts, extract_required_facts, review_repair
 from .composition import compose_candidate
+from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
-from .scope import scoped_hold
+from .scope import independent_frozen_diagnostic, scoped_hold
 
 
 def digest(value):
@@ -48,6 +49,7 @@ def validate_manifest(data):
     if not isinstance(data.get("guide", ""), str) or data.get("metric", "semantic") not in ("exact", "semantic"):
         raise ValueError("provide a text guide and an exact or semantic metric")
     validate_full_score_exception(data)
+    validate_diagnostic(data)
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
@@ -261,6 +263,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
             spec["full_score_exception"] = manifest["full_score_exception"]
         if "reference_input_path" in manifest:
             spec["reference_input_path"] = manifest["reference_input_path"]
+        if "frozen_diagnostic" in manifest:
+            spec.update(frozen_diagnostic=manifest["frozen_diagnostic"], diagnostic_criteria=manifest["diagnostic_criteria"])
         if features["evalgen"]:
             spec = await async_verify_checks(call, spec)
         case_facts, fact_errors = {}, {}
@@ -337,6 +341,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
             if isinstance(result, Exception):
                 result = {"case_id": case["id"], "candidate": None, "items": [], "route": "error", "repair_attempted": False,
                           "reason": str(result)}
+            if cp["spec"].get("frozen_diagnostic") and result.get("items"):
+                result["diagnostic_output_digest"] = digest(cp["runs"][case["id"]]["output"])
             if result.get("candidate") is not None:
                 result["repair_origin"] = {"parent": cp["pipeline"], "before_output": cp["runs"][case["id"]]["output"],
                                            "candidate_id": digest(result["candidate"]),
@@ -504,14 +510,67 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         if any(row["case_id"] not in held_ids for row in ungraded):
             held_scopes = []
         rounds[-1]["held_scopes"] = held_scopes
+        probe = cp["spec"].get("frozen_diagnostic")
+        pending = []
+        if probe and not judge_issues and independent_frozen_diagnostic(report, ungraded):
+            inspected = {(old["case_id"], old.get("diagnostic_output_digest"))
+                         for rd in rounds for old in rd["cases"] if "frozen_diagnostic" in old}
+            for row in cp["cases"]:
+                key = row["case_id"]
+                fingerprint = row.get("diagnostic_output_digest")
+                if ((not held_scopes or key in held_ids)
+                        and fingerprint == digest(cp["runs"][key].get("output")) and (key, fingerprint) not in inspected
+                        and "diagnostic_decision" not in row
+                        and any(item.get("step") == probe["repair_step"] and item.get("validity", {}).get("status") == "confirmed"
+                                for item in row["items"])):
+                    pending.append(key)
         stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])))
         clean = {k: v for k, v in cp.items() if k not in {"candidates", "composition", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
-        return commit(clean, "finalize" if stop else "swarm", pipeline=chosen["pipeline"], runs=chosen["runs"],
+        phase = "finalize" if stop else "swarm"
+        if pending and number < max_rounds and call.remaining >= 1 + diagnostic_min_calls(probe):
+            phase = "held_diagnostics"
+            clean.update(diagnostic_source_round=number, pending_held_diagnostics=pending)
+        return commit(clean, phase, pipeline=chosen["pipeline"], runs=chosen["runs"],
                       rounds=rounds, cases=[], held_scopes=held_scopes,
                       evidence_blocked=report["status"] == "evidence_unavailable",
                       rubric_blocked=unresolved and report["status"] != "evidence_unavailable",
                       evaluator_issues=judge_issues)
+
+    async def held_diagnostics(state):
+        cp = state["checkpoint"]
+        source = cp["rounds"][cp["diagnostic_source_round"] - 1]
+        previous = {r["case_id"]: r for r in source["cases"]}
+        pending = list(cp["pending_held_diagnostics"])
+        selected = pending[:manifest.get("case_slots_per_round", len(dev))]
+        required_calls = 1 + diagnostic_min_calls(cp["spec"]["frozen_diagnostic"])
+        cases = []
+        for case in dev:
+            key = case["id"]
+            row = {"case_id": key, "route": "scope_hold", "reason": source["rubric_audit"]["reason"],
+                   "candidate": None, "items": [], "repair_attempted": False}
+            if key in selected and call.remaining >= required_calls:
+                pending.remove(key)
+                try:
+                    result = await diagnose_frozen_hold(call, cp["spec"], case, cp["pipeline"],
+                                                        cp["runs"][key], previous[key])
+                    row = {**result, "candidate": None, "repair_attempted": False,
+                           "diagnostic_output_digest": previous[key]["diagnostic_output_digest"]}
+                except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
+                    row.update(route="error", incomplete=True, reason=f"Frozen diagnostic incomplete: {error}")
+            cases.append(row)
+        number = len(cp["rounds"]) + 1
+        rd = {"round": number, "baseline": source["baseline"], "exploration_baseline": source["exploration_baseline"],
+              "rubric_audit": source["rubric_audit"], "rubric_version": source["rubric_version"],
+              "diagnostic_source_round": source["round"], "held_scopes": cp.get("held_scopes", []), "cases": cases, "candidates": {}, "selected": None}
+        next_phase = "finalize"
+        if number < max_rounds and call.remaining > 0:
+            if pending and call.remaining >= required_calls:
+                next_phase = "held_diagnostics"
+            elif cp.get("held_scopes"):
+                next_phase = "swarm"
+        return commit(cp, next_phase, rounds=[*cp["rounds"], rd],
+                      pending_held_diagnostics=pending)
 
     async def finalize(state):
         cp = state["checkpoint"]
@@ -619,7 +678,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
     stages = {"specify": specify, "baseline": baseline, "swarm": swarm, "compare": compare,
               "compose": compose, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
               "generate_controls": generate_controls, "score_controls": score_controls,
-              "audit_rubric": audit_rubric, "rescore": rescore, "verify_evaluator": verify_evaluator, "select": select, "finalize": finalize}
+              "audit_rubric": audit_rubric, "rescore": rescore, "verify_evaluator": verify_evaluator,
+              "select": select, "held_diagnostics": held_diagnostics, "finalize": finalize}
     for name, fn in stages.items():
         graph.add_node(name, fn)
     def next_stage(state):
@@ -633,7 +693,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
     graph.add_conditional_edges("audit_rubric", next_stage, {k: k for k in ("rescore", "verify_evaluator")})
     graph.add_edge("rescore", "verify_evaluator")
     graph.add_edge("verify_evaluator", "select")
-    graph.add_conditional_edges("select", next_stage, {k: k for k in ("swarm", "finalize")})
+    graph.add_conditional_edges("select", next_stage, {k: k for k in ("swarm", "held_diagnostics", "finalize")})
+    graph.add_conditional_edges("held_diagnostics", next_stage, {k: k for k in ("held_diagnostics", "finalize")})
     graph.add_edge("finalize", "freeze_pool")
     graph.add_edge("freeze_pool", "pool_select")
     graph.add_conditional_edges("pool_select", next_stage, {k: k for k in ("generate_controls", "pool_audit")})

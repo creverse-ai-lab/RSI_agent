@@ -2,7 +2,8 @@
 import hashlib
 import json
 
-from .reliability import build_scoring_sheet
+from .reliability import build_scoring_sheet, semantic_spec
+from .scope import diagnostic_impact
 
 
 def _json(value):
@@ -69,8 +70,9 @@ def _case_ids(obj, known):
     return sorted(set(ids))
 
 
-def _scope_evidence(issue):
-    return {k: issue[k] for k in ("affected_scopes", "scope_reason") if k in issue}
+def _scope_evidence(issue, spec):
+    return {**{k: issue[k] for k in ("affected_scopes", "scope_reason") if k in issue},
+            **diagnostic_impact(issue, spec)}
 
 
 def _criterion_id(proposal):
@@ -131,11 +133,13 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
     existing = {a["id"] for a in spec.get("rubric_additions", [])}
     try:
         rows = _view(dev, base_runs, candidate_runs, cases)
-        data = await call("R10", {"mode": "audit", "spec": spec, "sources": sources, "development": rows})
+        # Attribute unresolved criteria before comparing them to experiment dependencies locally.
+        payload = {"spec": semantic_spec(spec), "sources": sources, "development": rows}
+        data = await call("R10", {"mode": "audit", **payload})
         report["reason"] = _text(data, "reason")
         for issue in _list(data, "unresolved"):
             finding = {"question": _text(issue, "question"), "case_ids": _case_ids(issue, known),
-                       **_scope_evidence(issue)}
+                       **_scope_evidence(issue, spec)}
             quote = issue.get("precedence_quote")
             if isinstance(quote, str) and quote.strip() and quote in sources["guide"]:
                 finding["precedence_quote"] = quote
@@ -160,8 +164,7 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
                 proposed[p["id"]] = p
         if proposed and not report["unresolved"]:
             # Independent verification sees the original evidence and scope, not the auditor's conclusion.
-            payload = {"mode": "verify", "spec": spec, "sources": sources,
-                       "development": rows, "proposals": list(proposed.values())}
+            payload = {**payload, "mode": "verify", "proposals": list(proposed.values())}
             checks = {}
             if spec.get("research_features", {}).get("cove", False):
                 report["source_checks"] = []
@@ -175,7 +178,7 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
                     raise ValueError("Invalid or duplicate R10 verification verdict")
                 checked.add(key)
                 verdict = {"id": key, "status": status, "reason": _text(raw, "reason")}
-                scope_evidence = _scope_evidence(raw)
+                scope_evidence = _scope_evidence(raw, spec)
                 if status == "supported" and key in checks and checks[key]["status"] == "insufficient":
                     status = "unresolved"
                     verdict.update(status=status, reason="독립 출처 답변의 근거 부족으로 제안 기준을 확정할 수 없음")
@@ -187,6 +190,9 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
             if checked != set(proposed):
                 raise ValueError("R10 verification omitted a proposed criterion")
         if report["unresolved"]:
+            for issue in report["unresolved"]:
+                if "criterion_impact" not in issue:
+                    issue.update(diagnostic_impact({}, spec))
             report.update(status="unresolved", reason="기존 입력으로 기준을 확정할 수 없어 명세 갱신을 보류했다.")
             return spec, report
         accepted = [proposed[v["id"]] for v in report["verdicts"] if v["status"] == "supported"]

@@ -2024,7 +2024,64 @@
           }
         ]
       },
-      "hold_check": "unresolved_policy"
+      "hold_check": "unresolved_policy",
+      "hold_guide_quote": "no precedence has been provided"
+    },
+    {
+      "title": "의미 평가로 공백 수정안을 선택하고 배포 검증",
+      "kind": "repair",
+      "manifest": {
+        "project": "semantic-trim-repair",
+        "guide": "사용자 입력의 양쪽 공백만 제거해 문자열로 반환한다. 내부 공백과 대소문자는 보존한다.",
+        "metric": "semantic",
+        "pipeline": {
+          "steps": [
+            {
+              "id": "draft",
+              "op": "select",
+              "sources": [
+                "input"
+              ],
+              "arg": "text"
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "example",
+            "input": {
+              "text": "  Home  "
+            },
+            "expected": "Home",
+            "review": "내부 문자는 원형 유지"
+          }
+        ],
+        "dev": [
+          {
+            "id": "leading",
+            "input": {
+              "text": "  Blue Door"
+            },
+            "expected": "Blue Door"
+          },
+          {
+            "id": "already-clean",
+            "input": {
+              "text": "A  B"
+            },
+            "expected": "A  B"
+          }
+        ],
+        "final": [
+          {
+            "id": "held-out",
+            "input": {
+              "text": "Red  Room\t"
+            },
+            "expected": "Red  Room"
+          }
+        ]
+      }
     }
   ]
 }

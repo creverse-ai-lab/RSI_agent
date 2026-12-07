@@ -29,8 +29,8 @@ def read_catalog():
         validate_manifest(row["manifest"])
         scenarios.append(row)
     names = [s["manifest"]["project"] for s in scenarios]
-    if len(names) != 30 or len(set(names)) != 30:
-        raise ValueError("Expected 30 distinct scenario projects")
+    if not names or len(set(names)) != len(names):
+        raise ValueError("Expected distinct scenario projects in a nonempty catalog")
     return scenarios
 
 
@@ -49,7 +49,11 @@ async def check_initial(scenario):
             try:
                 output = (await execute(None, m["pipeline"], c["input"]))["output"]
                 ok = same_output(output, c["expected"])
+                if scenario.get("hold_check") == "final_mismatch" and type(output) is not bool:
+                    raise ValueError(f"{m['project']}/{c['id']} must return a boolean")
             except PipelineExecutionError:
+                if scenario.get("hold_check") == "final_mismatch":
+                    raise
                 ok = False
             scores[split].append(ok)
     if scenario["kind"] == "preserve":
@@ -57,7 +61,7 @@ async def check_initial(scenario):
     if scenario["kind"] == "repair":
         assert not all(scores["dev"]) and not all(scores["final"]), m["project"]
     if scenario.get("hold_check") == "final_mismatch":
-        assert all(scores["dev"]) and not all(scores["final"]), m["project"]
+        assert all(scores["dev"]) and scores["final"][0] is False and all(scores["final"][1:]), m["project"]
 
 
 def assess(scenario, checkpoint):
@@ -70,8 +74,8 @@ def assess(scenario, checkpoint):
     for case in manifest["final"]:
         key = case["id"]
         actual = working.get(key, {})
-        if "expected" in case and "output" in actual and "error" not in actual:
-            checks[key] = "execution_error" not in actual and same_output(actual["output"], case["expected"])
+        if "expected" in case and "output" in actual and "error" not in actual and "execution_error" not in actual:
+            checks[key] = same_output(actual["output"], case["expected"])
     decisions = [c for r in checkpoint["rounds"] for c in r["cases"] if c["route"] != "unscheduled"]
     kind = scenario["kind"]
     complete = final.get("status") == "complete"
@@ -85,13 +89,20 @@ def assess(scenario, checkpoint):
     elif scenario["hold_check"] == "final_mismatch":
         edge = manifest["final"][0]["id"]
         passed = (complete and not release and checks.get(edge) is False
+                  and type(working[edge]["output"]) is bool
                   and all(checks.get(c["id"]) is True for c in manifest["final"][1:])
                   and any(reason.startswith(f"final/{edge}:") for reason in final["release_reasons"]))
     elif scenario["hold_check"] == "unresolved_policy":
         ambiguous_ids = {c["id"] for c in manifest["dev"] if c["input"]["a"] and c["input"]["b"]}
-        issues = [issue for rd in checkpoint["rounds"] for issue in (rd.get("rubric_audit") or {}).get("unresolved", [])]
-        passed = (not release and final.get("status") == "rubric_unresolved"
-                  and any(ambiguous_ids.intersection(issue.get("case_ids", [])) for issue in issues))
+        rounds = checkpoint["rounds"]
+        audit = (rounds[-1].get("rubric_audit") or {}) if rounds else {}
+        reasons = final.get("release_reasons", [])
+        passed = (not release and final.get("status") == "rubric_unresolved" and audit.get("status") == "unresolved"
+                  and any(ambiguous_ids.intersection(issue.get("case_ids", []))
+                          and issue.get("question") in reasons
+                          and scenario["hold_guide_quote"] in issue.get("precedence_quote", "")
+                          and issue["precedence_quote"] in manifest["guide"]
+                          for issue in audit.get("unresolved", [])))
     else:
         raise ValueError("Unknown hold condition")
     initial_correct = sum(

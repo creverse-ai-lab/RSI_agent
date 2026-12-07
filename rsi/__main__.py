@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 import json
+import sqlite3
 import sys
 from pathlib import Path
 
@@ -206,7 +207,7 @@ def main():
             data = asyncio.run(check_pool(args))
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
-        if args.command == "pool-export" and not args.db.is_file():
+        if args.command != "run" and not args.db.expanduser().is_file():
             raise ValueError(f"Run database not found: {args.db}")
         with Store(args.db) as store:
             if args.command == "run":
@@ -234,7 +235,7 @@ def main():
                     model = AzureModel(env_file=args.env_file) if any(s["op"] == "llm" for s in plan["steps"]) else None
                     data = asyncio.run(execute(task, plan, load(args.input_json)))
         print(json.dumps(data, ensure_ascii=False, indent=2))
-    except (ValueError, KeyError, OSError, RuntimeError) as exc:
+    except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         parser.exit(1, f"RSI: {exc}\n")
 
 

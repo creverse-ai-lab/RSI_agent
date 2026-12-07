@@ -55,6 +55,18 @@ class RubricAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(duplicate["status"], "unchanged")
         self.assertEqual(len(payloads), 3)
 
+    async def test_precedence_evidence_must_be_present_in_the_guide(self):
+        guide = "The owner has supplied no precedence rule."
+        spec = {**self.spec, "guide": guide}
+        issue = {"question": "Which rule wins?", "case_ids": ["d1"]}
+        for quote in (guide, "invented quote", ""):
+            with self.subTest(quote=quote):
+                call = AsyncMock(return_value=self.detection(unresolved=[{**issue, "precedence_quote": quote}]))
+                _, report = await audit(call, spec, self.design, self.dev, {"d1": self.good}, {}, [])
+                finding, = report["unresolved"]
+                self.assertEqual(report["status"], "unresolved")
+                self.assertEqual(finding.get("precedence_quote"), guide if quote == guide else None)
+
     async def test_no_candidate_still_checks_coverage_exact_skips(self):
         call = AsyncMock(return_value=self.detection())
         _, report = await audit(call, self.spec, self.design, self.dev, {"d1": self.bad}, {}, [])

@@ -84,7 +84,10 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_blind_verdict_reference_claims_and_operational_prerequisites(self):
         case = {**self.case, "reference": "The park opens at 9."}
-        spec = {**self.spec, "research_features": {"blind_verifier": True, "refchecker": True, "toolbh": True}}
+        spec = {**self.spec, "research_features": {"blind_verifier": True, "refchecker": True, "toolbh": True,
+                                                   "evalgen": True},
+                "requirements": [{"id": "G1", "code_check": {"operator": "equals"}}],
+                "scoring_sheet": [{"id": "G1", "route": "executable", "code_check_provenance": "private"}]}
         item = {"claim": "The reported opening time disagrees with the source.", "step": "finish",
                 "lens": "disclosed judge commentary", "evidence": "private review", "alternative": "private review"}
         claims = [{"claim": "The park opens at 7.", "status": "contradicted",
@@ -99,6 +102,8 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
             if role == "R4":
                 self.assertEqual(payload["reference_grounding"]["reference"], case["reference"])
                 self.assertNotIn("grade", payload["actual"])
+                self.assertEqual(payload["spec"]["requirements"], [{"id": "G1"}])
+                self.assertEqual(payload["spec"]["scoring_sheet"], [{"id": "G1"}])
                 return {"status": "confirmed", "reason": "explicit contradiction", "atomic_claims": claims}
             self.assertNotIn("reference", payload)
             self.assertNotIn("expected", payload)

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from rsi.model import AzureModel, BudgetExceeded, RoleResult
+from rsi.workflow import comparison
 from rsi.pipeline import PipelineExecutionError, execute, validate_pipeline
 
 
@@ -72,6 +73,25 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                 validate_pipeline({"steps": [step("bad", "expr", ["input"], expression)]})
         with self.assertRaises(ValueError):
             await execute(None, {"steps": [step("bad", "expr", ["input"], "&rows")]}, value)
+
+    async def test_only_logical_task_steps_count_as_a_selection_gain(self):
+        async def scored(steps, attempts):
+            async def model(role, payload):
+                return RoleResult({"output": "ok"}, {}, attempts)
+            result = await execute(model, {"steps": steps}, "ok")
+            result["grade"] = {"score": 1, "violations": []}
+            return {"d": result}
+
+        one = [step("s1", "llm", ["input"], "echo")]
+        two = [*one, step("s2", "llm", ["s1"], "echo")]
+        base = await scored(one, 2)
+        equal = comparison(base, await scored(one, 1))
+        self.assertEqual(equal["baseline_metrics"]["task_attempts"], 2)
+        self.assertEqual(equal["baseline_metrics"]["task_calls"], 1)
+        self.assertFalse(equal["eligible"])
+        cheaper = comparison(await scored(two, 1), await scored(one, 3))
+        self.assertTrue(cheaper["eligible"])
+        self.assertEqual(cheaper["task_calls"], 1)
 
     async def test_budget_applies_to_retries_and_parallel_tasks(self):
         calls = []

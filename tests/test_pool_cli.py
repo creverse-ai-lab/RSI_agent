@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +24,25 @@ class PoolCliTest(unittest.IsolatedAsyncioTestCase):
         row, = data["spec"]["scoring_sheet"]
         self.assertEqual((row["question"], row["scoring_rule"]),
                          ("Inspect the marked span.", "Keep the referent."))
+
+    def test_database_commands_report_missing_and_invalid_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            missing = root / "typo.sqlite"
+            for args in (["review", "id"], ["decide", "id", "hold"], ["export", "project"],
+                         ["invoke", "project", "input.json"], ["pool-export", "id"]):
+                with self.subTest(args=args), patch("sys.argv", ["rsi", "--db", str(missing), *args]), \
+                     redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as exit_status:
+                    main()
+                self.assertEqual(exit_status.exception.code, 1)
+                self.assertIn("database not found", errors.getvalue())
+            self.assertEqual(list(root.iterdir()), [])
+            invalid = root / "invalid.sqlite"
+            invalid.write_text("not a SQLite database")
+            with patch("sys.argv", ["rsi", "--db", str(invalid), "review", "id"]), \
+                 redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+                main()
+            self.assertIn("RSI:", errors.getvalue())
 
     def test_exact_cli_has_no_azure_or_database_side_effect(self):
         with tempfile.TemporaryDirectory() as directory:

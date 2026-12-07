@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, validate_pipeline
-from .reliability import grade_output, readiness, repeat_status, same_output
+from .reliability import grade_output, readiness, repeat_status, same_output, semantic_spec
 
 NEEDS = {
     "select_input", "preserve_content", "format", "transform", "interpret",
@@ -59,8 +59,9 @@ def execution_evidence(run):
 
 
 def verification_spec(spec):
-    return {k: spec[k] for k in ("guide", "requirements", "preferences", "scoring_sheet", "metric", "rubric_additions")
-            if k in spec}
+    clean = semantic_spec(spec)
+    return {k: clean[k] for k in ("guide", "requirements", "preferences", "scoring_sheet", "metric", "rubric_additions")
+            if k in clean}
 
 
 def verification_case(case):

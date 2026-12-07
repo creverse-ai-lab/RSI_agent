@@ -102,7 +102,9 @@ def metrics(runs):
     completed = [r for r in runs.values() if r.get("grade", {}).get("score") is not None]
     return {"graded": len(completed), "total": len(runs),
             "mean_score": sum(r["grade"]["score"] for r in completed) / len(completed) if completed else None,
-            "task_calls": sum(r["usage"]["calls"] for r in completed),
+            "task_calls": sum(step["op"] == "llm" and not step.get("reused", False)
+                              for r in completed for step in r.get("trace", [])),
+            "task_attempts": sum(r["usage"]["calls"] for r in completed),
             "input_tokens": sum(r["usage"]["input_tokens"] for r in completed),
             "output_tokens": sum(r["usage"]["output_tokens"] for r in completed),
             "sum_case_seconds": round(sum(r["elapsed_seconds"] for r in completed), 4)}
@@ -130,12 +132,14 @@ def comparison(base, trial):
                       "before": before["output"], "after": after["output"]}
     complete = all("delta" in p for p in pairs.values())
     quality = sum(p.get("delta", 0) for p in pairs.values()) / len(pairs)
-    calls = sum(run.get("usage", {}).get("calls", 0) for run in trial.values())
-    base_calls = sum(run.get("usage", {}).get("calls", 0) for run in base.values())
+    baseline_metrics, candidate_metrics = metrics(base), metrics(trial)
+    calls = candidate_metrics["task_calls"]
+    trace_complete = all("trace" in run for runs in (base, trial) for run in runs.values())
+    fewer_calls = trace_complete and calls < baseline_metrics["task_calls"]
     eligible = complete and all(p["delta"] >= 0 and not p["new_violations"] and not p["readiness_regressed"] for p in pairs.values())
     return {"pairs": pairs, "mean_gain": quality if complete else None, "task_calls": calls,
-            "baseline_metrics": metrics(base), "candidate_metrics": metrics(trial),
-            "eligible": eligible and (quality > 0 or calls < base_calls)}
+            "baseline_metrics": baseline_metrics, "candidate_metrics": candidate_metrics,
+            "eligible": eligible and (quality > 0 or fewer_calls)}
 
 
 async def rescore_outputs(call, spec, dev, arms):
@@ -382,15 +386,14 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         initial_key = digest(cp["initial"])
         arms[initial_key] = {"pipeline": cp["initial"], "runs": cp["initial_dev"]}
         scored = await rescore_outputs(call, cp["proposed_spec"], dev, arms)
+        working_runs = scored[digest(cp["pipeline"])]["runs"]
         base = scored.pop(initial_key)
         results = {k: {**arm, "comparison": comparison(base["runs"], arm["runs"])} for k, arm in scored.items()}
         # Do not mix old and new judgments if a blind rescoring call failed.
-        missing = {k: {case_id: run["error"] for case_id, run in arm["runs"].items() if "error" in run}
+        missing = {k: {case_id: run["error"] for case_id, run in arm["runs"].items() if "error" in run and "output" in run}
                    for k, arm in {initial_key: base, **scored}.items()}
         missing = {k: v for k, v in missing.items() if v}
-        retryable = any("error" in run and "output" in run
-                        for arm in [base, *scored.values()] for run in arm["runs"].values())
-        if retryable and call.remaining > 0:
+        if missing and call.remaining > 0:
             raise ValueError(f"rubric rescoring incomplete: {missing}")
         ungraded = [{"pipeline": arm_id, "case_id": key, "questions": run["grade"].get("rubric_gaps", []), "evidence_gaps": run["grade"].get("evidence_gaps", [])}
                     for arm_id, arm in {initial_key: base, **scored}.items()
@@ -405,7 +408,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
             return commit(cp, "verify_evaluator", rubric_audit=report)
         provisional = {k: v["comparison"] for k, v in cp["candidates"].items()}
         return commit(cp, "verify_evaluator", spec=cp["proposed_spec"], rubric_audit=report,
-                      provisional=provisional, candidates=results, initial_dev=base["runs"])
+                      provisional=provisional, candidates=results, initial_dev=base["runs"], runs=working_runs)
 
     async def verify_evaluator(state):
         cp = state["checkpoint"]
@@ -473,7 +476,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         withheld = unresolved or bool(judge_issues)
         selected = max(eligible, key=lambda k: (results[k]["comparison"]["mean_gain"],
                                                 -results[k]["comparison"]["task_calls"], k), default=None)
-        chosen = results.get(selected, base)
+        chosen = cp if withheld else results.get(selected, base)
         number = len(cp["rounds"]) + 1
         rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"), "baseline": digest(base["pipeline"]),
                                   "exploration_baseline": digest(cp["pipeline"]), "candidates": results,

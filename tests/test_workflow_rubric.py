@@ -4,11 +4,12 @@ import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 from rsi.__main__ import review
 from rsi.store import Store
 from .test_workflow import RoleFixture
-from rsi.workflow import build_graph
+from rsi.workflow import build_graph, digest, evaluate
 
 
 class RubricFixture(RoleFixture):
@@ -63,6 +64,14 @@ class RubricFixture(RoleFixture):
         return grade
 
 
+class LateDiscovery(RubricFixture):
+    async def __call__(self, role, p):
+        if role == "R10" and not any(r == "R10" for r, _ in self.calls):
+            self.calls.append((role, deepcopy(p)))
+            return {"reason": "no gap identified", "proposals": [], "unresolved": []}
+        return await super().__call__(role, p)
+
+
 class RubricGraphTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.m = json.loads((Path(__file__).resolve().parents[1] / "examples/trim.json").read_text())
@@ -106,13 +115,6 @@ class RubricGraphTest(unittest.IsolatedAsyncioTestCase):
                                     ("A  B", "A  B"), ("A  B", "AB")})
 
     async def test_revision_reopens_previous_round_winner(self):
-        class LateDiscovery(RubricFixture):
-            async def __call__(self, role, p):
-                if role == "R10" and not any(r == "R10" for r, _ in self.calls):
-                    self.calls.append((role, deepcopy(p)))
-                    return {"reason": "no gap identified", "proposals": [], "unresolved": []}
-                return await super().__call__(role, p)
-
         call = LateDiscovery()
         cp = (await self.graph_run(call, max_rounds=2))["checkpoint"]
         before, after = cp["rounds"]
@@ -128,6 +130,42 @@ class RubricGraphTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reevaluated["pairs"]["already-clean"]["delta"], -1)
         self.assertFalse(reevaluated["eligible"])
         self.assertEqual(cp["pipeline"], cp["initial"])
+
+    async def test_candidate_without_output_does_not_block_other_rescoring(self):
+        async def candidate_error(call, spec, pipeline, cases):
+            runs = await evaluate(call, spec, pipeline, cases)
+            if pipeline != self.m["pipeline"] and cases == self.m["dev"]:
+                runs["already-clean"] = {"error": "TASK returned no output"}
+            return runs
+
+        with patch("rsi.workflow.evaluate", candidate_error):
+            cp = (await self.graph_run(RubricFixture()))["checkpoint"]
+        self.assertEqual(cp["spec"]["rubric_version"], 2)
+        rd, = cp["rounds"]
+        self.assertEqual(rd["rubric_audit"]["status"], "revised")
+        bad, = rd["candidates"].values()
+        self.assertFalse(bad["comparison"]["eligible"])
+        self.assertIn("TASK returned no output", bad["comparison"]["pairs"]["already-clean"]["error"])
+        self.assertEqual(rd["rubric_audit"]["rescore_errors"], {})
+
+    async def test_withheld_revised_selection_retains_rescored_incumbent(self):
+        run_id = self.store.begin("test", self.m, {})["id"]
+        graph = build_graph(LateDiscovery(), self.m, self.store, run_id, None, 2)
+        async for update in graph.astream({"checkpoint": {}}, stream_mode="updates"):
+            if "rescore" in update:
+                break
+        cp = self.store.get(run_id)["checkpoint"]
+        self.assertEqual(cp["phase"], "verify_evaluator")
+        incumbent = cp["pipeline"]
+        self.assertNotEqual(incumbent, cp["initial"])
+        expected_runs = cp["candidates"][digest(incumbent)]["runs"]
+        cp.update(phase="select", evaluator_issues=["judge disagreed on repeated evaluation"])
+        await graph.ainvoke({"checkpoint": cp})
+        final = self.store.get(run_id)["checkpoint"]
+        self.assertIsNone(final["rounds"][-1]["selected"])
+        self.assertEqual(final["final"]["status"], "evaluator_unverified")
+        self.assertEqual(final["pipeline"], incumbent)
+        self.assertEqual(final["runs"], expected_runs)
 
     async def test_no_candidate_and_unscorable_output_require_human_evidence(self):
         self.m["dev"][0]["expected"] = self.m["dev"][0]["input"]["text"]

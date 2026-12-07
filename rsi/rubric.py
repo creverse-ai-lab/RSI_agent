@@ -134,8 +134,12 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
         data = await call("R10", {"mode": "audit", "spec": spec, "sources": sources, "development": rows})
         report["reason"] = _text(data, "reason")
         for issue in _list(data, "unresolved"):
-            report["unresolved"].append({"question": _text(issue, "question"), "case_ids": _case_ids(issue, known),
-                                         **_scope_evidence(issue)})
+            finding = {"question": _text(issue, "question"), "case_ids": _case_ids(issue, known),
+                       **_scope_evidence(issue)}
+            quote = issue.get("precedence_quote")
+            if isinstance(quote, str) and quote.strip() and quote in sources["guide"]:
+                finding["precedence_quote"] = quote
+            report["unresolved"].append(finding)
         proposed = {}
         for row in _list(data, "proposals"):
             p = {k: _text(row, k) for k in ("criterion", "check", "scope", "source", "quote")}

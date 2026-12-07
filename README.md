@@ -1,0 +1,42 @@
+# RSI Pipeline v1
+
+사용자 가이드와 예시를 바탕으로 LLM 파이프라인의 오류를 진단하고 수정 후보를 비교하는 도구다. 개발 사례로 후보를 선택하고, 별도로 보관한 최종 사례를 통과한 후보를 사람이 검토하고 승인한다. v1에는 30개 시나리오에서 사용한 역할 지침을 포함한다. R6는 같은 결함의 중복 보고를 묶고, 독립된 결함이라도 같은 단계를 덮어쓰는 변경은 한 회차에 겹쳐 적용하지 않도록 지시한다.
+
+## 설치와 로컬 검증
+
+저장소 루트에서 Python 3.12로 실행한다.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -t .
+python -m rsi.scenario_benchmark --check-only
+```
+
+단위·통합 테스트는 모델 대역을 사용한다. 마지막 명령은 30개 시나리오 명세를 읽고 초기 파이프라인이 각 시나리오의 전제 조건을 만족하는지 로컬에서 확인한다.
+
+## 파이프라인 실행과 승인
+
+Azure OpenAI의 `AZURE_OPENAI_ENDPOINT`와 `AZURE_OPENAI_API_KEY`를 환경 변수 또는 저장소 루트의 `.env`에 설정한다. 기본 배포 이름은 `gpt-6.1-sol`이다. 아래 예제는 문자열 양끝의 공백을 제거하면서 내부 공백을 보존하는 과제다. 첫 명령이 출력한 실행 ID를 `RUN_ID`에 대입한다.
+
+```bash
+python -m rsi run examples/trim.json --rounds 2 --max-calls 56
+python -m rsi review RUN_ID --full
+python -m rsi decide RUN_ID approve
+python -m rsi export trim-example
+```
+
+`review --full`에서 회차별 진단, 변경 적용·거부 사유, 전후 출력, 최종 검증 결과를 확인할 수 있다. 검토자는 `hold` 또는 `reject`도 선택할 수 있다. 승인 후 입력 한 건을 처리하려면 `{"text":"  Hello  "}` 같은 JSON을 파일에 담고 `python -m rsi invoke trim-example input.json`을 실행한다. 실행·승인 기록은 기본적으로 `.rsi/runs.sqlite`에 저장한다. 기존 DB를 지정하려면 모든 명령에서 하위 명령 앞에 `--db 경로`를 붙인다.
+
+## 회귀 벤치마크
+
+[시나리오 30개](benchmarks/scenarios.json)는 정상 유지 10개, 오류 복구 14개, 초기 생성 3개, 보류 판단 3개로 구성된다. 보류 시나리오는 정해진 사유로 배포를 차단해야 통과한다. 분리 전 Azure 기준 실행은 30개 모두 통과했고 모델 요청은 414회였다. [시나리오별 기준 결과](benchmarks/scenario-results.md)
+
+실제 모델로 전체 벤치마크를 반복할 때는 다음 명령을 사용한다. 시나리오당 최대 2라운드·56회 요청이며, 시나리오별 SQLite 파일과 전체 판정표 `results.json`을 결과 디렉터리에 기록한다. 같은 설정과 경로는 재개에, 새 경로는 독립 반복에 사용한다.
+
+```bash
+python -m rsi.scenario_benchmark --output benchmark-runs/trial-01
+```
+
+실행 코드는 [rsi](rsi/), 역할 지침은 [prompts](rsi/prompts/), 테스트는 [tests](tests/), 프로젝트 입력과 평가 예시는 [examples](examples/)에 있다.

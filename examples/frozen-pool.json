@@ -1,0 +1,35 @@
+{
+  "spec": {
+    "metric": "semantic",
+    "rubric_version": 1,
+    "guide": "Synthetic marker-edit task. Use <u>...</u> or <U>...</U> around the given target occurrence only, keep all words and punctuation in place.",
+    "requirements": [
+      {"id":"MARK","requirement":"Underline exactly the requested occurrence with u tags.","question":"Which occurrence is underlined?","scoring_rule":"Only the requested occurrence may be underlined. Tag case is immaterial."},
+      {"id":"TEXT","requirement":"Preserve the passage exactly once markers are stripped.","question":"Is all passage text preserved?","scoring_rule":"Require the same passage after removing the underline markers."}
+    ],
+    "preferences": [],
+    "scoring_sheet": [
+      {"id":"MARK","kind":"requirement","question":"Which occurrence is underlined?","scoring_rule":"Only the requested occurrence may be underlined. Tag case is immaterial.","scope":"","exceptions":[]},
+      {"id":"TEXT","kind":"requirement","question":"Is all passage text preserved?","scoring_rule":"Require the same passage after removing the underline markers.","scope":"","exceptions":[]}
+    ]
+  },
+  "pool": [
+    {
+      "id": "synthetic-marker-position",
+      "input": {"passage":"Mina told June she could help. Later she left.","target":"first she"},
+      "outputs": {
+        "v1": "Mina told June she could help. Later she left.",
+        "v2": "Mina told June <u>she</u> could help. Later she left.",
+        "v3": "Mina told June she could help. Later <u>she</u> left.",
+        "v4": "Mina told June <U>she</U> could help. Later she left."
+      },
+      "labels": {"v1":"unacceptable","v2":"acceptable","v3":"unacceptable","v4":"acceptable"},
+      "checks": [
+        {"kind":"MFT","target":"v2","acceptable":true},
+        {"kind":"MFT","target":"v3","acceptable":false},
+        {"kind":"INV","before":"v2","after":"v4","criterion_id":"MARK"},
+        {"kind":"DIR","better":"v2","worse":"v3","criterion_id":"MARK"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,133 @@
+"""Compose observed repairs across rounds; only replay edits that passed their local audit."""
+from copy import deepcopy
+
+from .pipeline import validate_pipeline
+
+
+def merge_repairs(current, sources):
+    """Three-way merge by step ID. Two conflicting changes require another experiment."""
+    steps = deepcopy(current["steps"])
+    required_steps = set()
+    for source in sources:
+        parent = source["parent"]["steps"]
+        child = source["candidate"]["steps"]
+        old = {s["id"]: s for s in parent}
+        new = {s["id"]: s for s in child}
+        required_steps.update(key for key, step in new.items() if old.get(key) != step)
+        if [s["id"] for s in parent if s["id"] in new] != [s["id"] for s in child if s["id"] in old]:
+            raise ValueError("Cannot compose reordered steps automatically")
+        for key, before in old.items():
+            after = new.get(key)
+            if before == after:
+                continue
+            index = next((i for i, step in enumerate(steps) if step["id"] == key), None)
+            actual = steps[index] if index is not None else None
+            if actual == after:
+                continue
+            if actual != before:
+                raise ValueError(f"Conflicting changes to step {key}")
+            if after is None:
+                steps.pop(index)
+            else:
+                steps[index] = deepcopy(after)
+        for index, step in enumerate(child):
+            if step["id"] in old:
+                continue
+            existing = next((s for s in steps if s["id"] == step["id"]), None)
+            if existing == step:
+                continue
+            if existing is not None:
+                raise ValueError(f"Conflicting additions for step {step['id']}")
+            # Preserve the child's order relative to surviving parent steps.
+            following = {s["id"] for s in child[index + 1:] if s["id"] in old}
+            pos = next((i for i, s in enumerate(steps) if s["id"] in following), len(steps))
+            steps.insert(pos, deepcopy(step))
+    merged = {"steps": steps}
+    validate_pipeline(merged)
+    reachable = {steps[-1]["id"]}
+    for step in reversed(steps):
+        if step["id"] in reachable:
+            reachable.update(step["sources"])
+    if required_steps - reachable:
+        raise ValueError("A composed repair would no longer contribute to the output")
+    return merged
+
+
+def composition_sources(cp):
+    """Keep the original output and audit contract locally; send only development evidence."""
+    sources = {}
+    version = cp["spec"].get("rubric_version", 1)
+    rounds = [*cp["rounds"], {"round": len(cp["rounds"]) + 1, "cases": cp["cases"],
+                              "candidates": cp["candidates"]}]
+    for rd in rounds:
+        for row in rd["cases"]:
+            origin = row.get("repair_origin")
+            if not origin or not row.get("intervention") or origin["rubric_version"] != version:
+                continue
+            arm = rd["candidates"].get(origin["candidate_id"])
+            if not arm or not row.get("candidate"):
+                continue
+            comp = arm["comparison"]
+            pair = comp["pairs"][row["case_id"]]
+            if "delta" not in pair or pair["delta"] < 0 or pair["new_violations"]:
+                continue
+            key = f"{rd['round']}/{row['case_id']}"
+            sources[key] = {**origin, "case": row, "candidate": arm["pipeline"],
+                            "evidence": {"round": rd["round"], "case_id": row["case_id"],
+                                         "intervention": row["intervention"], "origin_result": pair,
+                                         "regressions": [k for k, p in comp["pairs"].items()
+                                                         if p.get("delta", 0) < 0 or p.get("new_violations")
+                                                         or p.get("readiness_regressed")]}}
+    return sources
+
+
+async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison):
+    sources = composition_sources(cp)
+    current_round = len(cp["rounds"]) + 1
+    distinct = {s["candidate_id"] for s in sources.values()}
+    if len(distinct) < 2 or not any(s["evidence"]["round"] == current_round for s in sources.values()):
+        return {"status": "skipped", "reason": "No new combination of measured repairs."}, {}
+    report = {"status": "withheld"}
+    try:
+        proposal = await call("R7_compose", {"spec": cp["spec"], "current": cp["pipeline"],
+                              "sources": {k: {"pipeline": v["candidate"], **v["evidence"]}
+                                          for k, v in sources.items()}})
+        action, keys = proposal.get("action"), proposal.get("sources")
+        if (not isinstance(proposal.get("reason"), str) or not proposal["reason"].strip()
+                or not isinstance(keys, list) or any(not isinstance(k, str) or k not in sources for k in keys)
+                or len(set(keys)) != len(keys)):
+            raise ValueError("Invalid composition evidence or source IDs.")
+        chosen = [sources[k] for k in keys]
+        report.update(action=action, sources=keys, reason=proposal["reason"])
+        if action == "keep" and not keys:
+            return {**report, "status": "kept"}, {}
+        if action == "reuse" and len(keys) == 1:
+            plan = chosen[0]["candidate"]
+        elif action == "merge" and len({s["candidate_id"] for s in chosen}) >= 2:
+            plan = merge_repairs(cp["pipeline"], chosen)
+        else:
+            raise ValueError("Composition action does not match its source count.")
+        key = digest(plan)
+        if plan == cp["pipeline"] or key in cp["candidates"]:
+            return {**report, "status": "already_compared", "pipeline_id": key}, {}
+        runs = await evaluate(call, cp["spec"], plan, dev)
+        # Keep failed compositions available for the independent selector study.
+        report["frozen_outputs"] = {k: run["output"] for k, run in runs.items()
+                                    if "output" in run and "execution_error" not in run}
+        cases = {c["id"]: c for c in dev}
+        audits = {}
+        report.update(pipeline_id=key, audits=audits)
+        for source_id, source in zip(keys, chosen):
+            case_id = source["case"]["case_id"]
+            run = runs[case_id]
+            if "error" in run or "execution_error" in run:
+                raise ValueError(f"Composition failed on source case {case_id}")
+            audits[source_id] = await review_repair(call, cp["spec"], cases[case_id], source["parent"], plan,
+                                                    source["before_output"], run["output"], source["case"])
+        if not all(a["passed"] for a in audits.values()):
+            return report, {}
+        arm = {"pipeline": plan, "runs": runs, "comparison": comparison(cp["runs"], runs)}
+        report.pop("frozen_outputs")  # The accepted arm already owns these outputs.
+        return {**report, "status": "compared"}, {key: arm}
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
+        return {**report, "reason": str(error)}, {}

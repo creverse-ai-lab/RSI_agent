@@ -1,0 +1,10 @@
+{
+  "project": "labels-from-guide",
+  "guide": "입력 records 배열에서 active가 true인 항목의 label만 원래 순서대로 JSON 배열로 반환한다. 해당 항목이 없으면 빈 배열을 반환한다.",
+  "metric": "semantic",
+  "dev": [
+    {"id": "mixed", "input": {"records": [{"label": "blue", "active": false}, {"label": "red", "active": true}]}},
+    {"id": "empty", "input": {"records": []}}
+  ],
+  "final": [{"id": "ordered", "input": {"records": [{"label": "z", "active": true}, {"label": "a", "active": true}]}}]
+}

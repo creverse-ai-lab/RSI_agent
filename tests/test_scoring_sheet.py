@@ -1,0 +1,93 @@
+"""Frozen questions, independent evidence and bounded rubric clarification."""
+import unittest
+from copy import deepcopy
+from unittest.mock import AsyncMock
+
+from rsi.reliability import build_scoring_sheet, grade_output, repeat_status
+from rsi.rubric import audit
+
+
+class SheetTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.spec = {"metric": "semantic", "guide": "Local clues may resolve vocabulary questions.",
+                     "requirements": [{"id": "G1", "requirement": "Support the unique key.",
+                                       "question": "How many answers fit?", "scoring_rule": "Exactly one."},
+                                      {"id": "G2", "requirement": "Review local clues.",
+                                       "question": "Does one adjacent clue settle the answer?",
+                                       "scoring_rule": None, "applies_when": "vocabulary"}],
+                     "preferences": []}
+        self.spec["scoring_sheet"] = build_scoring_sheet(self.spec)
+        self.case = {"id": "example", "input": "vocabulary", "expected": "blue"}
+        self.question = "Can one adjacent clue suffice?"
+        self.reply = {"score": None, "readiness": "unscorable", "reason": "One key, policy unclear.",
+                      "violations": [], "rubric_gaps": [self.question],
+                      "assessments": [{"id": "G1", "observation": "Only blue fits.", "status": "met"},
+                                      {"id": "G2", "observation": "The next word selects blue.",
+                                       "status": "cannot_assess", "cause": "policy", "question": self.question}]}
+
+    async def test_independent_observations_survive_policy_hold_and_reach_audit(self):
+        grade = await grade_output(AsyncMock(return_value=self.reply), self.spec, self.case, "blue")
+        self.assertEqual(grade["assessments"], self.reply["assessments"])
+        judge = AsyncMock(return_value={"proposals": [], "reason": "Missing permission", "unresolved": [
+            {"question": self.question, "case_ids": ["example"]}]})
+        _, report = await audit(judge, self.spec, [], [self.case], {"example": {"output": "blue", "grade": grade}}, {}, [])
+        self.assertEqual(report["status"], "unresolved")
+        view = judge.await_args.args[1]["development"][0]["observations"][0]["grading"]
+        self.assertEqual(view["assessments"][0]["status"], "met")
+        self.assertNotIn("score", view)
+
+    async def test_evidence_abstention_is_not_a_missing_policy(self):
+        reply = deepcopy(self.reply)
+        reply["assessments"].pop(1)
+        reply["assessments"][0].update(status="cannot_assess", cause="evidence", question="Where is the source?")
+        reply["assessments"].append({"id": "G2", "status": "not_applicable", "observation": "Different task."})
+        reply.update(rubric_gaps=[], evidence_gaps=["Where is the source?"])
+        grade = await grade_output(AsyncMock(return_value=reply), self.spec, self.case, "blue")
+        self.assertIsNone(grade["score"])
+        self.assertEqual(grade["rubric_gaps"], [])
+
+    async def test_validation_rejects_missing_duplicated_or_invented_dispositions(self):
+        a, b = self.reply["assessments"]
+        for change in ({"assessments": [a]}, {"assessments": [a, a]}, {"assessments": [a, {**b, "id": "fake"}]},
+                       {"assessments": [a, {**b, "status": "met"}]}, {"score": 1, "readiness": "ready"},
+                       {"score": 0.5, "readiness": "edit", "violations": ["G1"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                await grade_output(AsyncMock(return_value={**self.reply, **change}), self.spec, self.case, "blue")
+
+    async def test_supported_scoped_clarification_rescores_original_criterion(self):
+        proposal = {"clarifies_id": "G2", "criterion": "A local clue is permitted.", "check": "Is a local clue sufficient?",
+                    "scope": "vocabulary", "source": "guide", "quote": self.spec["guide"], "case_ids": ["example"]}
+
+        async def r10(role, payload):
+            if payload["mode"] == "audit":
+                return {"reason": "found the clause", "proposals": [proposal], "unresolved": []}
+            return {"verdicts": [{"id": payload["proposals"][0]["id"], "status": "supported", "reason": "Scoped in guide."}]}
+
+        revised, report = await audit(r10, self.spec, [], [self.case], {"example": {"output": "blue", "grade": self.reply}}, {}, [])
+        self.assertEqual(report["status"], "revised")
+        rule = revised["scoring_sheet"][1]["clarifications"][0]
+        self.assertEqual(rule["scope"], "vocabulary")
+        self.assertNotIn("clarifications", self.spec["scoring_sheet"][1])
+        known = {**self.reply, "score": 1, "readiness": "ready", "rubric_gaps": [],
+                 "assessments": [self.reply["assessments"][0], {"id": "G2", "observation": "One clue.",
+                                                                "status": "met", "rule_id": rule["id"]}]}
+        await grade_output(AsyncMock(return_value=known), revised, self.case, "blue")
+        other = deepcopy(known)
+        other["assessments"][1] = {"id": "G2", "observation": "Type exempt.", "status": "not_applicable"}
+        self.assertEqual(repeat_status(known, other), "unstable")
+
+    def test_gold_only_and_duplicate_criteria(self):
+        self.assertEqual(build_scoring_sheet({"requirements": [], "preferences": []})[0]["id"], "REFERENCE")
+        with self.assertRaisesRegex(ValueError, "unique"):
+            build_scoring_sheet({**self.spec, "preferences": [{"id": "G1", "preference": "brief"}]})
+
+    async def test_uncertain_single_reviewer_preference_does_not_block_known_requirements(self):
+        spec = {**self.spec, "requirements": self.spec["requirements"][:1],
+                "preferences": [{"id": "P1", "preference": "Avoid blue.", "uncertainty": "One reviewer only."}]}
+        spec["scoring_sheet"] = build_scoring_sheet(spec)
+        reply = {**self.reply, "score": 1, "readiness": "ready", "rubric_gaps": [],
+                 "assessments": [self.reply["assessments"][0],
+                                 {"id": "P1", "observation": "No independent support.", "status": "cannot_assess",
+                                  "cause": "policy", "question": "Does the preference generalize?"}]}
+        grade = await grade_output(AsyncMock(return_value=reply), spec, self.case, "blue")
+        self.assertEqual(grade["readiness"], "ready")

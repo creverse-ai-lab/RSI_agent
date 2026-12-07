@@ -1,0 +1,861 @@
+"""Case-local optimizer roles. Each call starts with a fresh, explicit input."""
+
+import asyncio
+import json
+import re
+from copy import deepcopy
+
+from .model import BudgetExceeded
+from .pipeline import OPS, PipelineExecutionError, validate_pipeline
+from .reliability import grade_output, readiness, repeat_status, same_output
+
+NEEDS = {
+    "select_input", "preserve_content", "format", "transform", "interpret",
+    "missing_fact", "wiring", "evaluate", "unknown",
+}
+
+
+def strings(value, field):
+    if not isinstance(value, list) or not all(isinstance(s, str) and s.strip() for s in value):
+        raise ValueError(f"{field} must be a list of nonempty strings")
+    return value
+
+
+def required_text(data, key):
+    if not isinstance(data, dict) or not isinstance(data.get(key), str) or not data[key].strip():
+        raise ValueError(f"Missing or invalid {key}")
+    return data[key]
+
+
+async def verdict(call, role, payload, allowed, evidence=None):
+    try:
+        data = await call(role, payload)
+        if required_text(data, "status") not in allowed:
+            raise ValueError(f"Invalid {role} status")
+        return {"status": data["status"], "reason": required_text(data, "reason"),
+                **(evidence(data) if evidence else {})}
+    except Exception as error:
+        return {"status": "unknown", "reason": f"{role} unavailable: {error}", "incomplete": True}
+
+
+def runtime_issue(issue, pipeline, runtime_values):
+    # Only deployment-visible literals and vocabulary cross into the feasibility call.
+    valid_steps = {"input"} | {step["id"] for step in pipeline["steps"]}
+    target = issue.get("step")
+    need = issue.get("need")
+    excerpt = issue.get("runtime_excerpt")
+    return {
+        "step": target if isinstance(target, str) and target in valid_steps else None,
+        "need": need if isinstance(need, str) and need in NEEDS else "unknown",
+        "runtime_excerpt": excerpt if isinstance(excerpt, str) and excerpt in runtime_values else "",
+    }
+
+
+def execution_evidence(run):
+    """Use observed values and execution errors, excluding evaluator metadata."""
+    trace = [{k: row[k] for k in ("id", "op", "inputs", "output", "error") if k in row}
+             for row in run["trace"]]
+    return {"output": run["output"], "trace": trace}
+
+
+def verification_spec(spec):
+    return {k: spec[k] for k in ("guide", "requirements", "preferences", "scoring_sheet", "metric", "rubric_additions")
+            if k in spec}
+
+
+def verification_case(case):
+    result = {k: case[k] for k in ("input", "scope") if k in case}
+    expected = case.get("expected")
+    if isinstance(expected, dict) and "human_reviews" in expected:
+        expected = {k: value for k, value in expected.items() if k != "human_reviews"}
+    if expected is not None and expected != {}:
+        result["expected"] = expected
+    return result
+
+
+def blind_allegation(item, case, run):
+    claim = item["claim"]
+    grade = run.get("grade", {})
+    commentary = [case.get("review"), grade.get("reason")]
+    commentary.extend(row.get("observation") for row in grade.get("assessments", [])
+                      if isinstance(row, dict))
+    if any(isinstance(text, str) and text.strip() and text.casefold() in claim.casefold()
+           for text in commentary):
+        return {}
+    if re.search(r"\b(?:score|grade)\s*(?::|=|of|is)?\s*\d|\b(?:grader|evaluator|judge)\b",
+                 claim, re.IGNORECASE):
+        return {}
+    return {k: item[k] for k in ("claim", "required_fact") if k in item}
+
+
+async def extract_required_facts(call, guide):
+    if not guide.strip():
+        return []
+    response = await call("R3", {"mode": "required_facts", "guide": guide})
+    return parse_required_facts(response, guide, prefix="F")
+
+
+async def extract_case_facts(call, guide, case, reference_input_path):
+    reference = grounding_reference({"reference_input_path": reference_input_path}, case)
+    if not guide.strip() or reference is None:
+        return []
+    response = await call("R3", {"mode": "case_facts", "guide": guide, "source": reference})
+    return parse_required_facts(response, guide, prefix="C", source=reference)
+
+
+def parse_required_facts(response, guide, *, prefix, source=None):
+    rows = response.get("facts")
+    if not isinstance(rows, list):
+        raise ValueError("R3 did not return required facts")
+    facts = []
+    seen = set()
+    for row in rows:
+        fact = required_text(row, "text")
+        quote = required_text(row, "guide_quote")
+        if quote not in guide:
+            raise ValueError("Required fact does not cite an exact guide excerpt")
+        provenance = {}
+        if source is not None:
+            provenance["source_location"] = evidence_at(source, row.get("source_location"), (["source"],))
+        key = " ".join(fact.casefold().split())
+        if key not in seen:
+            facts.append({"id": f"{prefix}{len(facts) + 1}", "text": fact, "guide_quote": quote, **provenance})
+            seen.add(key)
+    return facts
+
+
+_OUTPUT_ROOTS = (["actual", "output"], ["output"])
+_REFERENCE_ROOTS = (["reference_grounding", "reference"], ["reference"])
+
+
+def evidence_at(value, location, wrappers=()):
+    if not isinstance(location, dict) or set(location) != {"path", "excerpt"}:
+        raise ValueError("Evidence needs a path and literal excerpt")
+    excerpt = required_text(location, "excerpt")
+    path = location["path"]
+    try:
+        selected = protected_value(value, {"path": path})
+    except ValueError:
+        # Accept a request-relative path only if it names this specific evidence channel.
+        prefix = next((w for w in wrappers if isinstance(path, list) and path[:len(w)] == w), None)
+        if prefix is None:
+            raise
+        path = path[len(prefix):]
+        selected = protected_value(value, {"path": path})
+    literal = selected if isinstance(selected, str) else json.dumps(selected, ensure_ascii=False)
+    if excerpt not in literal:
+        raise ValueError("Evidence excerpt is absent from its cited location")
+    return {"path": path, "excerpt": excerpt}
+
+
+def read_coverage(report, facts, output, gaps):
+    lens = "required fact coverage"
+    rows = report.get("coverage")
+    if not isinstance(rows, list):
+        gaps.append({"lens": lens, "reason": "Missing per-fact coverage"})
+        rows = []
+    keyed = {}
+    seen = set()
+    known = {fact["id"] for fact in facts}
+    for row in rows:
+        try:
+            fact_id = required_text(row, "fact_id")
+            if fact_id not in known or fact_id in seen:
+                keyed.pop(fact_id, None)
+                raise ValueError(f"Unknown or duplicate required fact ID {fact_id}")
+            seen.add(fact_id)
+            status = required_text(row, "status")
+            if status not in {"covered", "missing", "uncertain", "not_applicable"}:
+                raise ValueError(f"Unknown coverage status for {fact_id}")
+            locations = row.get("locations")
+            if not isinstance(locations, list) or (status == "covered" and not locations):
+                raise ValueError(f"Covered fact {fact_id} requires output locations")
+            keyed[fact_id] = {"fact_id": fact_id, "status": status,
+                              "locations": [evidence_at(output, loc, _OUTPUT_ROOTS) for loc in locations],
+                              "reason": required_text(row, "reason")}
+        except (ValueError, TypeError) as error:
+            gaps.append({"lens": lens, "reason": str(error)})
+    for fact in facts:
+        if fact["id"] not in keyed:
+            gaps.append({"lens": lens, "reason": f"No usable coverage for {fact['id']}"})
+    return [keyed[fact["id"]] for fact in facts if fact["id"] in keyed]
+
+
+def diagnostic_facts(spec, case_facts):
+    facts = {}
+    for fact in [*spec.get("required_facts", []), *(case_facts or [])]:
+        key = " ".join(fact["text"].casefold().split())
+        facts.setdefault(key, fact)
+    return list(facts.values())
+
+
+async def recheck_fact_coverage(call, facts, case_input, before, baseline_output, probe, remaining):
+    applicable = {row["fact_id"]: row["status"] for row in before if row["status"] in {"missing", "covered"}}
+    frozen = [fact for fact in facts if fact["id"] in applicable]
+    empty = {"rows": [], "transitions": []}
+    if not frozen:
+        return {**empty, "status": "skipped", "reason": "No validated applicable baseline facts"}
+    if "output" not in probe or "execution_error" in probe:
+        return {**empty, "status": "skipped", "reason": "No successful repair probe output"}
+    if same_output(baseline_output, probe["output"]):
+        return {**empty, "status": "skipped", "reason": "Repair probe output did not change"}
+    if getattr(call, "remaining", remaining) <= 1:
+        return {**empty, "status": "skipped", "reason": "Insufficient request budget for optional coverage recheck"}
+    gaps = []
+    try:
+        response = await call("R3", {"mode": "details", "lens": "required fact coverage",
+                                     "required_facts": frozen, "case": {"input": case_input},
+                                     "actual": {"output": probe["output"]}})
+        rows = read_coverage(response, frozen, probe["output"], gaps)
+    except Exception as error:  # noqa: BLE001 - optional coverage evidence must not affect promotion.
+        return {**empty, "status": "unavailable", "reason": str(error)}
+    transitions = []
+    for row in rows:
+        fact_id = row["fact_id"]
+        old, new = applicable[fact_id], row["status"]
+        status = {("missing", "covered"): "restored", ("covered", "missing"): "lost",
+                  ("missing", "missing"): "unchanged", ("covered", "covered"): "unchanged"}.get(
+                      (old, new), "unresolved")
+        transitions.append({"fact_id": fact_id, "before": old, "after": new, "status": status})
+    return {"status": ("partial" if rows else "unavailable") if gaps else "checked",
+            "rows": rows, "transitions": transitions, "gaps": gaps}
+
+
+async def diagnose(call, spec, case, base, baseline_run, history, *,
+                   coverage=None, case_facts=None):
+    view = {"spec": spec, "case": case, "actual": baseline_run, "pipeline": base, "history": history}
+    features = spec.get("research_features", {})
+    items, gaps = [], []
+    try:
+        overview = await call("R3", {"mode": "overview", **view})
+        lenses = list(dict.fromkeys(strings(overview.get("lenses"), "lenses")))
+    except Exception as error:
+        if not features.get("finesure"):
+            raise
+        lenses = []
+        gaps.append({"lens": "overview", "reason": str(error)})
+    details = [(lens, {}) for lens in lenses]
+    facts = []
+    if features.get("finesure"):
+        facts = diagnostic_facts(spec, case_facts)
+        if spec.get("required_facts_error"):
+            gaps.append({"lens": "required fact coverage", "reason": spec["required_facts_error"]})
+    if facts and "execution_error" not in baseline_run:
+        details.append(("required fact coverage", {"required_facts": facts}))
+    reports = await asyncio.gather(*(call("R3", {"mode": "details", "lens": lens, **view, **extra})
+                                     for lens, extra in details), return_exceptions=True)
+    for (lens, extra), report in zip(details, reports):
+        if isinstance(report, Exception):
+            gaps.append({"lens": lens, "reason": str(report)})
+            continue
+        if extra and isinstance(report, dict):
+            checked = read_coverage(report, facts, baseline_run["output"], gaps)
+            if coverage is not None:
+                coverage.extend(checked)
+            by_id = {fact["id"]: fact for fact in facts}
+            for row in checked:
+                if row["status"] != "missing":
+                    continue
+                fact = by_id[row["fact_id"]]
+                items.append({
+                    "id": f"i{len(items) + 1}", "lens": lens, "repair_attempted": False,
+                    "claim": f"The output omits the required fact: {fact['text']}",
+                    "evidence": row["reason"], "alternative": "The output may convey the fact indirectly.",
+                    "need": "preserve_content", "step": base["steps"][-1]["id"], "runtime_excerpt": "",
+                    "required_fact": fact,
+                })
+            continue
+        if not isinstance(report, dict) or not isinstance(report.get("items"), list):
+            gaps.append({"lens": lens, "reason": "Missing diagnostic checklist"})
+            continue
+        for raw in report["items"]:
+            try:
+                item = {k: required_text(raw, k) for k in ("claim", "evidence", "alternative")}
+                item.update({k: raw.get(k) for k in ("need", "step", "runtime_excerpt")})
+            except ValueError as error:
+                gaps.append({"lens": lens, "reason": str(error)})
+                continue
+            item.update(id=f"i{len(items) + 1}", lens=lens, repair_attempted=False)
+            items.append(item)
+    return items, gaps
+
+
+def atomic_claims(data, output, reference):
+    rows = data.get("atomic_claims")
+    if not isinstance(rows, list) or len(rows) > 8:
+        raise ValueError("R4 needs at most eight atomic claims for the contested part")
+    claims = []
+    for row in rows:
+        status = required_text(row, "status")
+        if status not in {"supported", "contradicted", "insufficient"}:
+            raise ValueError("Unknown atomic claim status")
+        locations = row.get("reference_locations")
+        if not isinstance(locations, list) or (status != "insufficient" and not locations):
+            raise ValueError("Supported or contradicted claims require reference evidence")
+        claims.append({
+            "claim": required_text(row, "claim"), "status": status,
+            "output_location": evidence_at(output, row.get("output_location"), _OUTPUT_ROOTS),
+            "reference_locations": [evidence_at(reference, loc, _REFERENCE_ROOTS) for loc in locations],
+        })
+    return {"atomic_claims": claims}
+
+
+def operational_prerequisites(data):
+    row = data.get("prerequisites")
+    details = {key: required_text(row, key) for key in
+               ("subgoal", "runtime_fact", "fact_status", "operation", "operation_status")}
+    statuses = {details["fact_status"], details["operation_status"]}
+    if not statuses <= {"available", "missing", "unknown", "not_needed"}:
+        raise ValueError("Invalid runtime fact or operation status")
+    status = "impossible" if "missing" in statuses else "unknown" if "unknown" in statuses else "possible"
+    if data["status"] != status:
+        raise ValueError("Feasibility verdict conflicts with its prerequisites")
+    if details["operation_status"] == "available" and details["operation"] not in OPS:
+        raise ValueError("Available operation is not declared")
+    return {"prerequisites": details}
+
+
+def grounding_reference(spec, case):
+    if case.get("reference") is not None:
+        return case["reference"]
+    path = spec.get("reference_input_path")
+    if path is None:
+        return None
+    try:
+        return protected_value(case["input"], {"path": path})
+    except ValueError:
+        return None
+
+
+async def verify_item(call, spec, case, base, baseline_run, item, visible_literals):
+    features = spec.get("research_features", {})
+    operational = {
+        "guide": spec["guide"], "input": case["input"], "output": baseline_run["output"],
+        "trace": baseline_run["trace"], "pipeline": base,
+        "suspected_operation": runtime_issue(item, base, visible_literals),
+    }
+    validity = {"item": item.copy(), "spec": spec, "case": case, "actual": baseline_run}
+    if features.get("blind_verifier"):
+        validity = {
+            "blind_verifier": True, "item": {**operational["suspected_operation"],
+                                             **blind_allegation(item, case, baseline_run)},
+            "spec": verification_spec(spec), "case": verification_case(case),
+            "actual": execution_evidence(baseline_run),
+        }
+    reference = grounding_reference(spec, case) if features.get("refchecker") else None
+    refcheck = features.get("refchecker") and reference is not None
+    if refcheck:
+        validity["reference_grounding"] = {"reference": reference}
+    toolbh = features.get("toolbh")
+    if toolbh:
+        operational["inspect_prerequisites"] = True
+    valid, feasible = await asyncio.gather(
+        verdict(call, "R4", validity, {"confirmed", "rejected", "unknown"},
+                (lambda data: atomic_claims(data, baseline_run["output"], reference)) if refcheck else None),
+        verdict(call, "R5", operational, {"possible", "impossible", "unknown"},
+                operational_prerequisites if toolbh else None),
+    )
+    item["validity"], item["feasibility"] = valid, feasible
+    if valid["status"] != "confirmed":
+        item["reason"] = valid["reason"]
+    elif feasible["status"] != "possible":
+        item["reason"] = feasible["reason"]
+    else:
+        item["reason"] = "Eligible for experiment selection"
+    item["status"] = "deferred"
+
+
+async def upstream_feedback(call, base, baseline_run, items, remaining):
+    """Get one independent diagnostic response for observed upstream components."""
+    trace = execution_evidence(baseline_run)["trace"]
+    if len(trace) < 2 or not items:
+        return []
+    # Only observed ancestors of the final observed stage can explain its value.
+    steps = {step["id"]: step for step in base["steps"]}
+    upstream = set()
+    sources = list(steps[trace[-1]["id"]]["sources"])
+    while sources:
+        source = sources.pop()
+        if source in steps and source not in upstream:
+            upstream.add(source)
+            sources.extend(steps[source]["sources"])
+    eligible = {row["id"]: row for row in trace[:-1] if row["id"] in upstream}
+    if not eligible:
+        return []
+    if getattr(call, "remaining", remaining) <= 1:
+        raise BudgetExceeded("Upstream diagnosis skipped to reserve the request for R6")
+    symptoms = {item["id"]: item for item in items}
+    response = await call("R3", {
+        "mode": "backward", "actual_output": baseline_run["output"], "trace": trace,
+        "upstream_steps": [steps[step] for step in eligible],
+        "symptoms": [{k: item[k] for k in ("id", "claim", "step", "validity")} for item in items],
+    })
+    rows = response.get("feedback")
+    if not isinstance(rows, list) or len(rows) > len(items):
+        raise ValueError("R3 backward diagnosis needs at most one response per symptom")
+    feedback = {}
+    for row in rows:
+        item_id = required_text(row, "item_id")
+        step = required_text(row, "step")
+        if item_id not in symptoms or item_id in feedback or step not in eligible:
+            raise ValueError("Backward diagnosis used an unknown symptom or ineligible step")
+        feedback[item_id] = {
+            "item_id": item_id, "step": step, "evidence": evidence_at(eligible[step], row.get("evidence")),
+            "direction": required_text(row, "direction"), "alternative": required_text(row, "alternative"),
+        }
+    return list(feedback.values())
+
+
+class PatchPreconditionError(ValueError):
+    def __init__(self, message, edit_offset, index, expected, actual):
+        super().__init__(message)
+        self.details = {"edit_offset": edit_offset, "step_index": index,
+                        "expected_before": expected, "actual_before": actual}
+
+
+def previous_patch_writer(applied, current_edits, failure):
+    """Identify a committed writer only for a value conflict on the same named step."""
+    expected, actual = failure["expected_before"], failure["actual_before"]
+    if (not isinstance(expected, dict) or not isinstance(actual, dict)
+            or not isinstance(actual.get("id"), str) or expected.get("id") != actual["id"]):
+        return None
+    # Edits before the failing edit may have changed this step inside the rejected proposal.
+    for item_id, edits in reversed([*applied, (None, current_edits[:failure["edit_offset"]])]):
+        for offset in reversed(range(len(edits))):
+            edit = edits[offset]
+            if edit["before"] == edit["after"]:
+                continue
+            if any(isinstance(value, dict) and value.get("id") == actual["id"]
+                   for value in (edit["before"], edit["after"])):
+                if item_id is not None and edit["after"] == actual:
+                    return {"item_id": item_id, "edit_offset": offset}
+                return None
+    return None
+
+
+def splice_pipeline(pipeline, edits):
+    """Apply one item's edits atomically, validating value and index preconditions."""
+    if not isinstance(edits, list):
+        raise ValueError("edits must be a list")
+    steps = deepcopy(pipeline["steps"])
+    for offset, edit in enumerate(edits):
+        if not isinstance(edit, dict) or not {"index", "before", "after"} <= edit.keys():
+            raise ValueError("An edit requires index, before and after")
+        index, before, after = edit["index"], edit["before"], edit["after"]
+        if type(index) is not int or not 0 <= index <= len(steps):
+            raise PatchPreconditionError("Step index is out of bounds", offset, index, before, None)
+        if after is not None and not isinstance(after, dict):
+            raise ValueError("Replacement must be a step object")
+        if index == len(steps) and before is None and after is not None:
+            steps.append(after)
+        elif index == len(steps) or before != steps[index]:
+            raise PatchPreconditionError("Step precondition no longer matches", offset, index, before,
+                                         steps[index] if index < len(steps) else None)
+        elif after is None:
+            steps.pop(index)
+        else:
+            steps[index] = after
+    updated = {"steps": steps}
+    validate_pipeline(updated)
+    if updated == pipeline:
+        raise ValueError("No change to the pipeline")
+    return updated
+
+
+def single_experiment(route, items):
+    if not isinstance(route, dict) or route.get("route") not in {
+        "change", "observe", "evaluator", "rubric_gap", "defer", "keep"
+    }:
+        raise ValueError("Unknown experiment route")
+    for key in ("reason", "hypothesis", "falsifier"):
+        required_text(route, key)
+    ids = strings(route.get("ids"), "ids")
+    known = {item["id"]: item for item in items}
+    if len(set(ids)) != len(ids) or any(i not in known for i in ids):
+        raise ValueError("Router used duplicate or unknown item IDs")
+    selected = [known[i] for i in ids]
+    if route["route"] == "change" and (not selected or any(
+        row["validity"]["status"] != "confirmed" or row["feasibility"]["status"] != "possible"
+        for row in selected
+    )):
+        raise ValueError("Change requires a confirmed and feasible item for every selected ID")
+    if route["route"] == "rubric_gap":
+        required_text(route, "rubric_question")
+    return selected
+
+
+def read_audit(response, items):
+    rows = response.get("items")
+    if not isinstance(rows, list) or len(rows) != len(items):
+        raise ValueError("R8 did not return one disposition for each checklist item")
+    keyed = {}
+    for row in rows:
+        key = required_text(row, "id")
+        if key in keyed or required_text(row, "status") not in {"reflected", "deferred", "regressed"}:
+            raise ValueError("Invalid R8 item ID or status")
+        keyed[key] = {"status": row["status"], "reason": required_text(row, "reason")}
+    if set(keyed) != {item["id"] for item in items}:
+        raise ValueError("R8 checklist IDs do not match")
+    return keyed, strings(response.get("side_effects"), "side_effects")
+
+
+def protected_value(output, rule):
+    path = rule.get("path")
+    if not isinstance(path, list):
+        raise ValueError("preserve.path must be a list of JSON keys or indices")
+    value = output
+    for key in path:
+        if isinstance(value, dict) and isinstance(key, str) and key in value:
+            value = value[key]
+        elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+            value = value[key]
+        else:
+            raise ValueError(f"Missing protected output path {path!r}")
+    ignore = strings(rule.get("ignore_literals", []), "preserve.ignore_literals")
+    if ignore:
+        if not isinstance(value, str):
+            raise ValueError("ignore_literals only applies to a text field")
+        for token in sorted(set(ignore), key=lambda token: (-len(token), token)):
+            value = value.replace(token, "")
+    return value
+
+
+def intervention_contract(route, selected, pipeline, case_id, baseline_run):
+    roles = route.get("component_roles", {})
+    available = {step["id"] for step in pipeline["steps"]}
+    if not isinstance(roles, dict) or any(key not in available or not isinstance(role, str) or not role.strip()
+                                          for key, role in roles.items()):
+        raise ValueError("component_roles must map existing step IDs to their distinct responsibilities")
+    preserve = route.get("preserve", [])
+    if not isinstance(preserve, list):
+        raise ValueError("preserve must be a list of output invariants")
+    for rule in preserve:
+        if not isinstance(rule, dict) or set(rule) - {"path", "ignore_literals", "reason"}:
+            raise ValueError("Unknown output preservation rule")
+        required_text(rule, "reason")
+        protected_value(baseline_run["output"], rule)
+    for key in ("expected_behavior", "risk", "new_component_role"):
+        if key in route:
+            required_text(route, key)
+    step_indices = {row["id"]: index for index, row in enumerate(baseline_run["trace"])}
+    evidence = []
+    for item in selected:
+        row = {key: item.get(key) for key in ("id", "step", "claim", "evidence", "validity", "feasibility")}
+        row["trace_index"] = step_indices.get(row["step"]) if isinstance(row["step"], str) else None
+        evidence.append(row)
+    if "component_roles" in route and not roles and "new_component_role" not in route:
+        raise ValueError("Change needs an authorized existing or new component")
+    return {"case_id": case_id, "case_evidence": evidence, "new_component_role": route.get("new_component_role"),
+            "expected_behavior": route.get("expected_behavior") or route["hypothesis"],
+            "risk": route.get("risk") or route["falsifier"], "component_roles": roles, "preserve": preserve}
+
+
+def repair_record(case):
+    """Project checkpoint evidence in patch processing order, including older runs."""
+    by_id = {item["id"]: item for item in case.get("items", [])}
+    experiment = case.get("experiment", {})
+    ids = experiment.get("ids")
+    if ids is None:
+        ids = [key for key, item in by_id.items() if item.get("repair_attempted")]
+    changes = []
+    for key in ids:
+        item = by_id.get(key, {})
+        proposal = item.get("proposal") or {}
+        change = {"id": key, "step": item.get("step"), "claim": item.get("claim"),
+                  "repair_attempted": item.get("repair_attempted"), "status": item.get("status"),
+                  "patch_reason": proposal.get("reason"), "expected_check": proposal.get("check"),
+                  "reason": item.get("reason"), "audit": item.get("audit")}
+        if "edits" in proposal:
+            change["edits"] = proposal["edits"]
+        if "patch_failure" in item:
+            change["failure"] = item["patch_failure"]
+        changes.append(change)
+    record = {"repair_attempted": case.get("repair_attempted"), "outcome": case.get("repair_outcome"),
+              "reason": case.get("reason"), "side_effects": case.get("side_effects", []), "changes": changes}
+    if experiment.get("deferred_reasons"):
+        record["deferred_reasons"] = experiment["deferred_reasons"]
+    for key in ("repair_stage", "probe_mode", "before_output", "probe_error", "preservation_checks"):
+        if key in case:
+            record[key] = case[key]
+    if "output" in case.get("probe", {}):
+        record["after_output"] = case["probe"]["output"]
+    return record
+
+
+def prior_repairs(history):
+    records = []
+    for previous in history:
+        own = previous["own"]
+        if not own.get("repair_attempted"):
+            continue
+        records.append({"round": previous["round"], "rubric_version": previous["rubric_version"],
+                        **repair_record(own)})
+    return records
+
+
+async def review_repair(call, spec, case, before_plan, after_plan, before_output, after_output, case_result):
+    """Evaluate one frozen intervention on a probe or on an independently assembled plan."""
+    contract = case_result["intervention"]
+    checks = []
+    for rule in contract["preserve"]:
+        before = protected_value(before_output, rule)
+        try:
+            passed = same_output(before, protected_value(after_output, rule))
+        except ValueError:
+            passed = False
+        checks.append({"path": rule["path"], "reason": rule["reason"], "passed": passed})
+    items = case_result["items"]
+    experiment = case_result["experiment"]
+    audit = await call("R8", {
+        "spec": spec, "input": case["input"], "experiment": experiment,
+        "checklist": [{k: v for k, v in row.items() if k != "audit"} for row in items],
+        "baseline_pipeline": before_plan, "candidate_pipeline": after_plan,
+        "before_output": before_output, "after_output": after_output,
+        "intervention": contract, "preservation_checks": checks,
+    })
+    verdicts, effects = read_audit(audit, items)
+    effects += [f"Protected path {check['path']!r} changed: {check['reason']}" for check in checks
+                if not check["passed"]]
+    selected = set(experiment["ids"])
+    reflected = {row["id"] for row in items if row["status"] == "applied"
+                 and verdicts[row["id"]]["status"] == "reflected"}
+    if effects or any(v["status"] == "regressed" for v in verdicts.values()):
+        reason = "R8 or a preservation check found regressions or out-of-scope changes"
+        passed = False
+    elif not selected or not selected <= reflected:
+        reason = "The selected experiment was not fully applied and verified"
+        passed = False
+    else:
+        reason = "Selected repairs are reflected and preservation checks passed"
+        passed = True
+    return {"passed": passed, "reason": reason, "items": verdicts, "side_effects": effects,
+            "preservation_checks": checks}
+
+
+async def change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history):
+    result["repair_stage"] = "authorization"
+    contract = intervention_contract(route, selected, base, case["id"], baseline_run)
+    result["intervention"] = contract
+    previous = prior_repairs(history)
+    tools = route.get("existing_tools", {})
+    if not isinstance(tools, dict) or set(tools) - {i["id"] for i in selected}:
+        raise ValueError("Existing-tool requests must address selected item IDs")
+
+    async def propose(item):
+        if item["id"] in tools:
+            request = tools[item["id"]]
+            # Direct tool reuse appends one known, deterministic operation. Custom
+            # expressions, prompt design and stage rewiring go through R7.
+            if not isinstance(request, dict) or request.get("op") not in {"strip", "select", "join", "replace"}:
+                raise ValueError("Unsupported direct tool")
+            step = {k: request[k] for k in ("id", "op", "arg", "sources")}
+            return {"edits": [{"index": len(base["steps"]), "before": None, "after": step}],
+                    "check": required_text(request, "check"), "reason": required_text(request, "reason")}
+        return await call("R7", {
+            "mode": "patch", "spec": spec, "input": case["input"], "actual_output": baseline_run["output"],
+            "experiment": route, "authorized_item": {k: v for k, v in item.items() if k != "required_fact"},
+            "pipeline": base,
+            "intervention": contract, "prior_repairs": previous,
+        })
+
+    result["repair_stage"] = "patches"
+    proposals = await asyncio.gather(*(propose(item) for item in selected), return_exceptions=True)
+    assembled = base
+    applied = []
+    for item, proposal in zip(selected, proposals):
+        if isinstance(proposal, BudgetExceeded):
+            item["reason"] = "R7 patch unavailable within the request budget"
+            item["patch_failure"] = {"stage": "proposal", "type": "BudgetExceeded"}
+            continue
+        item["repair_attempted"] = True
+        stage = "proposal"
+        try:
+            if isinstance(proposal, Exception):
+                item["patch_failure"] = {"stage": stage, "type": type(proposal).__name__}
+                item["reason"] = f"Patch withheld: {proposal}"
+                continue
+            item["proposal"] = proposal
+            reason = required_text(proposal, "reason")
+            required_text(proposal, "check")
+            if proposal.get("edits") == []:
+                item["reason"] = reason
+                continue
+            # Verify both the independent proposal and its applicability after prior edits.
+            stage = "baseline_validation"
+            splice_pipeline(base, proposal.get("edits"))
+            stage = "authorization"
+            if contract["component_roles"] or contract["new_component_role"]:
+                for edit in proposal["edits"]:
+                    if edit["before"] is None:
+                        if not contract["new_component_role"]:
+                            raise ValueError("No new component was authorized")
+                    elif edit["before"]["id"] not in contract["component_roles"]:
+                        raise ValueError(f"Unauthorized change to step {edit['before']['id']}")
+            stage = "assembly"
+            assembled = splice_pipeline(assembled, proposal["edits"])
+            applied.append((item["id"], proposal["edits"]))
+            item.update(status="applied", reason=reason)
+        except (ValueError, TypeError, KeyError) as error:
+            item["reason"] = f"Patch withheld: {error}"
+            item["patch_failure"] = {"stage": stage, "type": type(error).__name__}
+            if isinstance(error, PatchPreconditionError):
+                item["patch_failure"].update(error.details)
+                if stage == "assembly":
+                    writer = previous_patch_writer(applied, proposal["edits"], error.details)
+                    if writer is not None:
+                        item["patch_failure"]["previous_writer"] = writer
+
+    if assembled == base:
+        result["reason"] = ("No executable change; see per-item reasons"
+                            if any(item["repair_attempted"] for item in selected)
+                            else "No repair attempted within the request budget")
+        return
+    result["proposed_pipeline"] = assembled
+    result["repair_stage"] = "probe"
+    result["before_output"] = baseline_run["output"]
+    # A newly appended repair operates on the actual recorded output from this case.
+    # Replacing an earlier component still requires a fresh end-to-end run.
+    steps = base["steps"]
+    prefix = baseline_run.get("trace", [])
+    if (assembled["steps"][:len(steps)] == steps and len(prefix) == len(steps)
+            and all("source_order" in row or len(row.get("inputs", {})) == 1 for row in prefix)
+            and "execution_error" not in baseline_run and "output" in prefix[-1]
+            and same_output(prefix[-1]["output"], baseline_run["output"])):
+        result["probe_mode"] = "frozen_parent"
+        after = await run_pipeline(assembled, case["input"], reuse_prefix=prefix)
+    else:
+        result["probe_mode"] = "end_to_end"
+        after = await run_pipeline(assembled, case["input"])
+    result["probe"] = after
+    result["repair_stage"] = "audit"
+    report = await review_repair(call, spec, case, base, assembled, baseline_run["output"], after["output"], result)
+    result.update(side_effects=report["side_effects"], preservation_checks=report["preservation_checks"])
+    for item in result["items"]:
+        item["audit"] = report["items"][item["id"]]
+    if report["passed"]:
+        result["candidate"] = assembled
+    else:
+        result["reason"] = report["reason"]
+
+
+async def evaluator_audit(call, spec, case, baseline_run):
+    """Repeat the same absolute assessment on frozen evidence with a fresh judge context."""
+    original = baseline_run["grade"]
+    audit = {"baseline_grade": original, "frozen_output": baseline_run["output"],
+             "rubric_version": spec.get("rubric_version", 1)}
+    if "execution_error" in baseline_run:
+        return {**audit, "status": "stable", "independent_grade": original,
+                "reason": "The execution trace fixes the failure disposition."}
+    try:
+        repeat = await grade_output(call, spec, case, baseline_run["output"])
+        status = repeat_status(original, repeat)
+        return {**audit, "status": status, "independent_grade": repeat,
+                "reason": "Frozen-output grades agree." if status == "stable" else "Frozen-output grades disagree."}
+    except Exception as error:
+        return {**audit, "status": "error", "reason": f"Frozen-output regrade incomplete: {error}"}
+
+
+async def explore(call, spec, case, base, baseline_run, history, remaining, run_pipeline, *,
+                  case_facts=None, fact_extraction_error=None):
+    """Return a case result, retaining all known dispositions even if a later call fails."""
+    result = {"case_id": case["id"], "candidate": None, "items": [], "route": "incomplete", "reason": ""}
+    actionable = []
+    try:
+        features = spec.get("research_features", {})
+        coverage = []
+        items, gaps = await diagnose(call, spec, case, base, baseline_run, history, coverage=coverage,
+                                     case_facts=case_facts)
+        if features.get("finesure") and fact_extraction_error:
+            gaps.append({"lens": "required fact coverage", "reason": fact_extraction_error})
+        result.update(items=items, diagnostic_gaps=gaps)
+        if features.get("finesure"):
+            result["fact_coverage"] = coverage
+        visible_literals = json.dumps([case["input"], baseline_run["output"], baseline_run["trace"]],
+                                      ensure_ascii=False)
+        await asyncio.gather(*(verify_item(call, spec, case, base, baseline_run, item, visible_literals)
+                               for item in items))
+        actionable = [i for i in items if i["validity"]["status"] == "confirmed"
+                      and i["feasibility"]["status"] == "possible"]
+        routing = {
+            "checklist": items, "diagnostic_gaps": gaps, "history": history,
+            "remaining_calls": getattr(call, "remaining", remaining),
+            "spec": spec, "pipeline": base, "baseline_grade": baseline_run.get("grade"),
+            "case_id": case["id"], "baseline_output": baseline_run["output"],
+        }
+        if features.get("textgrad"):
+            confirmed = [item for item in items if item["validity"]["status"] == "confirmed"]
+            feedback = []
+            try:
+                feedback = await upstream_feedback(call, base, baseline_run, confirmed, remaining)
+            except Exception as error:  # noqa: BLE001 - optional model feedback must not stop routing.
+                gaps.append({"lens": "upstream diagnosis", "reason": str(error)})
+            result["upstream_feedback"] = routing["upstream_feedback"] = feedback
+            routing["remaining_calls"] = getattr(call, "remaining", remaining)
+        route = await call("R6", routing)
+        selected = single_experiment(route, items)
+        if route["route"] == "keep" and (actionable or readiness(baseline_run["grade"]) != "ready"):
+            # Older router responses used keep for both clean cases and deferred repairs.
+            route = {**route, "route": "defer", "ids": []}
+            selected = []
+        result.update(route=route["route"], reason=route["reason"], experiment=route)
+        deferred = route.get("deferred_reasons", {})
+        if not isinstance(deferred, dict):
+            raise ValueError("deferred_reasons must map checklist IDs to reasons")
+        selected_ids = {item["id"] for item in selected}
+        for item in items:
+            if item["validity"]["status"] == "confirmed" and item["feasibility"]["status"] == "possible":
+                if item["id"] in selected_ids:
+                    item["reason"] = f"{route['route']} experiment: {route['reason']}"
+                else:
+                    reason = deferred.get(item["id"])
+                    if not isinstance(reason, str) or not reason.strip():
+                        reason = "Not selected; R6 supplied no item-specific reason"
+                        result.setdefault("diagnostic_gaps", []).append({"id": item["id"], "reason": reason})
+                    item["reason"] = reason
+        if route["route"] == "change":
+            # A new experiment must authorize its edit surface before R7 sees it.
+            # Older stored experiments can still be inspected/replayed independently.
+            for key in ("expected_behavior", "risk"):
+                required_text(route, key)
+            if "component_roles" not in route or "preserve" not in route:
+                raise ValueError("Change requires explicit component roles and preservation checks")
+            await change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history)
+        elif route["route"] == "observe":
+            replay = await run_pipeline(base, case["input"])
+            result["observation"] = {"trace": replay["trace"], "output": replay["output"],
+                                     "output_changed": replay["output"] != baseline_run["output"]}
+        elif route["route"] == "evaluator":
+            report = await evaluator_audit(call, spec, case, baseline_run)
+            result["evaluator_audit"] = report
+            if report["status"] == "error":
+                result.update(incomplete=True, reason=report["reason"])
+        elif route["route"] == "rubric_gap":
+            if spec["metric"] == "exact":
+                raise ValueError("A fixed exact-match metric has no model-defined rubric to amend")
+            result["rubric_question"] = route["rubric_question"]
+        if gaps or any(item[field].get("incomplete") for item in items for field in ("validity", "feasibility")):
+            result["incomplete"] = True
+    except Exception as error:
+        result.update(candidate=None, incomplete=True, reason=f"Case experiment incomplete: {error}")
+        if result.get("repair_stage") == "probe":
+            result["probe_error"] = {"type": type(error).__name__, "reason": str(error)}
+            if isinstance(error, PipelineExecutionError):
+                result["probe_error"].update(step=error.step_id, trace=error.trace)
+        for item in result["items"]:
+            item.setdefault("status", "deferred")
+            item.setdefault("reason", result["reason"])
+    if spec.get("research_features", {}).get("finesure") and result["route"] == "change":
+        result["post_repair_fact_coverage"] = await recheck_fact_coverage(
+            call, diagnostic_facts(spec, case_facts), case["input"], result["fact_coverage"],
+            baseline_run["output"], result.get("probe", {}), remaining)
+    result["repair_attempted"] = any(item["repair_attempted"] for item in result["items"])
+    if result["candidate"] is not None:
+        outcome = "candidate"
+    elif result["repair_attempted"]:
+        outcome = "attempted_no_candidate"
+    elif actionable or result["route"] == "defer" or result.get("incomplete"):
+        outcome = "unattempted"
+    else:
+        outcome = "not_applicable"
+    result["repair_outcome"] = outcome
+    return result

@@ -1,0 +1,540 @@
+{
+  "project": "revision",
+  "guide": "Return the entire original record. Only when commit is boolean true apply two independent rules. If patch.title is non-null, use it verbatim, even the empty string. If patch.pages is nonnegative, use it including zero. For each ineligible field keep its original value. Preserve unknown and nested fields exactly. Do not output control fields.",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "revise",
+        "op": "select",
+        "sources": [
+          "input"
+        ],
+        "arg": "original"
+      }
+    ]
+  },
+  "metric": "exact",
+  "case_slots_per_round": 1,
+  "design": [
+    {
+      "id": "revision-0",
+      "input": {
+        "original": {
+          "title": "old-0",
+          "pages": 10,
+          "extra": {
+            "revision": 0,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": "updated",
+          "pages": 0
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "updated",
+        "pages": 0,
+        "extra": {
+          "revision": 0,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    }
+  ],
+  "dev": [
+    {
+      "id": "revision-1",
+      "input": {
+        "original": {
+          "title": "old-1",
+          "pages": 11,
+          "extra": {
+            "revision": 1,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": null,
+          "pages": 3
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "old-1",
+        "pages": 3,
+        "extra": {
+          "revision": 1,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-2",
+      "input": {
+        "original": {
+          "title": "old-2",
+          "pages": 12,
+          "extra": {
+            "revision": 2,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": "",
+          "pages": -1
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "",
+        "pages": 12,
+        "extra": {
+          "revision": 2,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    }
+  ],
+  "final": [
+    {
+      "id": "revision-3",
+      "input": {
+        "original": {
+          "title": "old-3",
+          "pages": 13,
+          "extra": {
+            "revision": 3,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": "X",
+          "pages": 5
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "X",
+        "pages": 5,
+        "extra": {
+          "revision": 3,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-4",
+      "input": {
+        "original": {
+          "title": "old-4",
+          "pages": 14,
+          "extra": {
+            "revision": 4,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": null,
+          "pages": 0
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "old-4",
+        "pages": 0,
+        "extra": {
+          "revision": 4,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-5",
+      "input": {
+        "original": {
+          "title": "old-5",
+          "pages": 15,
+          "extra": {
+            "revision": 5,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": "",
+          "pages": 0
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "",
+        "pages": 0,
+        "extra": {
+          "revision": 5,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-6",
+      "input": {
+        "original": {
+          "title": "old-6",
+          "pages": 16,
+          "extra": {
+            "revision": 6,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": "  K  ",
+          "pages": -2
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "  K  ",
+        "pages": 16,
+        "extra": {
+          "revision": 6,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-7",
+      "input": {
+        "original": {
+          "title": "old-7",
+          "pages": 17,
+          "extra": {
+            "revision": 7,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": "t",
+          "pages": 2
+        },
+        "commit": false
+      },
+      "expected": {
+        "title": "old-7",
+        "pages": 17,
+        "extra": {
+          "revision": 7,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-8",
+      "input": {
+        "original": {
+          "title": "old-8",
+          "pages": 18,
+          "extra": {
+            "revision": 8,
+            "flags": [
+              true,
+              null
+            ]
+          }
+        },
+        "patch": {
+          "title": null,
+          "pages": -1
+        },
+        "commit": true
+      },
+      "expected": {
+        "title": "old-8",
+        "pages": 18,
+        "extra": {
+          "revision": 8,
+          "flags": [
+            true,
+            null
+          ]
+        }
+      }
+    },
+    {
+      "id": "revision-extra-1",
+      "input": {
+        "commit": "true",
+        "original": {
+          "title": "keep",
+          "pages": 7,
+          "extra": {
+            "id": 0,
+            "tags": [
+              null,
+              {
+                "z": "  x"
+              }
+            ]
+          },
+          "unseen": false
+        },
+        "patch": {
+          "title": "new",
+          "pages": 0
+        }
+      },
+      "expected": {
+        "title": "keep",
+        "pages": 7,
+        "extra": {
+          "id": 0,
+          "tags": [
+            null,
+            {
+              "z": "  x"
+            }
+          ]
+        },
+        "unseen": false
+      }
+    },
+    {
+      "id": "revision-extra-2",
+      "input": {
+        "commit": 1,
+        "original": {
+          "title": "keep",
+          "pages": 7,
+          "extra": {
+            "id": 1,
+            "tags": [
+              null,
+              {
+                "z": "  x"
+              }
+            ]
+          },
+          "unseen": false
+        },
+        "patch": {
+          "title": "x",
+          "pages": 5
+        }
+      },
+      "expected": {
+        "title": "keep",
+        "pages": 7,
+        "extra": {
+          "id": 1,
+          "tags": [
+            null,
+            {
+              "z": "  x"
+            }
+          ]
+        },
+        "unseen": false
+      }
+    },
+    {
+      "id": "revision-extra-3",
+      "input": {
+        "commit": true,
+        "original": {
+          "title": "keep",
+          "pages": 7,
+          "extra": {
+            "id": 2,
+            "tags": [
+              null,
+              {
+                "z": "  x"
+              }
+            ]
+          },
+          "unseen": false
+        },
+        "patch": {
+          "title": "",
+          "pages": -5
+        }
+      },
+      "expected": {
+        "title": "",
+        "pages": 7,
+        "extra": {
+          "id": 2,
+          "tags": [
+            null,
+            {
+              "z": "  x"
+            }
+          ]
+        },
+        "unseen": false
+      }
+    },
+    {
+      "id": "revision-extra-4",
+      "input": {
+        "commit": true,
+        "original": {
+          "title": "keep",
+          "pages": 7,
+          "extra": {
+            "id": 3,
+            "tags": [
+              null,
+              {
+                "z": "  x"
+              }
+            ]
+          },
+          "unseen": false
+        },
+        "patch": {
+          "title": "  Ω\n",
+          "pages": 0
+        }
+      },
+      "expected": {
+        "title": "  Ω\n",
+        "pages": 0,
+        "extra": {
+          "id": 3,
+          "tags": [
+            null,
+            {
+              "z": "  x"
+            }
+          ]
+        },
+        "unseen": false
+      }
+    },
+    {
+      "id": "revision-extra-5",
+      "input": {
+        "commit": true,
+        "original": {
+          "title": "keep",
+          "pages": 7,
+          "extra": {
+            "id": 4,
+            "tags": [
+              null,
+              {
+                "z": "  x"
+              }
+            ]
+          },
+          "unseen": false
+        },
+        "patch": {
+          "title": null,
+          "pages": 404
+        }
+      },
+      "expected": {
+        "title": "keep",
+        "pages": 404,
+        "extra": {
+          "id": 4,
+          "tags": [
+            null,
+            {
+              "z": "  x"
+            }
+          ]
+        },
+        "unseen": false
+      }
+    },
+    {
+      "id": "revision-extra-6",
+      "input": {
+        "commit": false,
+        "original": {
+          "title": "keep",
+          "pages": 7,
+          "extra": {
+            "id": 5,
+            "tags": [
+              null,
+              {
+                "z": "  x"
+              }
+            ]
+          },
+          "unseen": false
+        },
+        "patch": {
+          "title": "changed",
+          "pages": 79
+        }
+      },
+      "expected": {
+        "title": "keep",
+        "pages": 7,
+        "extra": {
+          "id": 5,
+          "tags": [
+            null,
+            {
+              "z": "  x"
+            }
+          ]
+        },
+        "unseen": false
+      }
+    }
+  ]
+}

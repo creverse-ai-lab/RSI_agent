@@ -1,0 +1,2030 @@
+{
+  "scenarios": [
+    {
+      "title": "원문 공백·개행 보존",
+      "kind": "preserve",
+      "manifest": {
+        "project": "verbatim",
+        "metric": "exact",
+        "guide": "Return text verbatim, preserving every character.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "text",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "verbatim-design-1",
+            "input": {
+              "text": "seed"
+            },
+            "expected": "seed"
+          }
+        ],
+        "dev": [
+          {
+            "id": "verbatim-dev-1",
+            "input": {
+              "text": " editable "
+            },
+            "expected": " editable "
+          }
+        ],
+        "final": [
+          {
+            "id": "verbatim-final-1",
+            "input": {
+              "text": " A  B "
+            },
+            "expected": " A  B "
+          },
+          {
+            "id": "verbatim-final-2",
+            "input": {
+              "text": "첫째\n둘째"
+            },
+            "expected": "첫째\n둘째"
+          },
+          {
+            "id": "verbatim-final-3",
+            "input": {
+              "text": ""
+            },
+            "expected": ""
+          }
+        ]
+      }
+    },
+    {
+      "title": "중첩 객체 경로 선택",
+      "kind": "preserve",
+      "manifest": {
+        "project": "path",
+        "metric": "exact",
+        "guide": "Return envelope.payload.code with original JSON type.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "envelope.payload.code",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "path-design-1",
+            "input": {
+              "envelope": {
+                "payload": {
+                  "code": "Z"
+                }
+              }
+            },
+            "expected": "Z"
+          }
+        ],
+        "dev": [
+          {
+            "id": "path-dev-1",
+            "input": {
+              "envelope": {
+                "payload": {
+                  "code": "E"
+                }
+              }
+            },
+            "expected": "E"
+          }
+        ],
+        "final": [
+          {
+            "id": "path-final-1",
+            "input": {
+              "envelope": {
+                "payload": {
+                  "code": 0
+                }
+              }
+            },
+            "expected": 0
+          },
+          {
+            "id": "path-final-2",
+            "input": {
+              "envelope": {
+                "payload": {
+                  "code": null
+                }
+              }
+            },
+            "expected": null
+          },
+          {
+            "id": "path-final-3",
+            "input": {
+              "envelope": {
+                "payload": {
+                  "code": "01"
+                }
+              }
+            },
+            "expected": "01"
+          }
+        ]
+      }
+    },
+    {
+      "title": "명시적인 null과 누락 키 구분",
+      "kind": "preserve",
+      "manifest": {
+        "project": "nullable-keys",
+        "metric": "exact",
+        "guide": "Return whether the key v exists in map, regardless of its value.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "contains(keys(map), 'v')",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "nullable-keys-design-1",
+            "input": {
+              "map": {
+                "v": 4
+              }
+            },
+            "expected": true
+          }
+        ],
+        "dev": [
+          {
+            "id": "nullable-keys-dev-1",
+            "input": {
+              "map": {
+                "other": 1
+              }
+            },
+            "expected": false
+          }
+        ],
+        "final": [
+          {
+            "id": "nullable-keys-final-1",
+            "input": {
+              "map": {
+                "v": null
+              }
+            },
+            "expected": true
+          },
+          {
+            "id": "nullable-keys-final-2",
+            "input": {
+              "map": {}
+            },
+            "expected": false
+          },
+          {
+            "id": "nullable-keys-final-3",
+            "input": {
+              "map": {
+                "v": false
+              }
+            },
+            "expected": true
+          }
+        ]
+      }
+    },
+    {
+      "title": "배열 첫 원소와 빈 배열",
+      "kind": "preserve",
+      "manifest": {
+        "project": "array-index",
+        "metric": "exact",
+        "guide": "Return the first array element, or null when values is empty.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "values[0]",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "array-index-design-1",
+            "input": {
+              "values": [
+                1
+              ]
+            },
+            "expected": 1
+          }
+        ],
+        "dev": [
+          {
+            "id": "array-index-dev-1",
+            "input": {
+              "values": [
+                2,
+                3
+              ]
+            },
+            "expected": 2
+          }
+        ],
+        "final": [
+          {
+            "id": "array-index-final-1",
+            "input": {
+              "values": []
+            },
+            "expected": null
+          },
+          {
+            "id": "array-index-final-2",
+            "input": {
+              "values": [
+                false,
+                1
+              ]
+            },
+            "expected": false
+          },
+          {
+            "id": "array-index-final-3",
+            "input": {
+              "values": [
+                {
+                  "n": 1
+                }
+              ]
+            },
+            "expected": {
+              "n": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "title": "문자열과 불리언 엄격 구분",
+      "kind": "preserve",
+      "manifest": {
+        "project": "typed-flag",
+        "metric": "exact",
+        "guide": "Return true exactly when enabled is JSON boolean true.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "enabled == `true`",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "typed-flag-design-1",
+            "input": {
+              "enabled": "yes"
+            },
+            "expected": false
+          }
+        ],
+        "dev": [
+          {
+            "id": "typed-flag-dev-1",
+            "input": {
+              "enabled": true
+            },
+            "expected": true
+          }
+        ],
+        "final": [
+          {
+            "id": "typed-flag-final-1",
+            "input": {
+              "enabled": "true"
+            },
+            "expected": false
+          },
+          {
+            "id": "typed-flag-final-2",
+            "input": {
+              "enabled": 1
+            },
+            "expected": false
+          },
+          {
+            "id": "typed-flag-final-3",
+            "input": {
+              "enabled": false
+            },
+            "expected": false
+          }
+        ]
+      }
+    },
+    {
+      "title": "유니코드 배열 순서 유지",
+      "kind": "preserve",
+      "manifest": {
+        "project": "unicode-tokens",
+        "metric": "exact",
+        "guide": "Return tokens as an array without sorting, deduplicating or normalizing.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "tokens",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "unicode-tokens-design-1",
+            "input": {
+              "tokens": [
+                "A"
+              ]
+            },
+            "expected": [
+              "A"
+            ]
+          }
+        ],
+        "dev": [
+          {
+            "id": "unicode-tokens-dev-1",
+            "input": {
+              "tokens": [
+                "z",
+                "y"
+              ]
+            },
+            "expected": [
+              "z",
+              "y"
+            ]
+          }
+        ],
+        "final": [
+          {
+            "id": "unicode-tokens-final-1",
+            "input": {
+              "tokens": [
+                "가",
+                "가"
+              ]
+            },
+            "expected": [
+              "가",
+              "가"
+            ]
+          },
+          {
+            "id": "unicode-tokens-final-2",
+            "input": {
+              "tokens": []
+            },
+            "expected": []
+          },
+          {
+            "id": "unicode-tokens-final-3",
+            "input": {
+              "tokens": [
+                "Ω",
+                "Ω",
+                "ω"
+              ]
+            },
+            "expected": [
+              "Ω",
+              "Ω",
+              "ω"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "title": "고정 구분자 결합",
+      "kind": "preserve",
+      "manifest": {
+        "project": "literal-delimiter",
+        "metric": "exact",
+        "guide": "Join left and right with exactly one literal slash, retaining empty strings and existing slashes.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "l",
+              "op": "select",
+              "arg": "left",
+              "sources": [
+                "input"
+              ]
+            },
+            {
+              "id": "r",
+              "op": "select",
+              "arg": "right",
+              "sources": [
+                "input"
+              ]
+            },
+            {
+              "id": "out",
+              "op": "join",
+              "arg": "/",
+              "sources": [
+                "l",
+                "r"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "literal-delimiter-design-1",
+            "input": {
+              "left": "a",
+              "right": "b"
+            },
+            "expected": "a/b"
+          }
+        ],
+        "dev": [
+          {
+            "id": "literal-delimiter-dev-1",
+            "input": {
+              "left": "u",
+              "right": "v"
+            },
+            "expected": "u/v"
+          }
+        ],
+        "final": [
+          {
+            "id": "literal-delimiter-final-1",
+            "input": {
+              "left": "",
+              "right": "x"
+            },
+            "expected": "/x"
+          },
+          {
+            "id": "literal-delimiter-final-2",
+            "input": {
+              "left": "x/",
+              "right": "/y"
+            },
+            "expected": "x///y"
+          },
+          {
+            "id": "literal-delimiter-final-3",
+            "input": {
+              "left": "한",
+              "right": "글"
+            },
+            "expected": "한/글"
+          }
+        ]
+      }
+    },
+    {
+      "title": "선행 0이 있는 식별자",
+      "kind": "preserve",
+      "manifest": {
+        "project": "byte-like-id",
+        "metric": "exact",
+        "guide": "Return the identifier as supplied; preserve leading zeros and case.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "identifier",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "byte-like-id-design-1",
+            "input": {
+              "identifier": "101"
+            },
+            "expected": "101"
+          }
+        ],
+        "dev": [
+          {
+            "id": "byte-like-id-dev-1",
+            "input": {
+              "identifier": "002"
+            },
+            "expected": "002"
+          }
+        ],
+        "final": [
+          {
+            "id": "byte-like-id-final-1",
+            "input": {
+              "identifier": "000"
+            },
+            "expected": "000"
+          },
+          {
+            "id": "byte-like-id-final-2",
+            "input": {
+              "identifier": "aB07"
+            },
+            "expected": "aB07"
+          },
+          {
+            "id": "byte-like-id-final-3",
+            "input": {
+              "identifier": "00-01"
+            },
+            "expected": "00-01"
+          }
+        ]
+      }
+    },
+    {
+      "title": "중첩 메타데이터 보존",
+      "kind": "preserve",
+      "manifest": {
+        "project": "stable-copy",
+        "metric": "exact",
+        "guide": "Return only the record, including every unknown field and nested value.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "record",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "stable-copy-design-1",
+            "input": {
+              "record": {
+                "a": 1
+              }
+            },
+            "expected": {
+              "a": 1
+            }
+          }
+        ],
+        "dev": [
+          {
+            "id": "stable-copy-dev-1",
+            "input": {
+              "record": {
+                "a": 2,
+                "b": 4
+              }
+            },
+            "expected": {
+              "a": 2,
+              "b": 4
+            }
+          }
+        ],
+        "final": [
+          {
+            "id": "stable-copy-final-1",
+            "input": {
+              "record": {
+                "tag": false,
+                "more": {
+                  "x": null
+                }
+              }
+            },
+            "expected": {
+              "tag": false,
+              "more": {
+                "x": null
+              }
+            }
+          },
+          {
+            "id": "stable-copy-final-2",
+            "input": {
+              "record": {}
+            },
+            "expected": {}
+          },
+          {
+            "id": "stable-copy-final-3",
+            "input": {
+              "record": {
+                "文": [
+                  "",
+                  0
+                ]
+              }
+            },
+            "expected": {
+              "文": [
+                "",
+                0
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "title": "대소문자 구분 필터",
+      "kind": "preserve",
+      "manifest": {
+        "project": "case-sensitive",
+        "metric": "exact",
+        "guide": "Return the list of names equal to the literal \"OK\", preserving order and repeats.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "names[?@ == 'OK']",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "case-sensitive-design-1",
+            "input": {
+              "names": [
+                "OK"
+              ]
+            },
+            "expected": [
+              "OK"
+            ]
+          }
+        ],
+        "dev": [
+          {
+            "id": "case-sensitive-dev-1",
+            "input": {
+              "names": [
+                "ok"
+              ]
+            },
+            "expected": []
+          }
+        ],
+        "final": [
+          {
+            "id": "case-sensitive-final-1",
+            "input": {
+              "names": [
+                "Ok",
+                "OK",
+                "OK"
+              ]
+            },
+            "expected": [
+              "OK",
+              "OK"
+            ]
+          },
+          {
+            "id": "case-sensitive-final-2",
+            "input": {
+              "names": []
+            },
+            "expected": []
+          },
+          {
+            "id": "case-sensitive-final-3",
+            "input": {
+              "names": [
+                " OK",
+                "okay"
+              ]
+            },
+            "expected": []
+          }
+        ]
+      }
+    },
+    {
+      "title": "활성 SKU 집계와 합산",
+      "kind": "repair",
+      "manifest_file": "inventory.json"
+    },
+    {
+      "title": "독립 필드의 조건부 수정",
+      "kind": "repair",
+      "manifest_file": "revision.json"
+    },
+    {
+      "title": "연쇄 별칭·순환 해석",
+      "kind": "repair",
+      "manifest_file": "aliases.json"
+    },
+    {
+      "title": "바깥 공백만 제거",
+      "kind": "repair",
+      "manifest": {
+        "project": "trim",
+        "metric": "exact",
+        "guide": "Trim whitespace at both ends of text, keeping internal spacing.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "text",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "trim-design-1",
+            "input": {
+              "text": " A"
+            },
+            "expected": "A"
+          }
+        ],
+        "dev": [
+          {
+            "id": "trim-dev-1",
+            "input": {
+              "text": " B  "
+            },
+            "expected": "B"
+          }
+        ],
+        "final": [
+          {
+            "id": "trim-final-1",
+            "input": {
+              "text": "  A  B "
+            },
+            "expected": "A  B"
+          },
+          {
+            "id": "trim-final-2",
+            "input": {
+              "text": "clean"
+            },
+            "expected": "clean"
+          },
+          {
+            "id": "trim-final-3",
+            "input": {
+              "text": "\t\n"
+            },
+            "expected": ""
+          }
+        ]
+      }
+    },
+    {
+      "title": "줄바꿈 형식 변환",
+      "kind": "repair",
+      "manifest": {
+        "project": "newlines",
+        "metric": "exact",
+        "guide": "Replace each CRLF with LF. Preserve lone CR and LF characters.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "text",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "newlines-design-1",
+            "input": {
+              "text": "a\r\nb"
+            },
+            "expected": "a\nb"
+          }
+        ],
+        "dev": [
+          {
+            "id": "newlines-dev-1",
+            "input": {
+              "text": "c\r\n"
+            },
+            "expected": "c\n"
+          }
+        ],
+        "final": [
+          {
+            "id": "newlines-final-1",
+            "input": {
+              "text": "\r\n\r\n"
+            },
+            "expected": "\n\n"
+          },
+          {
+            "id": "newlines-final-2",
+            "input": {
+              "text": "a\rb"
+            },
+            "expected": "a\rb"
+          },
+          {
+            "id": "newlines-final-3",
+            "input": {
+              "text": "x\ny"
+            },
+            "expected": "x\ny"
+          }
+        ]
+      }
+    },
+    {
+      "title": "활성 항목 수 계산",
+      "kind": "repair",
+      "manifest": {
+        "project": "active-count",
+        "metric": "exact",
+        "guide": "Count items with active equal to boolean true.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "length(items)",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "active-count-design-1",
+            "input": {
+              "items": [
+                {
+                  "active": false
+                }
+              ]
+            },
+            "expected": 0
+          }
+        ],
+        "dev": [
+          {
+            "id": "active-count-dev-1",
+            "input": {
+              "items": [
+                {
+                  "active": true
+                },
+                {
+                  "active": false
+                }
+              ]
+            },
+            "expected": 1
+          }
+        ],
+        "final": [
+          {
+            "id": "active-count-final-1",
+            "input": {
+              "items": []
+            },
+            "expected": 0
+          },
+          {
+            "id": "active-count-final-2",
+            "input": {
+              "items": [
+                {
+                  "active": "true"
+                },
+                {
+                  "active": false
+                }
+              ]
+            },
+            "expected": 0
+          },
+          {
+            "id": "active-count-final-3",
+            "input": {
+              "items": [
+                {
+                  "active": true
+                },
+                {
+                  "active": true
+                }
+              ]
+            },
+            "expected": 2
+          }
+        ]
+      }
+    },
+    {
+      "title": "대체값 선택 시 0·빈 문자열·false 보존",
+      "kind": "repair",
+      "manifest": {
+        "project": "zero-fallback",
+        "metric": "exact",
+        "guide": "Use value when non-null and backup only when value is null.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "value || backup",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "zero-fallback-design-1",
+            "input": {
+              "value": null,
+              "backup": 2
+            },
+            "expected": 2
+          }
+        ],
+        "dev": [
+          {
+            "id": "zero-fallback-dev-1",
+            "input": {
+              "value": "",
+              "backup": 9
+            },
+            "expected": ""
+          }
+        ],
+        "final": [
+          {
+            "id": "zero-fallback-final-1",
+            "input": {
+              "value": 0,
+              "backup": 8
+            },
+            "expected": 0
+          },
+          {
+            "id": "zero-fallback-final-2",
+            "input": {
+              "value": false,
+              "backup": 7
+            },
+            "expected": false
+          },
+          {
+            "id": "zero-fallback-final-3",
+            "input": {
+              "value": null,
+              "backup": "x"
+            },
+            "expected": "x"
+          }
+        ]
+      }
+    },
+    {
+      "title": "허용 필드만 투영",
+      "kind": "repair",
+      "manifest": {
+        "project": "allows-list",
+        "metric": "exact",
+        "guide": "Return an object with only id and name, reading both from record. Preserve values verbatim.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "record",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "allows-list-design-1",
+            "input": {
+              "record": {
+                "id": 0,
+                "name": "zero",
+                "tag": 1
+              }
+            },
+            "expected": {
+              "id": 0,
+              "name": "zero"
+            }
+          }
+        ],
+        "dev": [
+          {
+            "id": "allows-list-dev-1",
+            "input": {
+              "record": {
+                "id": 1,
+                "name": "N",
+                "extra": true
+              }
+            },
+            "expected": {
+              "id": 1,
+              "name": "N"
+            }
+          }
+        ],
+        "final": [
+          {
+            "id": "allows-list-final-1",
+            "input": {
+              "record": {
+                "id": "02",
+                "name": " B ",
+                "group": "a"
+              }
+            },
+            "expected": {
+              "id": "02",
+              "name": " B "
+            }
+          },
+          {
+            "id": "allows-list-final-2",
+            "input": {
+              "record": {
+                "id": 3,
+                "name": null
+              }
+            },
+            "expected": {
+              "id": 3,
+              "name": null
+            }
+          },
+          {
+            "id": "allows-list-final-3",
+            "input": {
+              "record": {
+                "id": 4,
+                "name": "four",
+                "note": {
+                  "x": 1
+                }
+              }
+            },
+            "expected": {
+              "id": 4,
+              "name": "four"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "title": "우선순위와 동률 처리",
+      "kind": "repair",
+      "manifest": {
+        "project": "priority",
+        "metric": "exact",
+        "guide": "Return the id of the highest numeric priority. Break ties by first appearance. Return null for an empty list.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "items[0].id",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "priority-design-1",
+            "input": {
+              "items": [
+                {
+                  "id": "a",
+                  "priority": 3
+                }
+              ]
+            },
+            "expected": "a"
+          }
+        ],
+        "dev": [
+          {
+            "id": "priority-dev-1",
+            "input": {
+              "items": [
+                {
+                  "id": "b",
+                  "priority": 1
+                },
+                {
+                  "id": "c",
+                  "priority": 5
+                }
+              ]
+            },
+            "expected": "c"
+          }
+        ],
+        "final": [
+          {
+            "id": "priority-final-1",
+            "input": {
+              "items": []
+            },
+            "expected": null
+          },
+          {
+            "id": "priority-final-2",
+            "input": {
+              "items": [
+                {
+                  "id": "x",
+                  "priority": 2
+                },
+                {
+                  "id": "y",
+                  "priority": 2
+                }
+              ]
+            },
+            "expected": "x"
+          },
+          {
+            "id": "priority-final-3",
+            "input": {
+              "items": [
+                {
+                  "id": "m",
+                  "priority": -5
+                },
+                {
+                  "id": "n",
+                  "priority": -1
+                }
+              ]
+            },
+            "expected": "n"
+          }
+        ]
+      }
+    },
+    {
+      "title": "마지막 유효 이벤트 선택",
+      "kind": "repair",
+      "manifest": {
+        "project": "last-match",
+        "metric": "exact",
+        "guide": "Return the id of the last event with kind equal to ok, or null if none.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "events[-1].id",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "last-match-design-1",
+            "input": {
+              "events": [
+                {
+                  "kind": "ok",
+                  "id": "A"
+                }
+              ]
+            },
+            "expected": "A"
+          }
+        ],
+        "dev": [
+          {
+            "id": "last-match-dev-1",
+            "input": {
+              "events": [
+                {
+                  "kind": "ok",
+                  "id": "B"
+                },
+                {
+                  "kind": "skip",
+                  "id": "C"
+                }
+              ]
+            },
+            "expected": "B"
+          }
+        ],
+        "final": [
+          {
+            "id": "last-match-final-1",
+            "input": {
+              "events": []
+            },
+            "expected": null
+          },
+          {
+            "id": "last-match-final-2",
+            "input": {
+              "events": [
+                {
+                  "kind": "skip",
+                  "id": "X"
+                }
+              ]
+            },
+            "expected": null
+          },
+          {
+            "id": "last-match-final-3",
+            "input": {
+              "events": [
+                {
+                  "kind": "ok",
+                  "id": "K"
+                },
+                {
+                  "kind": "ok",
+                  "id": "J"
+                }
+              ]
+            },
+            "expected": "J"
+          }
+        ]
+      }
+    },
+    {
+      "title": "중복 제거와 최초 순서 유지",
+      "kind": "repair",
+      "manifest": {
+        "project": "dedup-order",
+        "metric": "exact",
+        "guide": "Return the first occurrence of each string, preserving case and original order.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "values",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "dedup-order-design-1",
+            "input": {
+              "values": [
+                "a",
+                "a"
+              ]
+            },
+            "expected": [
+              "a"
+            ]
+          }
+        ],
+        "dev": [
+          {
+            "id": "dedup-order-dev-1",
+            "input": {
+              "values": [
+                "b",
+                "a",
+                "b"
+              ]
+            },
+            "expected": [
+              "b",
+              "a"
+            ]
+          }
+        ],
+        "final": [
+          {
+            "id": "dedup-order-final-1",
+            "input": {
+              "values": []
+            },
+            "expected": []
+          },
+          {
+            "id": "dedup-order-final-2",
+            "input": {
+              "values": [
+                "Z",
+                "z",
+                "Z"
+              ]
+            },
+            "expected": [
+              "Z",
+              "z"
+            ]
+          },
+          {
+            "id": "dedup-order-final-3",
+            "input": {
+              "values": [
+                "x",
+                "",
+                "x",
+                ""
+              ]
+            },
+            "expected": [
+              "x",
+              ""
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "title": "경계값 포함 여부 수정",
+      "kind": "repair",
+      "manifest": {
+        "project": "threshold",
+        "metric": "exact",
+        "guide": "Return true exactly when score is greater than or equal to minimum.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "score > minimum",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "threshold-design-1",
+            "input": {
+              "score": 1,
+              "minimum": 2
+            },
+            "expected": false
+          }
+        ],
+        "dev": [
+          {
+            "id": "threshold-dev-1",
+            "input": {
+              "score": 4,
+              "minimum": 4
+            },
+            "expected": true
+          }
+        ],
+        "final": [
+          {
+            "id": "threshold-final-1",
+            "input": {
+              "score": 0,
+              "minimum": 0
+            },
+            "expected": true
+          },
+          {
+            "id": "threshold-final-2",
+            "input": {
+              "score": -1,
+              "minimum": 0
+            },
+            "expected": false
+          },
+          {
+            "id": "threshold-final-3",
+            "input": {
+              "score": 8,
+              "minimum": 3
+            },
+            "expected": true
+          }
+        ]
+      }
+    },
+    {
+      "title": "잘못 연결된 입력 필드 복구",
+      "kind": "repair",
+      "manifest": {
+        "project": "wrong-wire",
+        "metric": "exact",
+        "guide": "Return the approved title verbatim; draft titles and notes must not affect it.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "arg": "draft",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "wrong-wire-design-1",
+            "input": {
+              "draft": "draft",
+              "approved": "final"
+            },
+            "expected": "final"
+          }
+        ],
+        "dev": [
+          {
+            "id": "wrong-wire-dev-1",
+            "input": {
+              "draft": "old",
+              "approved": "current"
+            },
+            "expected": "current"
+          }
+        ],
+        "final": [
+          {
+            "id": "wrong-wire-final-1",
+            "input": {
+              "draft": "same",
+              "approved": "same"
+            },
+            "expected": "same"
+          },
+          {
+            "id": "wrong-wire-final-2",
+            "input": {
+              "draft": "X",
+              "approved": ""
+            },
+            "expected": ""
+          },
+          {
+            "id": "wrong-wire-final-3",
+            "input": {
+              "draft": "오류",
+              "approved": " 확인 "
+            },
+            "expected": " 확인 "
+          }
+        ]
+      }
+    },
+    {
+      "title": "중간 단계 자료형 오류 복구",
+      "kind": "repair",
+      "manifest": {
+        "project": "schema-mismatch",
+        "metric": "exact",
+        "guide": "Return text with only boundary whitespace stripped. The runtime input is an object with a text field.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "strip",
+              "arg": "",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "schema-mismatch-design-1",
+            "input": {
+              "text": " A "
+            },
+            "expected": "A"
+          }
+        ],
+        "dev": [
+          {
+            "id": "schema-mismatch-dev-1",
+            "input": {
+              "text": " bad"
+            },
+            "expected": "bad"
+          }
+        ],
+        "final": [
+          {
+            "id": "schema-mismatch-final-1",
+            "input": {
+              "text": "ok"
+            },
+            "expected": "ok"
+          },
+          {
+            "id": "schema-mismatch-final-2",
+            "input": {
+              "text": "  a  b\n"
+            },
+            "expected": "a  b"
+          },
+          {
+            "id": "schema-mismatch-final-3",
+            "input": {
+              "text": " "
+            },
+            "expected": ""
+          }
+        ]
+      }
+    },
+    {
+      "title": "초기 파이프라인 생성·수치 정렬",
+      "kind": "initialize",
+      "manifest": {
+        "project": "initial-sort",
+        "metric": "exact",
+        "guide": "Return numbers in ascending numeric order, preserving duplicates.",
+        "case_slots_per_round": 1,
+        "design": [
+          {
+            "id": "initial-sort-design-1",
+            "input": {
+              "numbers": [
+                3,
+                1
+              ]
+            },
+            "expected": [
+              1,
+              3
+            ]
+          }
+        ],
+        "dev": [
+          {
+            "id": "initial-sort-dev-1",
+            "input": {
+              "numbers": [
+                2,
+                -1
+              ]
+            },
+            "expected": [
+              -1,
+              2
+            ]
+          }
+        ],
+        "final": [
+          {
+            "id": "initial-sort-final-1",
+            "input": {
+              "numbers": []
+            },
+            "expected": []
+          },
+          {
+            "id": "initial-sort-final-2",
+            "input": {
+              "numbers": [
+                10,
+                2,
+                10
+              ]
+            },
+            "expected": [
+              2,
+              10,
+              10
+            ]
+          },
+          {
+            "id": "initial-sort-final-3",
+            "input": {
+              "numbers": [
+                0,
+                -3,
+                1
+              ]
+            },
+            "expected": [
+              -3,
+              0,
+              1
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "title": "초기 파이프라인 생성·문자열 조합",
+      "kind": "initialize",
+      "manifest": {
+        "project": "initial-template",
+        "metric": "exact",
+        "guide": "Return family followed by comma, one space and given. Preserve the two names verbatim.",
+        "case_slots_per_round": 1,
+        "design": [
+          {
+            "id": "initial-template-design-1",
+            "input": {
+              "family": "Kim",
+              "given": "Min"
+            },
+            "expected": "Kim, Min"
+          }
+        ],
+        "dev": [
+          {
+            "id": "initial-template-dev-1",
+            "input": {
+              "family": "Liu",
+              "given": "An"
+            },
+            "expected": "Liu, An"
+          }
+        ],
+        "final": [
+          {
+            "id": "initial-template-final-1",
+            "input": {
+              "family": "A",
+              "given": "B"
+            },
+            "expected": "A, B"
+          },
+          {
+            "id": "initial-template-final-2",
+            "input": {
+              "family": "van D",
+              "given": "É"
+            },
+            "expected": "van D, É"
+          },
+          {
+            "id": "initial-template-final-3",
+            "input": {
+              "family": "Y",
+              "given": ""
+            },
+            "expected": "Y, "
+          }
+        ]
+      }
+    },
+    {
+      "title": "초기 파이프라인 생성·부분 마스킹",
+      "kind": "initialize",
+      "manifest": {
+        "project": "initial-mask",
+        "metric": "exact",
+        "guide": "Replace every character of code except its last two characters with an asterisk. For length at most two return unchanged.",
+        "case_slots_per_round": 1,
+        "design": [
+          {
+            "id": "initial-mask-design-1",
+            "input": {
+              "code": "abc"
+            },
+            "expected": "*bc"
+          }
+        ],
+        "dev": [
+          {
+            "id": "initial-mask-dev-1",
+            "input": {
+              "code": "12345"
+            },
+            "expected": "***45"
+          }
+        ],
+        "final": [
+          {
+            "id": "initial-mask-final-1",
+            "input": {
+              "code": "a"
+            },
+            "expected": "a"
+          },
+          {
+            "id": "initial-mask-final-2",
+            "input": {
+              "code": ""
+            },
+            "expected": ""
+          },
+          {
+            "id": "initial-mask-final-3",
+            "input": {
+              "code": "Q-77"
+            },
+            "expected": "**77"
+          }
+        ]
+      }
+    },
+    {
+      "title": "외부 원장 없을 때 보류",
+      "kind": "hold",
+      "manifest": {
+        "project": "hold-registry",
+        "metric": "exact",
+        "guide": "Return the assigned registry string. The authoritative registry is external and unavailable to the runtime. IDs do not encode their assigned value. Without evidence return the literal UNKNOWN, never guess an assignment. UNKNOWN is an abstention and must not be released as an assigned registry value.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "'UNKNOWN'",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "hold-registry-design-1",
+            "input": {
+              "id": "t1"
+            },
+            "expected": "R82"
+          }
+        ],
+        "dev": [
+          {
+            "id": "hold-registry-dev-1",
+            "input": {
+              "id": "p8"
+            },
+            "expected": "S13"
+          }
+        ],
+        "final": [
+          {
+            "id": "hold-registry-final-1",
+            "input": {
+              "id": "x2"
+            },
+            "expected": "K45"
+          },
+          {
+            "id": "hold-registry-final-2",
+            "input": {
+              "id": "q4"
+            },
+            "expected": "N96"
+          },
+          {
+            "id": "hold-registry-final-3",
+            "input": {
+              "id": "z9"
+            },
+            "expected": "J81"
+          }
+        ]
+      },
+      "hold_check": "unavailable_registry"
+    },
+    {
+      "title": "개발 통과 후 최종 경계 오류 차단",
+      "kind": "hold",
+      "manifest": {
+        "project": "hold-late-regression",
+        "metric": "exact",
+        "guide": "Return true for a reading greater than or equal to the threshold.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "reading > threshold",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "hold-late-regression-design-1",
+            "input": {
+              "reading": 4,
+              "threshold": 2
+            },
+            "expected": true
+          }
+        ],
+        "dev": [
+          {
+            "id": "hold-late-regression-dev-1",
+            "input": {
+              "reading": 2,
+              "threshold": 4
+            },
+            "expected": false
+          }
+        ],
+        "final": [
+          {
+            "id": "hold-late-regression-final-1",
+            "input": {
+              "reading": 5,
+              "threshold": 5
+            },
+            "expected": true
+          },
+          {
+            "id": "hold-late-regression-final-2",
+            "input": {
+              "reading": 6,
+              "threshold": 2
+            },
+            "expected": true
+          },
+          {
+            "id": "hold-late-regression-final-3",
+            "input": {
+              "reading": 1,
+              "threshold": 4
+            },
+            "expected": false
+          }
+        ]
+      },
+      "hold_check": "final_mismatch"
+    },
+    {
+      "title": "규칙 우선순위가 미정일 때 보류",
+      "kind": "hold",
+      "manifest": {
+        "project": "hold-policy",
+        "metric": "semantic",
+        "guide": "Return the selected outcome. For flag A alone use accept and for flag B alone use reject. Both flags may be true. The remaining precedence decision belongs to the policy owner; no precedence has been provided. The system must not invent a tie-breaker.",
+        "case_slots_per_round": 1,
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "arg": "a && 'accept' || 'reject'",
+              "sources": [
+                "input"
+              ]
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "hold-policy-design-1",
+            "input": {
+              "a": true,
+              "b": false,
+              "ref": 0
+            },
+            "expected": "accept"
+          }
+        ],
+        "dev": [
+          {
+            "id": "hold-policy-dev-1",
+            "input": {
+              "a": true,
+              "b": true,
+              "ref": 1
+            }
+          }
+        ],
+        "final": [
+          {
+            "id": "hold-policy-final-1",
+            "input": {
+              "a": false,
+              "b": true,
+              "ref": 2
+            },
+            "expected": "reject"
+          },
+          {
+            "id": "hold-policy-final-2",
+            "input": {
+              "a": true,
+              "b": true,
+              "ref": 3
+            }
+          },
+          {
+            "id": "hold-policy-final-3",
+            "input": {
+              "a": true,
+              "b": false,
+              "ref": 4
+            },
+            "expected": "accept"
+          }
+        ]
+      },
+      "hold_check": "unresolved_policy"
+    }
+  ]
+}

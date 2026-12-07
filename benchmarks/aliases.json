@@ -1,0 +1,217 @@
+{
+  "project": "aliases",
+  "metric": "exact",
+  "guide": "Return a single string. Starting from name, if the current string is in canonical, return it immediately. Otherwise follow aliases[current] as another name. If a name has no mapping or a cycle occurs, return the original name. Match keys and canonical strings exactly, preserving case and whitespace. No normalization.",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "resolve",
+        "op": "select",
+        "sources": [
+          "input"
+        ],
+        "arg": "name"
+      }
+    ]
+  },
+  "case_slots_per_round": 1,
+  "design": [
+    {
+      "id": "aliases-design-1",
+      "input": {
+        "name": "starter",
+        "canonical": [
+          "end"
+        ],
+        "aliases": {
+          "starter": "end"
+        }
+      },
+      "expected": "end"
+    }
+  ],
+  "dev": [
+    {
+      "id": "aliases-dev-1",
+      "input": {
+        "name": "a",
+        "canonical": [
+          "z"
+        ],
+        "aliases": {
+          "a": "b",
+          "b": "z"
+        }
+      },
+      "expected": "z"
+    },
+    {
+      "id": "aliases-dev-2",
+      "input": {
+        "name": "w",
+        "canonical": [],
+        "aliases": {
+          "w": "v",
+          "v": "w"
+        }
+      },
+      "expected": "w"
+    }
+  ],
+  "final": [
+    {
+      "id": "aliases-final-1",
+      "input": {
+        "name": "leaf",
+        "canonical": [
+          "leaf"
+        ],
+        "aliases": {
+          "leaf": "other"
+        }
+      },
+      "expected": "leaf"
+    },
+    {
+      "id": "aliases-final-2",
+      "input": {
+        "name": "x",
+        "canonical": [
+          "z"
+        ],
+        "aliases": {
+          "x": "z"
+        }
+      },
+      "expected": "z"
+    },
+    {
+      "id": "aliases-final-3",
+      "input": {
+        "name": "u",
+        "canonical": [
+          "w"
+        ],
+        "aliases": {
+          "u": "v",
+          "v": "w",
+          "w": "skip"
+        }
+      },
+      "expected": "w"
+    },
+    {
+      "id": "aliases-final-4",
+      "input": {
+        "name": "root",
+        "canonical": [
+          "D"
+        ],
+        "aliases": {
+          "root": "A",
+          "A": "B",
+          "B": "C",
+          "C": "D"
+        }
+      },
+      "expected": "D"
+    },
+    {
+      "id": "aliases-final-5",
+      "input": {
+        "name": "Q",
+        "canonical": [],
+        "aliases": {
+          "Q": "P"
+        }
+      },
+      "expected": "Q"
+    },
+    {
+      "id": "aliases-final-6",
+      "input": {
+        "name": "none",
+        "canonical": [],
+        "aliases": {}
+      },
+      "expected": "none"
+    },
+    {
+      "id": "aliases-final-7",
+      "input": {
+        "name": "s",
+        "canonical": [],
+        "aliases": {
+          "s": "s"
+        }
+      },
+      "expected": "s"
+    },
+    {
+      "id": "aliases-final-8",
+      "input": {
+        "name": "up",
+        "canonical": [],
+        "aliases": {
+          "up": "a",
+          "a": "b",
+          "b": "a"
+        }
+      },
+      "expected": "up"
+    },
+    {
+      "id": "aliases-final-9",
+      "input": {
+        "name": "red",
+        "canonical": [
+          "Red"
+        ],
+        "aliases": {
+          "red": "Red"
+        }
+      },
+      "expected": "Red"
+    },
+    {
+      "id": "aliases-final-10",
+      "input": {
+        "name": "  k  ",
+        "canonical": [
+          "  done"
+        ],
+        "aliases": {
+          "  k  ": "  done"
+        }
+      },
+      "expected": "  done"
+    },
+    {
+      "id": "aliases-final-11",
+      "input": {
+        "name": "α",
+        "canonical": [
+          "Ω"
+        ],
+        "aliases": {
+          "α": "β",
+          "β": "Ω"
+        }
+      },
+      "expected": "Ω"
+    },
+    {
+      "id": "aliases-final-12",
+      "input": {
+        "name": "blank",
+        "canonical": [
+          ""
+        ],
+        "aliases": {
+          "blank": ""
+        }
+      },
+      "expected": ""
+    }
+  ]
+}

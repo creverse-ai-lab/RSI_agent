@@ -1,0 +1,81 @@
+import unittest
+from unittest.mock import AsyncMock
+
+from rsi.reliability import check_grade, readiness, repeat_status, verify_pair
+
+
+def run(output, score, label):
+    return {"output": output, "grade": {"score": score, "readiness": label, "reason": "checked", "violations": []}}
+
+
+class ReliabilityTest(unittest.IsolatedAsyncioTestCase):
+    spec = {"metric": "semantic", "rubric_version": 2}
+    case = {"id": "dev", "input": {"request": "summarize"}, "expected": "reference", "review": "internal evidence"}
+
+    async def verify(self, call):
+        return await verify_pair(call, self.spec, self.case, run("poor", 0.2, "edit"), run("better", 0.7, "edit"))
+
+    async def test_two_editable_outputs_can_have_reproducible_preference(self):
+        call = AsyncMock(side_effect=lambda role, p: {
+            "winner": "A" if p["A"] == "better" else "B", "A": "edit", "B": "edit", "reason": "more complete"})
+        result = await self.verify(call)
+        self.assertEqual(result["status"], "stable")
+        self.assertEqual(result["orders"]["reverse"]["winner"], "after")
+        self.assertFalse(result["readiness_flips"])
+        payloads = [args.args[1] for args in call.await_args_list]
+        self.assertEqual([(p["A"], p["B"]) for p in payloads], [("poor", "better"), ("better", "poor")])
+        self.assertTrue(all(set(p) == {"mode", "input", "spec", "expected", "A", "B"} for p in payloads))
+
+    async def test_winner_flip_and_absolute_flip_are_independent(self):
+        prefer_first = {"winner": "A", "A": "edit", "B": "edit", "reason": "preference"}
+        result = await self.verify(AsyncMock(return_value=prefer_first))
+        self.assertEqual(result["status"], "unstable")
+        self.assertTrue(result["winner_flipped"])
+        self.assertEqual(result["readiness_flips"], [])
+        call = AsyncMock(side_effect=[{**prefer_first, "winner": "B", "B": "ready"}, prefer_first])
+        result = await self.verify(call)
+        self.assertFalse(result["winner_flipped"])
+        self.assertEqual(result["readiness_flips"], ["after"])
+        self.assertFalse(result["score_conflict"])
+
+    async def test_agreement_across_orders_can_still_contradict_original_grades(self):
+        call = AsyncMock(side_effect=lambda role, p: {"winner": "A" if p["A"] == "poor" else "B",
+                                                     "A": "ready", "B": "ready", "reason": "evidence"})
+        result = await self.verify(call)
+        self.assertEqual(result["status"], "unstable")
+        self.assertFalse(result["winner_flipped"])
+        self.assertEqual(result["readiness_conflicts"], ["before", "after"])
+        self.assertTrue(result["score_conflict"])
+
+    async def test_failed_order_is_incomplete_evidence(self):
+        for failure in [RuntimeError("budget exhausted"), {"winner": "candidate"}]:
+            with self.subTest(failure=failure):
+                call = AsyncMock(side_effect=[{"winner": "B", "A": "edit", "B": "edit", "reason": "checked"}, failure])
+                result = await self.verify(call)
+                self.assertEqual(result["status"], "error")
+                self.assertIn("error", result["orders"]["reverse"])
+                self.assertEqual(result["orders"]["forward"]["winner"], "after")
+
+    async def test_deterministic_and_identical_outputs_avoid_pair_calls(self):
+        call = AsyncMock()
+        before = run("same", 0.7, "edit")
+        after = run("same", 0.7, "ready")
+        result = await verify_pair(call, self.spec, self.case, before, after)
+        self.assertEqual(result["status"], "unstable")
+        self.assertEqual((await verify_pair(call, self.spec, self.case, before, before))["status"], "stable")
+        self.assertEqual((await verify_pair(call, {"metric": "exact"}, self.case, before, after))["status"], "stable")
+        failed = {**before, "execution_error": "invalid pipeline output"}
+        self.assertEqual((await verify_pair(call, self.spec, self.case, failed, after))["status"], "stable")
+        call.assert_not_awaited()
+
+    def test_validate_grade_and_handle_old_checkpoints(self):
+        old = {"score": 1, "reason": "complete", "violations": []}
+        self.assertEqual(readiness(check_grade(old)), "ready")
+        self.assertEqual(readiness({**old, "score": 0.7}), "edit")
+        self.assertEqual(readiness({**old, "score": 0, "violations": ["execution_failed"]}), "invalid")
+        for wrong in [{"readiness": "Ready"}, {"readiness": "unscorable"}, {"violations": [{}]}]:
+            with self.assertRaises(ValueError):
+                check_grade({**old, **wrong})
+        first = {**old, "score": 0.5, "readiness": "edit", "violations": ["G1", "G2"]}
+        self.assertEqual(repeat_status(first, {**first, "reason": "rephrased", "violations": ["G2", "G1"]}), "stable")
+        self.assertEqual(repeat_status(first, {**first, "readiness": "invalid"}), "unstable")

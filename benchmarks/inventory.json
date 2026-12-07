@@ -1,0 +1,450 @@
+{
+  "project": "inventory",
+  "guide": "Return an array of objects with exactly sku and qty. Use only entries whose active flag is boolean true. Combine all active entries with the same case-sensitive SKU by summing qty, retaining zero totals. Output each SKU once in order of its first active occurrence. An empty result is an empty array.",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "stock",
+        "op": "expr",
+        "sources": [
+          "input"
+        ],
+        "arg": "items[].{sku:sku,qty:qty}"
+      }
+    ]
+  },
+  "metric": "exact",
+  "case_slots_per_round": 1,
+  "design": [
+    {
+      "id": "inventory-0",
+      "input": {
+        "batch": "lot-0",
+        "items": [
+          {
+            "active": true,
+            "sku": "t",
+            "qty": 2
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "t",
+          "qty": 2
+        }
+      ]
+    }
+  ],
+  "dev": [
+    {
+      "id": "inventory-1",
+      "input": {
+        "batch": "lot-1",
+        "items": [
+          {
+            "active": false,
+            "sku": "a",
+            "qty": 3
+          },
+          {
+            "active": true,
+            "sku": "b",
+            "qty": 0
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "b",
+          "qty": 0
+        }
+      ]
+    },
+    {
+      "id": "inventory-2",
+      "input": {
+        "batch": "lot-2",
+        "items": [
+          {
+            "active": true,
+            "sku": "b",
+            "qty": 4
+          },
+          {
+            "active": true,
+            "sku": "b",
+            "qty": 2
+          },
+          {
+            "active": true,
+            "sku": "a",
+            "qty": 0
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "b",
+          "qty": 6
+        },
+        {
+          "sku": "a",
+          "qty": 0
+        }
+      ]
+    }
+  ],
+  "final": [
+    {
+      "id": "inventory-3",
+      "input": {
+        "batch": "lot-3",
+        "items": []
+      },
+      "expected": []
+    },
+    {
+      "id": "inventory-4",
+      "input": {
+        "batch": "lot-4",
+        "items": [
+          {
+            "active": false,
+            "sku": "X",
+            "qty": 0
+          }
+        ]
+      },
+      "expected": []
+    },
+    {
+      "id": "inventory-5",
+      "input": {
+        "batch": "lot-5",
+        "items": [
+          {
+            "active": true,
+            "sku": "x",
+            "qty": 0
+          },
+          {
+            "active": true,
+            "sku": "y",
+            "qty": 0
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "x",
+          "qty": 0
+        },
+        {
+          "sku": "y",
+          "qty": 0
+        }
+      ]
+    },
+    {
+      "id": "inventory-6",
+      "input": {
+        "batch": "lot-6",
+        "items": [
+          {
+            "active": true,
+            "sku": "A",
+            "qty": 0
+          },
+          {
+            "active": false,
+            "sku": "B",
+            "qty": 1
+          },
+          {
+            "active": true,
+            "sku": "A",
+            "qty": 2
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "A",
+          "qty": 2
+        }
+      ]
+    },
+    {
+      "id": "inventory-7",
+      "input": {
+        "batch": "lot-7",
+        "items": [
+          {
+            "active": true,
+            "sku": "x",
+            "qty": 3
+          },
+          {
+            "active": true,
+            "sku": "X",
+            "qty": 1
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "x",
+          "qty": 3
+        },
+        {
+          "sku": "X",
+          "qty": 1
+        }
+      ]
+    },
+    {
+      "id": "inventory-8",
+      "input": {
+        "batch": "lot-8",
+        "items": [
+          {
+            "active": false,
+            "sku": "q",
+            "qty": 3
+          },
+          {
+            "active": true,
+            "sku": "q",
+            "qty": 1
+          },
+          {
+            "active": true,
+            "sku": "q",
+            "qty": 9
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "q",
+          "qty": 10
+        }
+      ]
+    },
+    {
+      "id": "inventory-extra-1",
+      "input": {
+        "batch": "new-0",
+        "items": [
+          {
+            "active": true,
+            "sku": "가",
+            "qty": 2
+          },
+          {
+            "active": true,
+            "sku": "다",
+            "qty": 1
+          },
+          {
+            "active": true,
+            "sku": "가",
+            "qty": 5
+          },
+          {
+            "active": true,
+            "sku": "다",
+            "qty": 0
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "가",
+          "qty": 7
+        },
+        {
+          "sku": "다",
+          "qty": 1
+        }
+      ]
+    },
+    {
+      "id": "inventory-extra-2",
+      "input": {
+        "batch": "new-1",
+        "items": [
+          {
+            "active": false,
+            "sku": "C",
+            "qty": 7
+          },
+          {
+            "active": true,
+            "sku": "B",
+            "qty": 4
+          },
+          {
+            "active": true,
+            "sku": "C",
+            "qty": 3
+          },
+          {
+            "active": true,
+            "sku": "B",
+            "qty": 2
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "B",
+          "qty": 6
+        },
+        {
+          "sku": "C",
+          "qty": 3
+        }
+      ]
+    },
+    {
+      "id": "inventory-extra-3",
+      "input": {
+        "batch": "new-2",
+        "items": [
+          {
+            "active": "true",
+            "sku": "off",
+            "qty": 1
+          },
+          {
+            "active": 1,
+            "sku": "off",
+            "qty": 2
+          },
+          {
+            "active": true,
+            "sku": "valid",
+            "qty": 0
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "valid",
+          "qty": 0
+        }
+      ]
+    },
+    {
+      "id": "inventory-extra-4",
+      "input": {
+        "batch": "new-3",
+        "items": [
+          {
+            "active": true,
+            "sku": "z",
+            "qty": 0
+          },
+          {
+            "active": true,
+            "sku": "z",
+            "qty": 0
+          },
+          {
+            "active": false,
+            "sku": "Z",
+            "qty": 9
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "z",
+          "qty": 0
+        }
+      ]
+    },
+    {
+      "id": "inventory-extra-5",
+      "input": {
+        "batch": "new-4",
+        "items": [
+          {
+            "active": true,
+            "sku": " A ",
+            "qty": 12
+          },
+          {
+            "active": true,
+            "sku": "A",
+            "qty": 3
+          },
+          {
+            "active": true,
+            "sku": " A ",
+            "qty": 8
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": " A ",
+          "qty": 20
+        },
+        {
+          "sku": "A",
+          "qty": 3
+        }
+      ]
+    },
+    {
+      "id": "inventory-extra-6",
+      "input": {
+        "batch": "new-5",
+        "items": [
+          {
+            "active": true,
+            "sku": "a",
+            "qty": 1
+          },
+          {
+            "active": true,
+            "sku": "b",
+            "qty": 2
+          },
+          {
+            "active": true,
+            "sku": "c",
+            "qty": 3
+          },
+          {
+            "active": true,
+            "sku": "b",
+            "qty": 4
+          },
+          {
+            "active": true,
+            "sku": "a",
+            "qty": 5
+          }
+        ]
+      },
+      "expected": [
+        {
+          "sku": "a",
+          "qty": 6
+        },
+        {
+          "sku": "b",
+          "qty": 6
+        },
+        {
+          "sku": "c",
+          "qty": 3
+        }
+      ]
+    }
+  ]
+}

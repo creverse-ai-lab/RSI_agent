@@ -1,0 +1,621 @@
+"""LangGraph stages for one evaluation specification. Model calls use narrow role payloads."""
+import asyncio
+import hashlib
+import json
+from typing import TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from .cases import evaluator_audit, explore, extract_case_facts, extract_required_facts, review_repair
+from .composition import compose_candidate
+from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
+                          select_frozen_pool, validate_frozen_pool)
+from .pipeline import PipelineExecutionError, execute, validate_pipeline
+from .reliability import async_verify_checks, build_scoring_sheet, grade_output, readiness, verify_pair
+from .rubric import audit
+from .scope import scoped_hold
+
+
+def digest(value):
+    data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+RESEARCH_FEATURES = ("finesure", "blind_verifier", "refchecker", "toolbh", "textgrad",
+                     "evalgen", "cove", "synthetic_controls")
+
+
+def research_features(manifest):
+    settings = manifest.get("research_features", {})
+    if settings == "baseline":
+        return dict.fromkeys(RESEARCH_FEATURES, False)
+    if not isinstance(settings, dict) or set(settings) - {"default", *RESEARCH_FEATURES}:
+        raise ValueError("research_features must be baseline or a mapping of known feature names")
+    if any(type(value) is not bool for value in settings.values()):
+        raise ValueError("research_features overrides must be boolean")
+    return {name: settings.get(name, settings.get("default", True)) for name in RESEARCH_FEATURES}
+
+
+def validate_manifest(data):
+    if not isinstance(data, dict) or not isinstance(data.get("project"), str) or not data["project"].strip():
+        raise ValueError("project must be a nonempty name")
+    research_features(data)
+    if "reference_input_path" in data:
+        path = data["reference_input_path"]
+        if not isinstance(path, list) or any(not isinstance(k, str) or not k for k in path):
+            raise ValueError("reference_input_path must be a list of input object keys")
+    if not isinstance(data.get("guide", ""), str) or data.get("metric", "semantic") not in ("exact", "semantic"):
+        raise ValueError("provide a text guide and an exact or semantic metric")
+    slots = data.get("case_slots_per_round", 1)
+    if type(slots) is not int or slots < 1:
+        raise ValueError("case_slots_per_round must be a positive integer")
+    seen, groups, inputs = set(), {}, {}
+    for split in ("design", "dev", "final"):
+        cases = data.get(split, [])
+        if not isinstance(cases, list) or (not cases and split != "design"):
+            raise ValueError(f"{split} must contain evaluation cases")
+        for case in cases:
+            if not isinstance(case, dict) or not {"id", "input"} <= case.keys():
+                raise ValueError(f"{split} cases need id and input")
+            if "expected" not in case and (split == "design" or data.get("metric") == "exact" or not data.get("guide", "").strip()):
+                raise ValueError(f"{split} case needs a reference for this evaluation")
+            key = case["id"]
+            if not isinstance(key, str) or not key or key in seen:
+                raise ValueError(f"invalid or duplicate case id: {key!r}")
+            seen.add(key)
+            for table, fingerprint in ((groups, digest(case.get("source_id", key))), (inputs, digest(case["input"]))):
+                if table.setdefault(fingerprint, split) != split:
+                    raise ValueError("same source or input occurs across evaluation splits")
+    if not data.get("guide", "").strip() and not data.get("design"):
+        raise ValueError("provide a guide or design goldens")
+    if "frozen_controls" in data:
+        controls = data["frozen_controls"]
+        validate_frozen_pool(controls)
+        for case in controls:
+            if data.get("metric") == "exact" and "expected" not in case:
+                raise ValueError("Exact frozen controls need a reference output")
+            if case["id"] in seen or digest(case["input"]) in inputs or digest(case.get("source_id", case["id"])) in groups:
+                raise ValueError("frozen_controls must use independent case IDs, sources and inputs")
+    if data.get("pipeline") is not None:
+        validate_pipeline(data["pipeline"])
+
+
+async def evaluate(call, spec, pipeline, cases):
+    async def one(case):
+        try:
+            result = await execute(call, pipeline, case["input"])
+        except PipelineExecutionError as err:
+            return {"output": None, "trace": err.trace, "usage": err.usage, "elapsed_seconds": err.elapsed_seconds,
+                    "execution_error": str(err), "grade": {"score": 0, "reason": str(err),
+                                                           "violations": ["execution_failed"]}}
+        try:
+            grade = await grade_output(call, spec, case, result["output"])
+        except Exception as error:
+            return {**result, "error": str(error)}
+        return {**result, "grade": grade}
+    results = await asyncio.gather(*(one(case) for case in cases), return_exceptions=True)
+    return {case["id"]: ({"error": str(result)} if isinstance(result, Exception) else result)
+            for case, result in zip(cases, results)}
+
+
+def metrics(runs):
+    completed = [r for r in runs.values() if r.get("grade", {}).get("score") is not None]
+    return {"graded": len(completed), "total": len(runs),
+            "mean_score": sum(r["grade"]["score"] for r in completed) / len(completed) if completed else None,
+            "task_calls": sum(r["usage"]["calls"] for r in completed),
+            "input_tokens": sum(r["usage"]["input_tokens"] for r in completed),
+            "output_tokens": sum(r["usage"]["output_tokens"] for r in completed),
+            "sum_case_seconds": round(sum(r["elapsed_seconds"] for r in completed), 4)}
+
+
+def comparison(base, trial):
+    pairs = {}
+    for key, before in base.items():
+        after = trial[key]
+        if "error" in before or "error" in after:
+            pairs[key] = {"error": after.get("error", before.get("error"))}
+            continue
+        a, b = before["grade"], after["grade"]
+        if a["score"] is None or b["score"] is None:
+            pairs[key] = {"rubric_gaps": [*a.get("rubric_gaps", []), *b.get("rubric_gaps", [])],
+                          "evidence_gaps": [*a.get("evidence_gaps", []), *b.get("evidence_gaps", [])],
+                          "before": before["output"], "after": after["output"]}
+            continue
+        extra = [v for v in b["violations"] if v not in a["violations"]]
+        rank = {"invalid": 0, "edit": 1, "ready": 2}
+        old, new = readiness(a), readiness(b)
+        pairs[key] = {"delta": b["score"] - a["score"], "new_violations": extra,
+                      "readiness_before": old, "readiness_after": new,
+                      "readiness_regressed": rank[new] < rank[old],
+                      "before": before["output"], "after": after["output"]}
+    complete = all("delta" in p for p in pairs.values())
+    quality = sum(p.get("delta", 0) for p in pairs.values()) / len(pairs)
+    calls = sum(run.get("usage", {}).get("calls", 0) for run in trial.values())
+    base_calls = sum(run.get("usage", {}).get("calls", 0) for run in base.values())
+    eligible = complete and all(p["delta"] >= 0 and not p["new_violations"] and not p["readiness_regressed"] for p in pairs.values())
+    return {"pairs": pairs, "mean_gain": quality if complete else None, "task_calls": calls,
+            "baseline_metrics": metrics(base), "candidate_metrics": metrics(trial),
+            "eligible": eligible and (quality > 0 or calls < base_calls)}
+
+
+async def rescore_outputs(call, spec, dev, arms):
+    """One fresh blind grade per distinct (case, actual output), shared by matching arms."""
+    cases = {case["id"]: case for case in dev}
+    frozen = {}
+    for arm in arms.values():
+        for key, run in arm["runs"].items():
+            if "output" in run and "execution_error" not in run:
+                frozen[key, digest(run["output"])] = run["output"]
+    grades = await asyncio.gather(*(grade_output(call, spec, cases[key], value)
+                                    for (key, _), value in frozen.items()), return_exceptions=True)
+    scored = dict(zip(frozen, grades))
+    updated = {}
+    for arm_id, arm in arms.items():
+        runs = {}
+        for key, run in arm["runs"].items():
+            if "execution_error" in run or "output" not in run:
+                runs[key] = run
+                continue
+            row = {k: v for k, v in run.items() if k not in {"grade", "error"}}
+            grade = scored[key, digest(run["output"])]
+            if isinstance(grade, Exception):
+                row["error"] = str(grade)
+            else:
+                row["grade"] = grade
+            runs[key] = row
+        updated[arm_id] = {"pipeline": arm["pipeline"], "runs": runs}
+    return updated
+
+
+def exploration_queue(dev, cp, limit):
+    """Give previously unscheduled cases a turn before repeating a case."""
+    prior = {case["id"]: [] for case in dev}
+    for previous in cp["rounds"]:
+        for row in previous["cases"]:
+            if row["case_id"] in prior and row["route"] not in {"unscheduled", "scope_hold"}:
+                prior[row["case_id"]].append(row)
+
+    def priority(case):
+        key = case["id"]
+        rows = prior[key]
+        return (len(rows), readiness(cp["runs"][key]["grade"]) == "ready",
+                sum(bool(row.get("repair_attempted")) for row in rows))
+
+    return sorted(dev, key=priority)[:limit]
+
+
+async def pair_checks(call, spec, cases, base, trial):
+    checks = await asyncio.gather(*(verify_pair(call, spec, case, base[case["id"]], trial[case["id"]])
+                                   for case in cases))
+    return dict(zip((c["id"] for c in cases), checks))
+
+
+def quality_failures(split, runs):
+    failures = []
+    for key, run in runs.items():
+        label = readiness(run["grade"]) if "grade" in run else "unscorable"
+        if run.get("execution_error") or label != "ready":
+            failures.append(f"{split}/{key}: {label}")
+    return failures
+
+
+def checkpoint_pool(dev, cp):
+    """Export observed dev outputs, including local probes that failed R8, for selector research."""
+    arms = {"initial": {"runs": cp["initial_dev"]}}
+    for rd in cp["rounds"]:
+        for key, arm in rd["candidates"].items():
+            arms[f"r{rd['round']}-candidate-{key}"] = arm
+        withheld_outputs = (rd.get("composition") or {}).get("frozen_outputs", {})
+        if withheld_outputs:
+            arms[f"r{rd['round']}-withheld-composition"] = {"runs": {k: {"output": v} for k, v in withheld_outputs.items()}}
+        for row in rd["cases"]:
+            probe = row.get("probe", {})
+            if "output" in probe:
+                name = f"r{rd['round']}-probe-{row['case_id']}"
+                arms[name] = {"runs": {row["case_id"]: probe}}
+    return freeze_development_pool(dev, arms)
+
+
+class GraphState(TypedDict):
+    checkpoint: dict
+
+
+def build_graph(call, manifest, store, run_id, approved, max_rounds):
+    """Each completed node commits its entire boundary before scheduling the next."""
+    if type(max_rounds) is not int or not 1 <= max_rounds <= 3:
+        raise ValueError("max_rounds must be between 1 and 3")
+    dev = manifest["dev"]
+
+    def commit(cp, phase, **updates):
+        next_cp = {**cp, **updates, "phase": phase}
+        store.save(run_id, next_cp)
+        return {"checkpoint": next_cp}
+
+    async def specify(state):
+        guide, examples = manifest.get("guide", ""), manifest.get("design", [])
+        features = research_features(manifest)
+        r1_input = {"guide": guide}
+        if features["evalgen"]:
+            r1_input["research_features"] = {"evalgen": True}
+        r1, r2 = await asyncio.gather(call("R1", r1_input), call("R2", {"examples": examples}))
+        if not isinstance(r1.get("requirements"), list) or not isinstance(r2.get("preferences"), list):
+            raise ValueError("R1/R2 returned invalid lists")
+        spec = {"guide": guide, "requirements": r1["requirements"], "preferences": r2["preferences"],
+                "metric": manifest.get("metric", "semantic"), "rubric_version": 1,
+                "research_features": features}
+        if "reference_input_path" in manifest:
+            spec["reference_input_path"] = manifest["reference_input_path"]
+        if features["evalgen"]:
+            spec = await async_verify_checks(call, spec)
+        case_facts, fact_errors = {}, {}
+        if features["finesure"]:
+            try:
+                spec["required_facts"] = await extract_required_facts(call, guide)
+            except (ValueError, RuntimeError, OSError) as error:
+                spec.update(required_facts=[], required_facts_error=str(error))
+            sourced = [case for case in dev if "reference" in case or "reference_input_path" in manifest]
+            facts = await asyncio.gather(*(extract_case_facts(call, guide, case, manifest.get("reference_input_path"))
+                                           for case in sourced), return_exceptions=True)
+            for case, result in zip(sourced, facts):
+                if isinstance(result, Exception):
+                    fact_errors[case["id"]] = str(result)
+                else:
+                    case_facts[case["id"]] = result
+        if spec["metric"] == "semantic":
+            spec["scoring_sheet"] = build_scoring_sheet(spec)
+        elif features["evalgen"]:
+            try:
+                spec["scoring_sheet"] = build_scoring_sheet(spec)
+            except ValueError as error:
+                spec["evalgen_error"] = str(error)
+        pipeline = approved or manifest.get("pipeline")
+        if pipeline is None:
+            proposal = await call("R7", {"mode": "initial", "spec": spec, "examples": examples})
+            pipeline = proposal["pipeline"]
+        validate_pipeline(pipeline)
+        return commit(state["checkpoint"], "baseline", spec=spec, initial=pipeline, pipeline=pipeline, rounds=[],
+                      case_required_facts=case_facts, case_fact_errors=fact_errors)
+
+    async def baseline(state):
+        cp = state["checkpoint"]
+        runs = await evaluate(call, cp["spec"], cp["pipeline"], dev)
+        failures = {key: row["error"] for key, row in runs.items() if "error" in row}
+        if failures:
+            raise ValueError(f"baseline incomplete: {failures}")
+        return commit(cp, "swarm", runs=runs, initial_dev=runs)
+
+    async def swarm(state):
+        cp = state["checkpoint"]
+        async def run_pipeline(pipeline, case_input, **options):
+            return await execute(call, pipeline, case_input, **options)
+
+        async def worker(case):
+            key = case["id"]
+            history = []
+            for previous in cp["rounds"]:
+                own = next(r for r in previous["cases"] if r["case_id"] == key)
+                counterexamples = []
+                for entry in previous["candidates"].values():
+                    for case_id, pair in entry["comparison"]["pairs"].items():
+                        if pair.get("delta", 0) < 0 or pair.get("new_violations"):
+                            counterexamples.append({"case_id": case_id, **pair})
+                history.append({"round": previous["round"], "own": own, "counterexamples": counterexamples,
+                                "selected": previous["selected"], "rubric_version": previous.get("rubric_version", 1)})
+            return await explore(call, cp["spec"], case, cp["pipeline"], cp["runs"][key],
+                                 history, call.remaining, run_pipeline,
+                                 case_facts=cp.get("case_required_facts", {}).get(key),
+                                 fact_extraction_error=cp.get("case_fact_errors", {}).get(key))
+
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        queue = exploration_queue(active, cp, manifest.get("case_slots_per_round", len(dev)))
+        tasks = await asyncio.gather(*(worker(c) for c in queue), return_exceptions=True)
+        by_id = dict(zip((c["id"] for c in queue), tasks))
+        outcomes = []
+        for case in dev:
+            result = by_id.get(case["id"], {"case_id": case["id"], "candidate": None, "items": [],
+                               "route": "unscheduled", "repair_attempted": False, "repair_outcome": "unattempted",
+                               "reason": "이번 회차의 케이스 탐색 슬롯을 다른 사례에 배정했습니다."})
+            if case.get("scope") in cp.get("held_scopes", []):
+                result = {**result, "route": "scope_hold", "reason": "이 범위의 채점 기준은 사람의 판단을 기다립니다."}
+            if isinstance(result, Exception):
+                result = {"case_id": case["id"], "candidate": None, "items": [], "route": "error", "repair_attempted": False,
+                          "reason": str(result)}
+            if result.get("candidate") is not None:
+                result["repair_origin"] = {"parent": cp["pipeline"], "before_output": cp["runs"][case["id"]]["output"],
+                                           "candidate_id": digest(result["candidate"]),
+                                           "rubric_version": cp["spec"].get("rubric_version", 1)}
+            outcomes.append(result)
+        return commit(cp, "compare", cases=outcomes)
+
+    async def compare(state):
+        cp = state["checkpoint"]
+        plans = {}
+        for result in cp["cases"]:
+            candidate = result.get("candidate")
+            if candidate is not None and candidate != cp["pipeline"]:
+                plans[digest(candidate)] = candidate
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        base = {case["id"]: cp["runs"][case["id"]] for case in active}
+        async def one(plan):
+            runs = await evaluate(call, cp["spec"], plan, active)
+            return {"pipeline": plan, "runs": runs, "comparison": comparison(base, runs)}
+        results = dict(zip(plans, await asyncio.gather(*(one(plan) for plan in plans.values()))))
+        return commit(cp, "compose", candidates=results)
+
+    async def compose(state):
+        cp = state["checkpoint"]
+        if cp.get("held_scopes"):
+            return commit(cp, "audit_rubric", composition={"status": "skipped", "reason": "Shared rubric on hold"})
+        report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison)
+        return commit(cp, "audit_rubric", composition=report, candidates={**cp["candidates"], **extra})
+
+    async def audit_rubric(state):
+        cp = state["checkpoint"]
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        new_spec, report = await audit(call, cp["spec"], manifest.get("design", []), active, cp["runs"],
+                                      {k: r["runs"] for k, r in cp["candidates"].items()}, cp["cases"])
+        if report["status"] == "error" and call.remaining > 0:
+            # Resume at the audit with the same saved outputs on transient/invalid responses.
+            commit(cp, "audit_rubric", rubric_audit=report)
+            raise ValueError(f"rubric audit incomplete: {report['reason']}")
+        if cp.get("held_scopes"):
+            # An independent scope may still be investigated, but a new sampling round
+            # cannot settle an outstanding human-policy question or release the shared plan.
+            prior = cp["rounds"][-1]["rubric_audit"]
+            issues = [*prior["unresolved"], *report["unresolved"]]
+            blocked = "error" if report["status"] == "error" else "unresolved"
+            report = {**report, "diagnostic_status": report["status"], "status": blocked,
+                      "unresolved": issues, "reason": "공통 파이프라인의 미해결 채점 기준을 유지합니다.",
+                      "version_after": cp["spec"].get("rubric_version", 1)}
+            new_spec = cp["spec"]
+        phase = "rescore" if report["status"] == "revised" else "verify_evaluator"
+        return commit(cp, phase, rubric_audit=report, proposed_spec=new_spec)
+
+    async def rescore(state):
+        cp = state["checkpoint"]
+        # Reopen old alternatives as well: a winner under the old rubric can lose to the initial plan.
+        arms = {}
+        for prior in cp["rounds"]:
+            arms.update(prior["candidates"])
+        arms.update(cp["candidates"])
+        arms[digest(cp["pipeline"])] = {"pipeline": cp["pipeline"], "runs": cp["runs"]}
+        initial_key = digest(cp["initial"])
+        arms[initial_key] = {"pipeline": cp["initial"], "runs": cp["initial_dev"]}
+        scored = await rescore_outputs(call, cp["proposed_spec"], dev, arms)
+        base = scored.pop(initial_key)
+        results = {k: {**arm, "comparison": comparison(base["runs"], arm["runs"])} for k, arm in scored.items()}
+        # Do not mix old and new judgments if a blind rescoring call failed.
+        missing = {k: {case_id: run["error"] for case_id, run in arm["runs"].items() if "error" in run}
+                   for k, arm in {initial_key: base, **scored}.items()}
+        missing = {k: v for k, v in missing.items() if v}
+        retryable = any("error" in run and "output" in run
+                        for arm in [base, *scored.values()] for run in arm["runs"].values())
+        if retryable and call.remaining > 0:
+            raise ValueError(f"rubric rescoring incomplete: {missing}")
+        ungraded = [{"pipeline": arm_id, "case_id": key, "questions": run["grade"].get("rubric_gaps", []), "evidence_gaps": run["grade"].get("evidence_gaps", [])}
+                    for arm_id, arm in {initial_key: base, **scored}.items()
+                    for key, run in arm["runs"].items() if "grade" in run and run["grade"]["score"] is None]
+        report = {**cp["rubric_audit"], "rescore_errors": missing, "ungraded": ungraded}
+        if missing or ungraded:
+            evidence_only = bool(ungraded) and all(r["evidence_gaps"] and not r["questions"] for r in ungraded)
+            report["status"] = "error" if missing else "evidence_unavailable" if evidence_only else "unresolved"
+            report["proposed_version"] = report["version_after"]
+            report["version_after"] = report["version_before"]
+            report["reason"] = "보완 기준으로 재채점을 완료하지 못해 적용을 보류했습니다."
+            return commit(cp, "verify_evaluator", rubric_audit=report)
+        provisional = {k: v["comparison"] for k, v in cp["candidates"].items()}
+        return commit(cp, "verify_evaluator", spec=cp["proposed_spec"], rubric_audit=report,
+                      provisional=provisional, candidates=results, initial_dev=base["runs"])
+
+    async def verify_evaluator(state):
+        cp = state["checkpoint"]
+        audit_status = cp["rubric_audit"]["status"]
+        checks, issues = {}, []
+        cases = cp["cases"]
+        if audit_status not in {"unresolved", "evidence_unavailable", "error"}:
+            revised = audit_status == "revised"
+            base = cp["initial_dev"] if revised else cp["runs"]
+            if revised:
+                exploration_arm = cp["candidates"].get(digest(cp["pipeline"]), {"runs": base})
+                cases = []
+                for case, row in zip(dev, cp["cases"]):
+                    if row.get("evaluator_audit"):
+                        evidence = await evaluator_audit(call, cp["spec"], case, exploration_arm["runs"][case["id"]])
+                        row = {**row, "revised_evaluator_audit": evidence}
+                    cases.append(row)
+            for row in cases:
+                evidence = row.get("revised_evaluator_audit", row.get("evaluator_audit", {}))
+                if evidence.get("status") in {"unstable", "error"}:
+                    issues.append(f"{row['case_id']}: {evidence['status']} / {evidence['reason']}")
+            if not issues:
+                for key, arm in cp["candidates"].items():
+                    if arm["comparison"]["eligible"]:
+                        checks[key] = await pair_checks(call, cp["spec"], dev, base, arm["runs"])
+        return commit(cp, "select", cases=cases, evaluator_checks=checks, evaluator_issues=issues)
+
+    async def select(state):
+        cp = state["checkpoint"]
+        report = cp["rubric_audit"]
+        revised = report["status"] == "revised"
+        base = {"pipeline": cp["initial"], "runs": cp["initial_dev"]} if revised else cp
+        results = cp["candidates"]
+        unresolved = report["status"] in {"unresolved", "evidence_unavailable", "error"}
+        ungraded = [{"case_id": key, "questions": run["grade"].get("rubric_gaps", []),
+                     "evidence_gaps": run["grade"].get("evidence_gaps", [])}
+                    for arm in [base, *results.values()] for key, run in arm["runs"].items()
+                    if run.get("grade", {}).get("score", 0) is None]
+        if ungraded and not unresolved:
+            evidence_only = all(row["evidence_gaps"] and not row["questions"] for row in ungraded)
+            report = {**report, "status": "evidence_unavailable" if evidence_only else "unresolved",
+                      "reason": "R9 could not score a development output.", "ungraded": ungraded}
+            unresolved = True
+        provisional = cp.get("provisional", {})
+        judge_issues = list(cp.get("evaluator_issues", []))
+        pair_issues = {}
+        for candidate, checks in cp.get("evaluator_checks", {}).items():
+            reasons = [f"{key}: {check['status']} / {check['reason']}" for key, check in checks.items()
+                       if check["status"] != "stable"]
+            if reasons:
+                pair_issues[candidate] = " | ".join(reasons)
+        global_hold = report["reason"] if unresolved else " | ".join(judge_issues)
+        if global_hold or pair_issues:
+            if not provisional:
+                provisional = {k: arm["comparison"] for k, arm in results.items()}
+            results = dict(results)
+            for key, arm in results.items():
+                reason = global_hold or pair_issues.get(key)
+                if reason:
+                    results[key] = {**arm, "comparison": {**arm["comparison"], "eligible": False,
+                                                         "withheld": reason}}
+        eligible = [key for key, r in results.items() if r["comparison"]["eligible"]]
+        if pair_issues and not eligible:
+            judge_issues.extend(f"{key[:12]}/{reason}" for key, reason in pair_issues.items())
+        withheld = unresolved or bool(judge_issues)
+        selected = max(eligible, key=lambda k: (results[k]["comparison"]["mean_gain"],
+                                                -results[k]["comparison"]["task_calls"], k), default=None)
+        chosen = results.get(selected, base)
+        number = len(cp["rounds"]) + 1
+        rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"), "baseline": digest(base["pipeline"]),
+                                  "exploration_baseline": digest(cp["pipeline"]), "candidates": results,
+                                  "evaluator_checks": cp.get("evaluator_checks", {}), "evaluator_issues": judge_issues,
+                                  "selected": None if withheld else digest(chosen["pipeline"]),
+                                  "rubric_audit": report, "rubric_version": cp["spec"].get("rubric_version", 1),
+                                  "provisional_comparisons": provisional}]
+        held_scopes = scoped_hold(report, dev) if unresolved else []
+        held_ids = {c["id"] for c in dev if c.get("scope") in held_scopes}
+        if any(row["case_id"] not in held_ids for row in ungraded):
+            held_scopes = []
+        rounds[-1]["held_scopes"] = held_scopes
+        stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or
+                (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])))
+        clean = {k: v for k, v in cp.items() if k not in {"candidates", "composition", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
+        return commit(clean, "finalize" if stop else "swarm", pipeline=chosen["pipeline"], runs=chosen["runs"],
+                      rounds=rounds, cases=[], held_scopes=held_scopes,
+                      evidence_blocked=report["status"] == "evidence_unavailable",
+                      rubric_blocked=unresolved and report["status"] != "evidence_unavailable",
+                      evaluator_issues=judge_issues)
+
+    async def finalize(state):
+        cp = state["checkpoint"]
+        if cp.get("rubric_blocked") or cp.get("evidence_blocked") or cp.get("evaluator_issues"):
+            if cp.get("rubric_blocked") or cp.get("evidence_blocked"):
+                status = "evidence_unavailable" if cp.get("evidence_blocked") else "rubric_unresolved"
+                report = cp["rounds"][-1]["rubric_audit"]
+                reasons = [report["reason"], *(issue["question"] for issue in report.get("unresolved", []))]
+                for row in report.get("ungraded", []):
+                    reasons.extend(row["case_id"] + ": " + q for q in row.get("evidence_gaps", []))
+            else:
+                status, reasons = "evaluator_unverified", cp["evaluator_issues"]
+            complete = {**cp, "phase": "review", "release_blocked": True,
+                        "final": {"status": status, "comparison": None, "release_reasons": reasons}}
+            return commit(complete, "freeze_pool")
+        initial = await evaluate(call, cp["spec"], cp["initial"], manifest["final"])
+        final = initial if cp["initial"] == cp["pipeline"] else await evaluate(
+            call, cp["spec"], cp["pipeline"], manifest["final"])
+        review = comparison(initial, final)
+        missing = {key: row["error"] for key, row in review["pairs"].items() if "error" in row}
+        if missing and call.remaining > 0:
+            raise ValueError(f"final evaluation incomplete: {missing}")
+        # Final cases may expose a limitation, but never define a criterion in this run.
+        final_gap = any(row.get("rubric_gaps") for row in review["pairs"].values())
+        evidence_gap = any(row.get("evidence_gaps") for row in review["pairs"].values())
+        reasons = quality_failures("dev", cp["runs"]) + quality_failures("final", final)
+        if evidence_gap:
+            reasons.append("최종 출력의 일부 기준을 판정할 증거가 부족합니다.")
+        if final_gap:
+            reasons.append("최종 확인 사례에 현재 명세로 채점할 수 없는 출력이 있습니다.")
+        reasons.extend(f"final/{key}: {message}" for key, message in missing.items())
+        for key, pair in review["pairs"].items():
+            if pair.get("delta", 0) < 0 or pair.get("new_violations") or pair.get("readiness_regressed"):
+                reasons.append(f"final/{key}: 기존 기준판 대비 회귀")
+        checks = {}
+        if not reasons and cp["initial"] != cp["pipeline"]:
+            checks = await pair_checks(call, cp["spec"], manifest["final"], initial, final)
+            reasons.extend(f"final/{key}: {row['status']} / {row['reason']}"
+                           for key, row in checks.items() if row["status"] != "stable")
+        complete = {**cp, "phase": "review", "rubric_blocked": final_gap, "release_blocked": bool(reasons),
+                    "final": {"baseline": initial, "working": final, "comparison": review,
+                              "release_reasons": reasons, "evaluator_checks": checks,
+                              "status": "rubric_unresolved" if final_gap else "evidence_unavailable" if evidence_gap else "budget_exhausted" if missing else "complete"}}
+        return commit(complete, "freeze_pool")
+
+    async def freeze_pool(state):
+        cp = state["checkpoint"]
+        pool = checkpoint_pool(dev, cp)
+        controls = manifest.get("frozen_controls", [])
+        # A single observed output offers no selector choice. Keep it in exports and
+        # count it, but do not spend calibration calls unless it is a labeled control.
+        comparable = [row for row in pool if len({digest(v) for v in row["outputs"].values()}) >= 2]
+        return commit(cp, "pool_select", frozen_pool=comparable + controls,
+                      pool_coverage={"development_cases": len(pool), "with_alternatives": len(comparable),
+                                     "controls": len(controls)})
+
+    async def pool_select(state):
+        cp = state["checkpoint"]
+        locked = await select_frozen_pool(call, cp["spec"], cp["frozen_pool"]) if cp["frozen_pool"] else None
+        phase = "generate_controls" if cp["spec"].get("research_features", {}).get("synthetic_controls") else "pool_audit"
+        return commit(cp, phase, locked_selectors=locked)
+
+    async def generate_controls(state):
+        cp = state["checkpoint"]
+        # Answer-pair synthesis happens after the real selectors are locked. It cannot change selection.
+        controls = await generate_control_pairs(call, cp["spec"], dev, cp["runs"])
+        return commit(cp, "score_controls", synthetic_controls=controls)
+
+    async def score_controls(state):
+        cp = state["checkpoint"]
+        controls = cp["synthetic_controls"]
+        if controls["pool"]:
+            locked = await select_frozen_pool(call, cp["spec"], controls["pool"])
+            controls = {**controls, "locked": locked, "audit": audit_frozen_pool(controls["pool"], locked)}
+        return commit(cp, "pool_audit", synthetic_controls=controls)
+
+    async def pool_audit(state):
+        cp = state["checkpoint"]
+        audit_result = audit_frozen_pool(cp["frozen_pool"], cp["locked_selectors"]) if cp["locked_selectors"] else None
+        reasons = list(cp["final"].get("release_reasons", []))
+        for control in manifest.get("frozen_controls", []):
+            key = control["id"]
+            panel = cp["locked_selectors"]["selectors"]["current"][key]
+            checks = audit_result["cases"][key]["current"]["checks"]
+            if any(check["status"] != "pass" for check in checks):
+                reasons.append(f"control/{key}: 평가기가 사전 지정한 행동 검사를 통과하지 못했습니다.")
+            for arm, label in control.get("labels", {}).items():
+                if label == "unknown":
+                    continue
+                grade = panel["grades"][arm]
+                if ("error" in grade or grade.get("score") is None or
+                        (readiness(grade) == "ready") != (label == "acceptable")):
+                    reasons.append(f"control/{key}/{arm}: 현재 평가기의 판정을 독립 라벨로 확인하지 못했습니다.")
+        complete = {**cp, "phase": "review", "selector_audit": audit_result,
+                    "release_blocked": bool(reasons) or cp.get("release_blocked", False),
+                    "final": {**cp["final"], "release_reasons": reasons}}
+        store.pending(run_id, complete)
+        return {"checkpoint": complete}
+
+    graph = StateGraph(GraphState)
+    stages = {"specify": specify, "baseline": baseline, "swarm": swarm, "compare": compare,
+              "compose": compose, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
+              "generate_controls": generate_controls, "score_controls": score_controls,
+              "audit_rubric": audit_rubric, "rescore": rescore, "verify_evaluator": verify_evaluator, "select": select, "finalize": finalize}
+    for name, fn in stages.items():
+        graph.add_node(name, fn)
+    def next_stage(state):
+        return state["checkpoint"].get("phase", "specify")
+    graph.add_conditional_edges(START, next_stage, {k: k for k in stages})
+    graph.add_edge("specify", "baseline")
+    graph.add_edge("baseline", "swarm")
+    graph.add_edge("swarm", "compare")
+    graph.add_edge("compare", "compose")
+    graph.add_edge("compose", "audit_rubric")
+    graph.add_conditional_edges("audit_rubric", next_stage, {k: k for k in ("rescore", "verify_evaluator")})
+    graph.add_edge("rescore", "verify_evaluator")
+    graph.add_edge("verify_evaluator", "select")
+    graph.add_conditional_edges("select", next_stage, {k: k for k in ("swarm", "finalize")})
+    graph.add_edge("finalize", "freeze_pool")
+    graph.add_edge("freeze_pool", "pool_select")
+    graph.add_conditional_edges("pool_select", next_stage, {k: k for k in ("generate_controls", "pool_audit")})
+    graph.add_edge("generate_controls", "score_controls")
+    graph.add_edge("score_controls", "pool_audit")
+    graph.add_edge("pool_audit", END)
+    return graph.compile().with_config(recursion_limit=40)

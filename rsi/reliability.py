@@ -1,0 +1,312 @@
+"""Check blind judgments against frozen outputs under a single rubric version."""
+import asyncio
+import hashlib
+import json
+import math
+
+from .codechecks import check_candidate, compile_check, observe
+
+
+READINESS = ("ready", "edit", "invalid", "unscorable")
+
+
+def _text(row, name):
+    if not isinstance(row, dict) or not isinstance(row.get(name), str) or not row[name].strip():
+        raise ValueError(f"Missing nonempty {name}")
+    return row[name].strip()
+
+
+def _verification_digest(guide, requirement):
+    payload = json.dumps([guide, requirement], sort_keys=True, ensure_ascii=True)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+async def async_verify_checks(call, spec):
+    """Freeze independent verification of proposals beyond the deterministic grammar."""
+    if spec.get("research_features", {}).get("evalgen") is not True:
+        return spec
+    guide = spec.get("guide")
+    proposals = {}
+    for row in spec["requirements"]:
+        key = _text(row, "id")
+        if check_candidate(guide, row) and not compile_check(guide, row):
+            proposals[key] = row
+    verifications = {}
+    if proposals:
+        try:
+            reply = await call("R1", {"mode": "verify_code_checks", "guide": guide,
+                                      "requirements": list(proposals.values())})
+        except (ValueError, RuntimeError, OSError) as error:
+            return {**spec, "evalgen_verifications": {}, "evalgen_error": str(error)}
+        rows = reply.get("verdicts") if isinstance(reply, dict) else None
+        if isinstance(rows, list):
+            seen = set()
+            for row in rows:
+                if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                    continue
+                key = row["id"]
+                if key in seen:
+                    verifications.pop(key, None)
+                    continue
+                seen.add(key)
+                reason = row.get("reason")
+                if (key in proposals and row.keys() == {"id", "verdict", "reason"}
+                        and row["verdict"] == "supported" and isinstance(reason, str)
+                        and 0 < len(reason.strip()) <= 2000):
+                    verifications[key] = {"digest": _verification_digest(guide, proposals[key]),
+                                          "reason": reason.strip()}
+    return {**spec, "evalgen_verifications": verifications}
+
+
+def _routed_check(spec, key, requirement):
+    guide = spec.get("guide")
+    fast = compile_check(guide, requirement)
+    if fast is not None:
+        return fast, "guide_clause"
+    candidate = check_candidate(guide, requirement)
+    approval = spec.get("evalgen_verifications", {}).get(key)
+    if (candidate is not None and isinstance(approval, dict)
+            and approval.get("digest") == _verification_digest(guide, requirement)
+            and isinstance(approval.get("reason"), str) and approval["reason"].strip()):
+        return candidate, "r1_verification"
+    return None, None
+
+
+def build_scoring_sheet(spec):
+    """Freeze task-specific questions and the rules for interpreting observations."""
+    sheet = []
+    for row in spec["requirements"]:
+        if not isinstance(row, dict) or "scoring_rule" not in row:
+            raise ValueError("R1 must supply a scoring_rule or an explicit null")
+        sheet.append({"id": _text(row, "id"), "kind": "requirement", "question": _text(row, "question"),
+                      "scoring_rule": None if row["scoring_rule"] is None else _text(row, "scoring_rule"),
+                      "scope": row.get("applies_when", ""), "exceptions": row.get("exceptions", [])})
+    for row in spec["preferences"]:
+        preference = _text(row, "preference")
+        sheet.append({"id": _text(row, "id"), "kind": "preference", "question": preference,
+                      "scoring_rule": preference, "scope": row.get("scope", ""),
+                      "uncertainty": row.get("uncertainty", "")})
+    if not sheet:
+        sheet.append({"id": "REFERENCE", "kind": "requirement",
+                      "question": "What required outcome do the provided guide or reference and the output establish?",
+                      "scoring_rule": "Credit equivalence to the required result, allowing other valid outputs.",
+                      "scope": "Only properties established by the supplied guide or reference."})
+    for addition in spec.get("rubric_additions", []):
+        row = {"id": addition["id"], "kind": "rubric", "question": addition["check"],
+               "scoring_rule": addition["criterion"], "scope": addition["scope"]}
+        target_id = addition.get("clarifies_id")
+        if target_id:
+            target = next((item for item in sheet if item["id"] == target_id), None)
+            if target is None or target["scoring_rule"] is not None:
+                raise ValueError("Rubric clarification must resolve an existing open scoring rule")
+            target.setdefault("clarifications", []).append(row)
+        else:
+            sheet.append(row)
+    ids = [item["id"] for item in sheet]
+    if len(ids) != len(set(ids)):
+        raise ValueError("Scoring sheet IDs must be unique")
+    if spec.get("research_features", {}).get("evalgen") is True:
+        sources = {row["id"].strip(): row for row in spec["requirements"]}
+        for item in sheet:
+            source = sources.get(item["id"], {})
+            check, provenance = _routed_check(spec, item["id"], source)
+            item["criterion_kind"] = "rule" if source.get("kind") == "rule" else "semantic"
+            item["route"] = "executable" if check else "semantic"
+            if check:
+                item["code_check"] = check
+                item["code_check_provenance"] = provenance
+    return sheet
+
+
+def check_grade(grade):
+    if not isinstance(grade, dict) or "score" not in grade:
+        raise ValueError("R9 must return a score field")
+    value = grade["score"]
+    gaps = grade.get("rubric_gaps", [])
+    if not isinstance(gaps, list) or any(not isinstance(q, str) or not q.strip() for q in gaps):
+        raise ValueError("rubric_gaps must be a list of concrete scoring questions")
+    evidence_gaps = grade.get("evidence_gaps", [])
+    if not isinstance(evidence_gaps, list) or any(not isinstance(q, str) or not q.strip() for q in evidence_gaps):
+        raise ValueError("evidence_gaps must be a list of missing evidence questions")
+    if not (value is None and (gaps or evidence_gaps)) and (type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1):
+        raise ValueError("invalid R9 score")
+    if not isinstance(grade.get("reason"), str) or not grade["reason"].strip():
+        raise ValueError("R9 must give a reason")
+    violations = grade.get("violations")
+    if not isinstance(violations, list) or any(not isinstance(v, str) or not v.strip() for v in violations):
+        raise ValueError("R9 must give a list of violation IDs")
+    if "readiness" in grade:
+        label = grade["readiness"]
+        if label not in READINESS or (label == "unscorable") != (value is None):
+            raise ValueError("R9 readiness must agree with the presence of a score")
+    return grade
+
+
+def _check_assessments(grade, sheet):
+    requirements = {item["id"]: item for item in sheet}
+    assessments = grade.get("assessments")
+    if not isinstance(assessments, list):
+        raise ValueError("R9 must assess every scoring sheet ID")
+    seen, unmet = set(), set()
+    for row in assessments:
+        key = _text(row, "id")
+        if key not in requirements or key in seen:
+            raise ValueError(f"Unknown or duplicate assessment ID: {key}")
+        seen.add(key)
+        item = requirements[key]
+        _text(row, "observation")
+        status = _text(row, "status")
+        if status not in ("met", "unmet", "cannot_assess", "not_applicable"):
+            raise ValueError("Invalid criterion disposition")
+        if status == "cannot_assess":
+            cause, question = _text(row, "cause"), _text(row, "question")
+            if cause not in ("evidence", "policy"):
+                raise ValueError("Abstention requires an evidence or policy cause")
+            field = "evidence_gaps" if cause == "evidence" else "rubric_gaps"
+            if item["kind"] != "preference" and question not in grade[field]:
+                raise ValueError(f"Abstention question missing from {field}")
+        if item["scoring_rule"] is None and status in ("met", "unmet"):
+            if row.get("rule_id") not in [rule["id"] for rule in item.get("clarifications", [])]:
+                raise ValueError("Cannot judge an observation without an applicable scoring rule")
+        if status == "unmet" and item["kind"] != "preference":
+            unmet.add(key)
+    if seen != set(requirements):
+        raise ValueError("Missing scoring sheet assessment")
+    if set(grade["violations"]) != unmet:
+        raise ValueError("R9 violations must match unmet required criteria")
+    if unmet and grade["readiness"] == "ready":
+        raise ValueError("A required violation cannot be ready")
+    if (grade["rubric_gaps"] or grade["evidence_gaps"]) and grade["score"] is not None:
+        raise ValueError("Unresolved material questions cannot receive an absolute score")
+
+
+def same_output(left, right):
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def semantic_spec(spec):
+    # The grader must not learn which diagnostic lenses ran or which facts R3 flagged.
+    private = ("research_features", "required_facts", "required_facts_error", "reference_input_path",
+               "evalgen_error", "evalgen_verifications")
+    clean = {key: value for key, value in spec.items() if key not in private}
+    if not spec.get("research_features", {}).get("evalgen"):
+        return clean
+    clean["requirements"] = [{key: value for key, value in row.items() if key != "code_check"}
+                             for row in spec["requirements"]]
+    if "scoring_sheet" in spec:
+        clean["scoring_sheet"] = [
+            {key: value for key, value in row.items()
+             if key not in ("criterion_kind", "route", "code_check", "code_check_provenance")}
+            for row in spec["scoring_sheet"]
+        ]
+    return clean
+
+
+def _evalgen_observations(spec, grade, source, output):
+    sources = {row["id"].strip(): row for row in spec["requirements"]}
+    semantic = {row["id"]: row["status"] for row in grade.get("assessments", [])}
+    results = []
+    for item in spec["scoring_sheet"]:
+        if item.get("route") != "executable":
+            continue
+        key = item["id"]
+        check, provenance = _routed_check(spec, key, sources.get(key, {}))
+        if check is None or check != item.get("code_check"):
+            continue
+        status, observation = observe(check, output, source)
+        semantic_status = semantic.get(key)
+        agreement = None if semantic_status is None or "cannot_assess" in (status, semantic_status) else status == semantic_status
+        results.append({"id": key, "operator": check["operator"], "status": status, "provenance": provenance,
+                        "observation": observation, "r9_status": semantic_status, "agreement": agreement})
+    return results
+
+
+async def grade_output(call, spec, case, output):
+    if spec["metric"] == "exact":
+        equal = same_output(output, case["expected"])
+        grade = {"score": int(equal), "reason": "exact match" if equal else "output differs",
+                 "violations": [] if equal else ["exact mismatch"]}
+        if spec.get("research_features", {}).get("evalgen") is True and "scoring_sheet" in spec:
+            grade["evalgen"] = _evalgen_observations(spec, grade, case["input"], output)
+        return grade
+    grade = await call("R9", {"spec": semantic_spec(spec), "input": case["input"],
+                              "expected": case.get("expected"), "output": output})
+    if "scoring_sheet" in spec and isinstance(grade, dict):
+        grade = {"rubric_gaps": [], "evidence_gaps": [], **grade}
+    check_grade(grade)
+    if "readiness" not in grade:
+        raise ValueError("R9 must give an explicit absolute readiness verdict")
+    if "scoring_sheet" in spec:
+        _check_assessments(grade, spec["scoring_sheet"])
+        if spec.get("research_features", {}).get("evalgen") is True:
+            grade["evalgen"] = _evalgen_observations(spec, grade, case["input"], output)
+    return grade
+
+
+def readiness(grade):
+    """Read the absolute disposition, including grades saved before it was explicit."""
+    if not grade or grade.get("score") is None:
+        return "unscorable"
+    if "execution_failed" in grade.get("violations", []):
+        return "invalid"
+    if "readiness" in grade:
+        if grade["readiness"] not in READINESS:
+            raise ValueError("Unknown R9 readiness")
+        return grade["readiness"]
+    return "ready" if grade["score"] == 1 and not grade.get("violations") else "edit"
+
+
+def repeat_status(first_grade, repeat_grade):
+    """Free-text rationales and the order of violation IDs may differ on a repeat."""
+    def fingerprint(grade):
+        dispositions = frozenset((row["id"], row["status"], row.get("cause"), row.get("rule_id"))
+                                 for row in grade.get("assessments", []))
+        return (grade.get("score"), readiness(grade), frozenset(grade["violations"]), dispositions)
+
+    return "stable" if fingerprint(first_grade) == fingerprint(repeat_grade) else "unstable"
+
+
+async def verify_pair(call, spec, case, before, after):
+    """Blindly judge both orders, then map A/B back to the same two actual outputs."""
+    grades = [row.get("grade", {}) for row in (before, after)]
+    if any("error" in row or grade.get("score") is None for row, grade in zip((before, after), grades)):
+        return {"status": "error", "reason": "Both outputs need a completed grade under the same rubric."}
+    if spec["metric"] == "exact":
+        return {"status": "stable", "reason": "Exact comparison is deterministic."}
+    if any("execution_error" in row for row in (before, after)):
+        return {"status": "stable", "reason": "The execution failure was recorded by the runtime."}
+    left, right = before["output"], after["output"]
+    if same_output(left, right):
+        status = repeat_status(*grades)
+        return {"status": status, "reason": "Compared the recorded grades of identical outputs."}
+
+    async def judge(a, b, a_key, b_key):
+        reply = await call("R9", {"mode": "pair", "spec": semantic_spec(spec), "input": case["input"],
+                                  "expected": case.get("expected"), "A": a, "B": b})
+        if (not isinstance(reply, dict) or reply.get("winner") not in ("A", "B", "tie")
+                or any(reply.get(key) not in READINESS for key in ("A", "B"))
+                or not isinstance(reply.get("reason"), str) or not reply["reason"].strip()):
+            raise ValueError("Invalid R9 pair verdict")
+        return {"winner": {"A": a_key, "B": b_key, "tie": "tie"}[reply["winner"]],
+                a_key: reply["A"], b_key: reply["B"], "reason": reply["reason"]}
+
+    forward, reverse = await asyncio.gather(judge(left, right, "before", "after"),
+                                            judge(right, left, "after", "before"), return_exceptions=True)
+    orders = {order: {"error": str(row)} if isinstance(row, Exception) else row
+              for order, row in (("forward", forward), ("reverse", reverse))}
+    if any("error" in row for row in orders.values()):
+        return {"status": "error", "reason": "Could not complete both blind judgments.", "orders": orders}
+
+    delta = grades[1]["score"] - grades[0]["score"]
+    scored_winner = "after" if delta > 0 else "before" if delta < 0 else "tie"
+    expected = dict(zip(("before", "after"), map(readiness, grades)))
+    winner_flipped = forward["winner"] != reverse["winner"]
+    readiness_flips = [key for key in expected if forward[key] != reverse[key]]
+    readiness_conflicts = [key for key in expected if any(row[key] != expected[key] for row in orders.values())]
+    score_conflict = any(row["winner"] != scored_winner for row in orders.values())
+    unstable = winner_flipped or readiness_conflicts or score_conflict
+    return {"status": "unstable" if unstable else "stable",
+            "reason": "Blind judgments disagree with each other or with single-output grading."
+                      if unstable else "Both blind orders agree with single-output grading.",
+            "orders": orders, "winner_flipped": winner_flipped, "readiness_flips": readiness_flips,
+            "score_conflict": score_conflict, "readiness_conflicts": readiness_conflicts}

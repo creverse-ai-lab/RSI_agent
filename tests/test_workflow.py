@@ -1,0 +1,170 @@
+"""Run the real graph against deterministic role replies, without Azure credentials."""
+import asyncio
+import json
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+
+from rsi.store import Store
+from rsi.workflow import build_graph, validate_manifest
+
+
+class RoleFixture:
+    remaining = 200
+
+    def __init__(self):
+        self.calls = []
+
+    def pair_verdict(self, p, meets_criterion):
+        a, b = (meets_criterion(p[label]) for label in ("A", "B"))
+        return {"winner": "tie" if a == b else "A" if a else "B",
+                "A": "ready" if a else "edit", "B": "ready" if b else "edit", "reason": "compare"}
+
+    def single_grade(self, spec, failed):
+        return {"score": int(not failed), "readiness": "edit" if failed else "ready",
+                "violations": failed, "reason": "compared with the expected text",
+                "assessments": [{"id": item["id"], "status": "unmet" if item["id"] in failed else "met",
+                                 "observation": "compared spacing at the relevant boundary"}
+                                for item in spec.get("scoring_sheet", [])]}
+
+    async def __call__(self, role, p):
+        await asyncio.sleep(0)
+        self.calls.append((role, deepcopy(p)))
+        if role == "R1":
+            return {"requirements": [{"id": "G1", "requirement": "trim outside",
+                                      "question": "Is outside whitespace present?",
+                                      "scoring_rule": "Neither boundary may contain whitespace."}]}
+        if role == "R2":
+            return {"preferences": []}
+        if role == "R3":
+            if p["mode"] == "required_facts":
+                return {"facts": []}
+            if p["mode"] == "backward":
+                return {"feedback": []}
+            if p["mode"] == "overview":
+                return {"lenses": ["format"] if p["actual"]["output"] != p["case"]["expected"] else []}
+            return {"items": [{"claim": "outside whitespace", "evidence": "actual starts with a space",
+                               "alternative": "input routing", "need": "format", "step": "draft"}]}
+        if role in ("R4", "R5"):
+            if role == "R5" and p.get("inspect_prerequisites"):
+                return {"status": "possible", "reason": "runtime text and strip are available",
+                        "prerequisites": {"subgoal": "trim the text", "runtime_fact": "visible outer whitespace",
+                                          "fact_status": "available", "operation": "strip", "operation_status": "available"}}
+            return {"status": "confirmed" if role == "R4" else "possible", "reason": "visible whitespace"}
+        if role == "R6":
+            ids = [i["id"] for i in p["checklist"]]
+            return {"expected_behavior": "trim outside", "risk": "lose internal spacing",
+                    "component_roles": {k["id"]: "adjust transformation" for k in p["pipeline"]["steps"]},
+                    "new_component_role": "apply formatting", "preserve": [], "route": "change" if ids else "keep", "ids": ids, "reason": "check trimming",
+                    "hypothesis": "trimming generalizes", "falsifier": "loss of internal whitespace"}
+        if role == "R7":
+            if p["mode"] == "initial":
+                return {"pipeline": {"steps": [{"id": "draft", "op": "select", "arg": "text", "sources": ["input"]}]}}
+            step = {"id": "finish", "op": "strip", "sources": ["draft"], "arg": ""}
+            return {"edits": [{"index": 1, "before": None, "after": step}], "check": "check output",
+                    "reason": "trim only outside"}
+        if role == "R8":
+            return {"items": [{"id": i["id"], "status": "reflected", "reason": "replay succeeds"}
+                              for i in p["checklist"]], "side_effects": []}
+        if role in ("R9", "R9_reference"):
+            if p.get("mode") == "pair":
+                return self.pair_verdict(p, lambda output: output == p["expected"])
+            equal = p["output"] == p["expected"]
+            return self.single_grade(p["spec"], [] if equal else ["G1"])
+        if role == "R10":
+            return {"reason": "coverage sufficient", "proposals": [], "unresolved": []}
+        if role == "CONTROL":
+            return {"status": "skip", "reason": "No separate control for this fixture"}
+        raise AssertionError(role)
+
+
+class WorkflowTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.manifest = json.loads((Path(__file__).resolve().parents[1] / "examples/trim.json").read_text())
+        self.manifest.pop("pipeline")
+        self.manifest["metric"] = "semantic"
+
+    async def test_real_graph_all_roles_and_human_release(self):
+        call = RoleFixture()
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+            rec = store.begin("test", self.manifest, {"rounds": 3})
+            app = build_graph(call, self.manifest, store, rec["id"], None, 3)
+            await app.ainvoke({"checkpoint": {}})
+            cp = store.get(rec["id"])["checkpoint"]
+            self.assertEqual(store.get(rec["id"])["status"], "pending")
+            self.assertIsNone(store.approved("test"))
+            self.assertEqual(len(cp["rounds"]), 2)
+            cases = cp["rounds"][0]["cases"]
+            self.assertEqual([c["route"] for c in cases], ["change", "keep"])
+            self.assertEqual(set(cp["final"]["baseline"]), {"held-out"})
+            self.assertEqual(cp["runs"]["leading"]["grade"]["score"], 1)
+            self.assertEqual(cp["pipeline"]["steps"][-1]["op"], "strip")
+            self.assertEqual({r for r, _ in call.calls}, {f"R{i}" for i in range(1, 11)} | {"R9_reference", "CONTROL"})
+            for role, p in call.calls:
+                if role == "R9":
+                    fields = {"mode", "A", "B"} if p.get("mode") == "pair" else {"output"}
+                    self.assertEqual(set(p), {"input", "expected", "spec"} | fields)
+                else:
+                    self.assertNotIn("Red  Room", json.dumps(p))
+                if role == "R9_reference":
+                    self.assertEqual(set(p), {"input", "expected", "spec", "output"})
+                if role == "R5":
+                    self.assertNotIn("expected", p)
+                    self.assertNotIn("spec", p)
+            store.decide(rec["id"], "approve")
+            self.assertEqual(cp["pipeline"], store.approved("test"))
+            revised = {**self.manifest, "guide": "new guide"}
+            fresh = store.begin("test", revised, {"rounds": 3})
+            self.assertEqual(fresh["checkpoint"], {})
+            self.assertEqual(fresh["approved_pipeline"], cp["pipeline"])
+
+    async def test_observation_loop_stops_at_three_and_resumes_completed_stage(self):
+        class Observer(RoleFixture):
+            async def __call__(self, role, payload):
+                if role == "R6":
+                    return {"route": "observe", "ids": [], "reason": "repeat probe",
+                            "hypothesis": "intermittent issue", "falsifier": "stable output"}
+                return await super().__call__(role, payload)
+
+        call = Observer()
+        m = self.manifest
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+            record = store.begin("test", m, {})
+            app = build_graph(call, m, store, record["id"], None, 3)
+            # Simulate a process stopping just after the baseline checkpoint.
+            async for _ in app.astream({"checkpoint": {}}):
+                if store.get(record["id"])["checkpoint"].get("phase") == "swarm":
+                    break
+            cp = store.get(record["id"])["checkpoint"]
+            self.assertEqual(cp["rounds"], [])
+            await app.ainvoke({"checkpoint": cp})
+            final = store.get(record["id"])["checkpoint"]
+            self.assertEqual([r["round"] for r in final["rounds"]], [1, 2, 3])
+            self.assertEqual(sum(role == "R1" for role, _ in call.calls), 1)
+            self.assertTrue(all("observation" in c for r in final["rounds"] for c in r["cases"]))
+
+    async def test_missing_audit_cannot_promote_a_candidate(self):
+        class MissingAudit(RoleFixture):
+            async def __call__(self, role, payload):
+                if role == "R8":
+                    return {"items": [], "side_effects": []}
+                return await super().__call__(role, payload)
+
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+            record = store.begin("test", self.manifest, {})
+            app = build_graph(MissingAudit(), self.manifest, store, record["id"], None, 1)
+            await app.ainvoke({"checkpoint": {}})
+            cp = store.get(record["id"])["checkpoint"]
+            self.assertEqual(cp["pipeline"], cp["initial"])
+            self.assertEqual(cp["rounds"][0]["candidates"], {})
+            case = cp["rounds"][0]["cases"][0]
+            self.assertTrue(case["incomplete"])
+            self.assertIn("R8", case["reason"])
+
+    def test_split_leakage(self):
+        for field in ["id", "input", "source_id"]:
+            m = deepcopy(self.manifest)
+            m["design"][0][field] = m["dev"][0][field] = "collision"
+            with self.assertRaises(ValueError):
+                validate_manifest(m)

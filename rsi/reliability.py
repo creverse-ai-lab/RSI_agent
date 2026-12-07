@@ -142,7 +142,40 @@ def check_grade(grade):
     return grade
 
 
-def _check_assessments(grade, sheet):
+def validate_full_score_exception(spec):
+    if "full_score_exception" in spec:
+        quote = spec["full_score_exception"]
+        guide = spec.get("guide", "")
+        if not isinstance(quote, str) or not quote.strip() or not isinstance(guide, str) or quote not in guide:
+            raise ValueError("full_score_exception must quote the project's grading guide")
+
+
+class GradeValidationError(ValueError):
+    """Replayable single-output validation failure, without the source input or candidate output."""
+
+    def __init__(self, message, spec, reply, case_id):
+        super().__init__(message)
+        self.record = {
+            "reason": message, "case_id": case_id, "rubric_version": spec.get("rubric_version", 1),
+            "scoring_sheet": spec["scoring_sheet"], "full_score_exception": spec.get("full_score_exception"),
+            "response_json": json.dumps(reply, ensure_ascii=False),
+        }
+        rows = reply.get("assessments") if isinstance(reply, dict) else None
+        if isinstance(rows, list):
+            unmet = [r.get("id") for r in rows if isinstance(r, dict) and r.get("status") == "unmet"]
+            self.record["expected_violations"] = [item["id"] for item in spec["scoring_sheet"]
+                                                 if item["kind"] != "preference" and item["id"] in unmet]
+
+
+def grade_error(error):
+    details = {"error": str(error)}
+    if isinstance(error, GradeValidationError):
+        details["grade_rejection"] = error.record
+    return details
+
+
+def _assessed_violations(grade, spec):
+    sheet = spec["scoring_sheet"]
     requirements = {item["id"]: item for item in sheet}
     assessments = grade.get("assessments")
     if not isinstance(assessments, list):
@@ -165,19 +198,21 @@ def _check_assessments(grade, sheet):
             field = "evidence_gaps" if cause == "evidence" else "rubric_gaps"
             if item["kind"] != "preference" and question not in grade[field]:
                 raise ValueError(f"Abstention question missing from {field}")
-        if item["scoring_rule"] is None and status in ("met", "unmet"):
-            if row.get("rule_id") not in [rule["id"] for rule in item.get("clarifications", [])]:
-                raise ValueError("Cannot judge an observation without an applicable scoring rule")
+        needs_rule = item["scoring_rule"] is None and status in ("met", "unmet")
+        if needs_rule or row.get("rule_id") is not None:
+            if row.get("rule_id") not in [r["id"] for r in item.get("clarifications", [])]:
+                raise ValueError(f"Missing or inapplicable clarification for {key}: {row.get('rule_id')}")
         if status == "unmet" and item["kind"] != "preference":
             unmet.add(key)
     if seen != set(requirements):
         raise ValueError("Missing scoring sheet assessment")
-    if set(grade["violations"]) != unmet:
-        raise ValueError("R9 violations must match unmet required criteria")
     if unmet and grade["readiness"] == "ready":
         raise ValueError("A required violation cannot be ready")
+    if unmet and grade["score"] == 1 and not spec.get("full_score_exception"):
+        raise ValueError("A required violation cannot receive full score on the default scale")
     if (grade["rubric_gaps"] or grade["evidence_gaps"]) and grade["score"] is not None:
         raise ValueError("Unresolved material questions cannot receive an absolute score")
+    return [item["id"] for item in sheet if item["id"] in unmet]
 
 
 def same_output(left, right):
@@ -229,17 +264,26 @@ async def grade_output(call, spec, case, output):
         if spec.get("research_features", {}).get("evalgen") is True and "scoring_sheet" in spec:
             grade["evalgen"] = _evalgen_observations(spec, grade, case["input"], output)
         return grade
-    grade = await call("R9", {"spec": semantic_spec(spec), "input": case["input"],
+    validate_full_score_exception(spec)
+    reply = await call("R9", {"spec": semantic_spec(spec), "input": case["input"],
                               "expected": case.get("expected"), "output": output})
-    if "scoring_sheet" in spec and isinstance(grade, dict):
-        grade = {"rubric_gaps": [], "evidence_gaps": [], **grade}
-    check_grade(grade)
-    if "readiness" not in grade:
-        raise ValueError("R9 must give an explicit absolute readiness verdict")
-    if "scoring_sheet" in spec:
-        _check_assessments(grade, spec["scoring_sheet"])
-        if spec.get("research_features", {}).get("evalgen") is True:
-            grade["evalgen"] = _evalgen_observations(spec, grade, case["input"], output)
+    has_sheet = "scoring_sheet" in spec
+    grade = reply
+    if has_sheet and isinstance(reply, dict):
+        # Legacy models may still emit a redundant list. Only validated sheet rows define it.
+        grade = {"rubric_gaps": [], "evidence_gaps": [], **reply, "violations": []}
+    try:
+        check_grade(grade)
+        if "readiness" not in grade:
+            raise ValueError("R9 must give an explicit absolute readiness verdict")
+        if has_sheet:
+            grade["violations"] = _assessed_violations(grade, spec)
+    except ValueError as exc:
+        if not has_sheet:
+            raise
+        raise GradeValidationError(str(exc), spec, reply, case.get("id")) from exc
+    if has_sheet and spec.get("research_features", {}).get("evalgen") is True:
+        grade["evalgen"] = _evalgen_observations(spec, grade, case["input"], output)
     return grade
 
 

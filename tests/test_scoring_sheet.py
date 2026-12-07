@@ -1,9 +1,10 @@
 """Frozen questions, independent evidence and bounded rubric clarification."""
+import json
 import unittest
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
-from rsi.reliability import build_scoring_sheet, grade_output, repeat_status
+from rsi.reliability import GradeValidationError, build_scoring_sheet, grade_output, repeat_status
 from rsi.rubric import audit
 
 
@@ -75,6 +76,53 @@ class SheetTests(unittest.IsolatedAsyncioTestCase):
         other = deepcopy(known)
         other["assessments"][1] = {"id": "G2", "observation": "Type exempt.", "status": "not_applicable"}
         self.assertEqual(repeat_status(known, other), "unstable")
+
+    async def test_required_rows_are_the_only_source_of_violation_ids(self):
+        spec = {**self.spec, "preferences": [{"id": "P1", "preference": "Use one word."}],
+                "rubric_additions": [
+                    {"id": "RC-detail", "clarifies_id": "G2", "scope": "local", "criterion": "Check clues.",
+                     "check": "Is a clue present?"},
+                    {"id": "RC-independent", "scope": "all", "criterion": "Credit the source.",
+                     "check": "Is a source credited?"}]}
+        spec["scoring_sheet"] = build_scoring_sheet(spec)
+        rows = [{"id": k, "status": "unmet", "observation": "missing evidence"} for k in
+                ("RC-independent", "P1", "G2", "G1")]
+        rows[2]["rule_id"] = "RC-detail"
+        raw = {"score": 0.2, "readiness": "edit", "reason": "required evidence missing", "assessments": rows}
+        for old_fields in ({}, {"violations": ["RC-detail", "P1"]}):
+            grade = await grade_output(AsyncMock(return_value={**raw, **old_fields}), spec, self.case, "blue")
+            self.assertEqual(grade["violations"], ["G1", "G2", "RC-independent"])
+            self.assertEqual(grade["assessments"], rows)
+
+        for wrong in (None, "G1", "RC-independent"):
+            invalid = deepcopy(raw)
+            invalid["assessments"][2]["rule_id"] = wrong
+            with self.subTest(rule=wrong), self.assertRaises(GradeValidationError) as caught:
+                await grade_output(AsyncMock(return_value=invalid), spec, self.case, "blue")
+            record = caught.exception.record
+            self.assertEqual(record["scoring_sheet"], spec["scoring_sheet"])
+            self.assertEqual(json.loads(record["response_json"]), invalid)
+            self.assertEqual(record["expected_violations"], ["G1", "G2", "RC-independent"])
+
+    async def test_custom_score_exception_does_not_override_readiness(self):
+        quote = "The top band can contain a minor required formatting defect."
+        spec = {**self.spec, "guide": quote}
+        reply = {"score": 1, "readiness": "edit", "reason": "minor formatting defect",
+                 "assessments": [{"id": "G1", "status": "unmet", "observation": "Wrong format."},
+                                 {"id": "G2", "status": "not_applicable", "observation": "Outside scope."}]}
+        call = AsyncMock(return_value=reply)
+        with self.assertRaisesRegex(ValueError, "full score"):
+            await grade_output(call, spec, self.case, "blue")
+        call.reset_mock()
+        with self.assertRaisesRegex(ValueError, "quote"):
+            await grade_output(call, {**spec, "full_score_exception": "invented"}, self.case, "blue")
+        call.assert_not_awaited()
+        spec["full_score_exception"] = quote
+        grade = await grade_output(call, spec, self.case, "blue")
+        self.assertEqual((grade["score"], grade["violations"]), (1, ["G1"]))
+        call.return_value = {**reply, "readiness": "ready"}
+        with self.assertRaisesRegex(ValueError, "cannot be ready"):
+            await grade_output(call, spec, self.case, "blue")
 
     def test_gold_only_and_duplicate_criteria(self):
         self.assertEqual(build_scoring_sheet({"requirements": [], "preferences": []})[0]["id"], "REFERENCE")

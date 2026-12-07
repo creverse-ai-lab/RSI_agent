@@ -114,6 +114,9 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
         # Keep failed compositions available for the independent selector study.
         report["frozen_outputs"] = {k: run["output"] for k, run in runs.items()
                                     if "output" in run and "execution_error" not in run}
+        rejections = {k: run["grade_rejection"] for k, run in runs.items() if "grade_rejection" in run}
+        if rejections:
+            report["grade_rejections"] = rejections
         cases = {c["id"]: c for c in dev}
         audits = {}
         report.update(pipeline_id=key, audits=audits)

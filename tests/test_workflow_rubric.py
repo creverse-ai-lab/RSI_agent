@@ -188,6 +188,64 @@ class RubricGraphTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(role in ("R9", "R9_reference", "R10") for role, _ in call.calls))
         self.assertEqual(cp["rounds"][0]["rubric_audit"]["status"], "exact")
 
+    async def test_clarification_violation_reaches_candidate_comparison(self):
+        class ClarifiedRubric(RubricFixture):
+            async def __call__(self, role, payload):
+                result = await super().__call__(role, payload)
+                if role == "R1":
+                    result["requirements"].append({"id": "G2", "question": "Are interior spaces preserved?",
+                                                   "requirement": "Preserve spacing.", "scoring_rule": None})
+                elif role == "R10" and payload["mode"] == "audit":
+                    result["proposals"][0]["clarifies_id"] = "G2"
+                elif role in ("R9", "R9_reference") and "output" in payload:
+                    row = next(r for r in result["assessments"] if r["id"] == "G2")
+                    additions = payload["spec"].get("rubric_additions", [])
+                    if additions:
+                        key = additions[0]["id"]
+                        row.update(rule_id=key, status="unmet" if key in result["violations"] else "met")
+                    else:
+                        row["status"] = "not_applicable"
+                return result
+
+        cp = (await self.graph_run(ClarifiedRubric()))["checkpoint"]
+        rd, = cp["rounds"]
+        self.assertEqual(rd["rubric_audit"]["status"], "revised")
+        candidate, = rd["candidates"].values()
+        grade = candidate["runs"]["already-clean"]["grade"]
+        self.assertEqual(grade["violations"], ["G2"])
+        self.assertEqual(candidate["comparison"]["pairs"]["already-clean"]["new_violations"], ["G2"])
+        self.assertFalse(candidate["comparison"]["eligible"])
+        self.assertEqual(rd["selected"], rd["baseline"])
+
+    async def test_rejected_rescore_is_replayable_after_resume(self):
+        class ContradictoryGrade(RubricFixture):
+            invalid = True
+
+            async def __call__(self, role, payload):
+                reply = await super().__call__(role, payload)
+                if (self.invalid and role == "R9" and "output" in payload
+                        and payload["output"] == "AB" and payload["spec"]["rubric_version"] == 2):
+                    return {**reply, "score": 1}
+                return reply
+
+        call = ContradictoryGrade()
+        with self.assertRaisesRegex(ValueError, "rescoring incomplete"):
+            await self.graph_run(call)
+        cp = self.store.get(self.run_id)["checkpoint"]
+        rejection, = cp["grade_rejections"]
+        self.assertEqual((rejection["phase"], rejection["case_id"], rejection["rubric_version"]),
+                         ("rescore", "already-clean", 2))
+        self.assertIn("full score", rejection["reason"])
+        self.assertEqual(json.loads(rejection["response_json"])["score"], 1)
+        self.assertTrue(rejection["expected_violations"])
+
+        call.invalid = False
+        graph = build_graph(call, self.m, self.store, self.run_id, None, 1)
+        await graph.ainvoke({"checkpoint": cp})
+        final = self.store.get(self.run_id)["checkpoint"]
+        self.assertEqual(final["grade_rejections"], [rejection])
+        self.assertEqual(final["rounds"][0]["rubric_audit"]["status"], "revised")
+
     async def test_rescore_failure_never_selects_provisional_winner(self):
         call = RubricFixture("fail")
         with self.assertRaisesRegex(ValueError, "rescoring incomplete"):

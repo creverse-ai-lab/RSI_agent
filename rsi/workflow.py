@@ -11,7 +11,8 @@ from .composition import compose_candidate
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
-from .reliability import async_verify_checks, build_scoring_sheet, grade_output, readiness, verify_pair
+from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, readiness,
+                          validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import scoped_hold
 
@@ -46,6 +47,7 @@ def validate_manifest(data):
             raise ValueError("reference_input_path must be a list of input object keys")
     if not isinstance(data.get("guide", ""), str) or data.get("metric", "semantic") not in ("exact", "semantic"):
         raise ValueError("provide a text guide and an exact or semantic metric")
+    validate_full_score_exception(data)
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
@@ -91,7 +93,7 @@ async def evaluate(call, spec, pipeline, cases):
         try:
             grade = await grade_output(call, spec, case, result["output"])
         except Exception as error:
-            return {**result, "error": str(error)}
+            return {**result, **grade_error(error)}
         return {**result, "grade": grade}
     results = await asyncio.gather(*(one(case) for case in cases), return_exceptions=True)
     return {case["id"]: ({"error": str(result)} if isinstance(result, Exception) else result)
@@ -160,10 +162,10 @@ async def rescore_outputs(call, spec, dev, arms):
             if "execution_error" in run or "output" not in run:
                 runs[key] = run
                 continue
-            row = {k: v for k, v in run.items() if k not in {"grade", "error"}}
+            row = {k: v for k, v in run.items() if k not in {"grade", "error", "grade_rejection"}}
             grade = scored[key, digest(run["output"])]
             if isinstance(grade, Exception):
-                row["error"] = str(grade)
+                row.update(grade_error(grade))
             else:
                 row["grade"] = grade
             runs[key] = row
@@ -235,6 +237,14 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         store.save(run_id, next_cp)
         return {"checkpoint": next_cp}
 
+    def save_rejections(cp, arms):
+        records = [{"phase": cp["phase"], "arm": arm, **run["grade_rejection"]}
+                   for arm, runs in arms.items() for run in runs.values() if "grade_rejection" in run]
+        if records:
+            cp = {**cp, "grade_rejections": [*cp.get("grade_rejections", []), *records]}
+            store.save(run_id, cp)
+        return cp
+
     async def specify(state):
         guide, examples = manifest.get("guide", ""), manifest.get("design", [])
         features = research_features(manifest)
@@ -247,6 +257,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         spec = {"guide": guide, "requirements": r1["requirements"], "preferences": r2["preferences"],
                 "metric": manifest.get("metric", "semantic"), "rubric_version": 1,
                 "research_features": features}
+        if "full_score_exception" in manifest:
+            spec["full_score_exception"] = manifest["full_score_exception"]
         if "reference_input_path" in manifest:
             spec["reference_input_path"] = manifest["reference_input_path"]
         if features["evalgen"]:
@@ -285,6 +297,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         runs = await evaluate(call, cp["spec"], cp["pipeline"], dev)
         failures = {key: row["error"] for key, row in runs.items() if "error" in row}
         if failures:
+            save_rejections(cp, {"baseline": runs})
             raise ValueError(f"baseline incomplete: {failures}")
         return commit(cp, "swarm", runs=runs, initial_dev=runs)
 
@@ -393,6 +406,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         missing = {k: {case_id: run["error"] for case_id, run in arm["runs"].items() if "error" in run and "output" in run}
                    for k, arm in {initial_key: base, **scored}.items()}
         missing = {k: v for k, v in missing.items() if v}
+        if missing:
+            cp = save_rejections(cp, {k: arm["runs"] for k, arm in {initial_key: base, **scored}.items()})
         if missing and call.remaining > 0:
             raise ValueError(f"rubric rescoring incomplete: {missing}")
         ungraded = [{"pipeline": arm_id, "case_id": key, "questions": run["grade"].get("rubric_gaps", []), "evidence_gaps": run["grade"].get("evidence_gaps", [])}
@@ -518,6 +533,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         review = comparison(initial, final)
         missing = {key: row["error"] for key, row in review["pairs"].items() if "error" in row}
         if missing and call.remaining > 0:
+            save_rejections(cp, {"baseline": initial} if final is initial else {"baseline": initial, "working": final})
             raise ValueError(f"final evaluation incomplete: {missing}")
         # Final cases may expose a limitation, but never define a criterion in this run.
         final_gap = any(row.get("rubric_gaps") for row in review["pairs"].values())

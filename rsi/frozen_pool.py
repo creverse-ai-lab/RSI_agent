@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from copy import deepcopy
 
-from .reliability import check_grade, grade_output, readiness, semantic_spec
+from .reliability import check_grade, grade_error, grade_output, readiness, semantic_spec
 
 
 def _fingerprint(value):
@@ -153,7 +153,7 @@ async def select_frozen_pool(call, spec, pool):
                 return grade
             return await grade_output(call, semantic_spec(spec) if arm == "reference" else spec, case, output)
         except Exception as error:
-            return {"error": str(error)}
+            return grade_error(error)
 
     panels = {"reference": {}, "current": {}}
     for case in cases:

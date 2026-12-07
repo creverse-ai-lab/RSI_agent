@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, validate_pipeline
-from .reliability import grade_output, readiness, repeat_status, same_output, semantic_spec
+from .reliability import grade_error, grade_output, readiness, repeat_status, same_output, semantic_spec
 
 NEEDS = {
     "select_input", "preserve_content", "format", "transform", "interpret",
@@ -753,7 +753,7 @@ async def evaluator_audit(call, spec, case, baseline_run):
         return {**audit, "status": status, "independent_grade": repeat,
                 "reason": "Frozen-output grades agree." if status == "stable" else "Frozen-output grades disagree."}
     except Exception as error:
-        return {**audit, "status": "error", "reason": f"Frozen-output regrade incomplete: {error}"}
+        return {**audit, **grade_error(error), "status": "error", "reason": f"Frozen-output regrade incomplete: {error}"}
 
 
 async def explore(call, spec, case, base, baseline_run, history, remaining, run_pipeline, *,

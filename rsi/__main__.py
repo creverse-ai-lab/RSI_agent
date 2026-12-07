@@ -11,7 +11,7 @@ from langsmith import tracing_context
 from .cases import repair_record
 from .frozen_pool import compare_frozen_pool, validate_frozen_pool
 from .model import AzureModel, MODEL, PROMPT_DIR
-from .reliability import build_scoring_sheet
+from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
 from .pipeline import execute
 from .store import Store
@@ -102,6 +102,7 @@ def pool_spec(spec):
         return spec
     if not isinstance(spec.get("guide", ""), str):
         raise ValueError("The evaluation guide must be text")
+    validate_full_score_exception(spec)
     requirements, preferences = spec.get("requirements", []), spec.get("preferences", [])
     if not isinstance(requirements, list) or not isinstance(preferences, list):
         raise ValueError("The evaluation requirements and preferences must be lists")

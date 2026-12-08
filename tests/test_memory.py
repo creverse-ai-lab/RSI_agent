@@ -56,7 +56,7 @@ class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
             kinds = {(row["project"], row["kind"]) for row in gamma_router["experience"]}
             self.assertEqual(kinds, {("alpha", "item_repair"), ("beta", "redesign")})
             beta = next(row for row in gamma_router["experience"] if row["project"] == "beta")
-            self.assertEqual((beta["mechanism"], beta["cross_case"]), (["from llm", "to llm > code"], "selected"))
+            self.assertEqual((beta["mechanism"], beta["cross_case"]), (["from llm", "to llm > code + tests"], "selected"))
             stored = json.dumps(store.recall("x", 50), ensure_ascii=False)
             for private in ("a--b..", "a-b.", "c-d.", "e..f--", '"expected"', "x--"):
                 self.assertNotIn(private, stored)
@@ -97,7 +97,7 @@ class LessonTest(unittest.TestCase):
                  {"index": 0, "before": llm, "after": {"id": "a", "op": "expr", "arg": "@", "sources": ["input"]}},
                  {"index": 0, "before": llm, "after": {**llm, "sources": ["other"]}},
                  {"index": 0, "before": llm, "after": None}]
-        self.assertEqual(mechanism(edits), ["edit llm instruction", "append code with when", "replace llm with expr",
+        self.assertEqual(mechanism(edits), ["edit llm instruction", "append code + when", "replace llm with expr",
                                             "edit llm instruction and rewire its sources", "remove llm"])
 
     def test_round_lessons_record_prediction_and_both_outcomes(self):

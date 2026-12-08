@@ -237,7 +237,7 @@
     const versions = el("div", {class: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, el("th", {class: "num", text: "프로젝트 버전"}),
       el("th", {text: "상태"}), el("th", {text: "시작"}), el("th", {}))), el("tbody", {}, report.versions.map((row) => el("tr", {},
         el("td", {class: "num", text: "v" + row.version + (row.id === report.run.id ? " (현재)" : "")}), el("td", {}, statusChip(row.status)),
-        el("td", {class: "muted", text: row.started_at ? row.started_at.replace("T", " ").replace("Z", "") : "–"}),
+        el("td", {class: "muted", text: stamp(row.started_at)}),
         el("td", {}, row.id === report.run.id ? null : el("a", {href: "/run/" + row.id, text: "보기"})))))));
     return card("버전 흐름", "이 실행 안에서 파이프라인이 바뀐 과정과 프로젝트의 버전 이력",
       el("div", {class: "flow"}, parts), el("h3", {class: "gap", text: "프로젝트 버전 이력"}), versions);

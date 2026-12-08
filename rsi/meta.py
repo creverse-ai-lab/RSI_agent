@@ -22,7 +22,7 @@ from pathlib import Path
 
 from .model import (MAX_NOTE_CHARS, MAX_NOTES_PER_ROLE, MODEL, PROMPT_DIR, STRATEGY_FILE, STRATEGY_ROLES, AzureModel,
                     check_strategy, load_strategy)
-from .reliability import readiness
+from .reliability import is_ready
 
 TEXT_LIMIT = 200
 EMPTY = {"version": 0, "notes": {}}
@@ -51,11 +51,6 @@ def _clip_long(text):
     return None if not isinstance(text, str) else " ".join(text.split())[:2000]
 
 
-def _ready(run):
-    grade = (run or {}).get("grade", {})
-    return not (run or {}).get("execution_error") and grade.get("score") is not None and readiness(grade) == "ready"
-
-
 def _finding(item):
     """A finding's path through the checks, as categories only: its text can quote the case."""
     plan = item.get("repair_plan") or {}
@@ -74,7 +69,7 @@ def run_digest(row, checkpoint, usage=None):
     start = checkpoint.get("initial_dev", {})
     for rd in checkpoint.get("rounds", []):
         repairs = []
-        cases = [{"route": case["route"], "ready_at_start": _ready(start.get(case["case_id"])),
+        cases = [{"route": case["route"], "ready_at_start": is_ready(start.get(case["case_id"])),
                   "findings": [_finding(item) for item in case.get("items", [])]} for case in rd["cases"]]
         for case in rd["cases"]:
             for step in case.get("repair_steps", []):

@@ -5,32 +5,22 @@ time from the database alone, by a local dashboard or by any other tool that rea
 """
 from datetime import datetime
 
-from .reliability import readiness
+from .pipeline import step_shape
+from .reliability import is_ready, run_score
 
 EXAMPLE_LIMIT = 6
-
-
-def _score(run):
-    if not run or run.get("execution_error") or "error" in run:
-        return None
-    return run.get("grade", {}).get("score")
-
-
-def _ready(run):
-    grade = (run or {}).get("grade", {})
-    return _score(run) is not None and readiness(grade) == "ready"
 
 
 def arm_metrics(runs):
     """Aggregate one pipeline's runs over a set of cases."""
     rows = list(runs.values())
-    scored = [score for score in map(_score, rows) if score is not None]
+    scored = [score for score in map(run_score, rows) if score is not None]
     usage = [row.get("usage", {}) for row in rows]
     seconds = [row["elapsed_seconds"] for row in rows if "elapsed_seconds" in row]
     return {
         "cases": len(rows),
         "mean_score": sum(scored) / len(scored) if scored else None,
-        "ready": sum(_ready(row) for row in rows),
+        "ready": sum(is_ready(row) for row in rows),
         "errors": sum(bool(row.get("execution_error") or "error" in row) for row in rows),
         "task_calls": sum(step.get("calls", 1) for row in rows for step in row.get("trace", [])
                           if step.get("op") == "llm" and not step.get("reused")),
@@ -65,19 +55,14 @@ def case_rows(split, cases, before, after):
     for case in cases:
         key = case["id"]
         first, last = before.get(key), after.get(key)
-        a, b = _score(first), _score(last)
+        a, b = run_score(first), run_score(last)
         change = "unknown" if a is None or b is None else "improved" if b > a else "regressed" if b < a else "same"
         rows.append({"split": split, "id": key, "input": case["input"], "expected": case.get("expected"),
                      "has_expected": "expected" in case,
                      "initial_output": (first or {}).get("output"), "final_output": (last or {}).get("output"),
-                     "initial_score": a, "final_score": b, "initial_ready": _ready(first), "final_ready": _ready(last),
+                     "initial_score": a, "final_score": b, "initial_ready": is_ready(first), "final_ready": is_ready(last),
                      "change": change})
     return rows
-
-
-def _shape(step):
-    extras = [key for key in ("when", "each", "samples", "examples", "tests") if key in step]
-    return step["op"] + (" + " + ", ".join(extras) if extras else "")
 
 
 def pipeline_diff(before, after):
@@ -89,11 +74,11 @@ def pipeline_diff(before, after):
         prior = old.get(step["id"])
         change = "added" if prior is None else "same" if prior == step else "changed"
         rows.append({"id": step["id"], "change": change, "before": prior, "after": step,
-                     "before_shape": _shape(prior) if prior else None, "after_shape": _shape(step)})
+                     "before_shape": step_shape(prior) if prior else None, "after_shape": step_shape(step)})
     for index, step in enumerate(before["steps"]):
         if step["id"] not in new:
             rows.insert(min(index, len(rows)), {"id": step["id"], "change": "removed", "before": step, "after": None,
-                                                "before_shape": _shape(step), "after_shape": None})
+                                                "before_shape": step_shape(step), "after_shape": None})
     return rows
 
 
@@ -146,7 +131,7 @@ def flow(record, checkpoint):
             verdict, reason = _candidate_verdict(key, arm, rd)
             candidates.append({"id": key, "source": sources.get(key, "기타"), "verdict": verdict, "reason": reason,
                                "mean_gain": arm["comparison"].get("mean_gain"),
-                               "steps": [_shape(step) for step in arm["pipeline"]["steps"]]})
+                               "steps": [step_shape(step) for step in arm["pipeline"]["steps"]]})
         candidates.sort(key=lambda row: (row["verdict"] != "selected", -(row["mean_gain"] or 0)))
         changed = rd.get("selected") in rd.get("candidates", {})
         rounds.append({"round": rd["round"], "candidates": candidates, "changed": changed,
@@ -154,8 +139,8 @@ def flow(record, checkpoint):
                        "routes": [{"case_id": case["case_id"], "route": case["route"]} for case in rd["cases"]]})
     final = checkpoint.get("final") or {}
     return {"rounds": rounds,
-            "initial_steps": [_shape(step) for step in checkpoint.get("initial", {}).get("steps", [])],
-            "final_steps": [_shape(step) for step in checkpoint.get("pipeline", {}).get("steps", [])],
+            "initial_steps": [step_shape(step) for step in checkpoint.get("initial", {}).get("steps", [])],
+            "final_steps": [step_shape(step) for step in checkpoint.get("pipeline", {}).get("steps", [])],
             "final_check": {"status": final.get("status"), "reasons": final.get("release_reasons", [])},
             "status": record["status"]}
 

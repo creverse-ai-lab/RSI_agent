@@ -518,9 +518,7 @@ def protected_value(output, rule):
         raise ValueError("preserve.path must be a list of JSON keys or indices")
     value = output
     for key in path:
-        if isinstance(value, dict) and isinstance(key, str) and key in value:
-            value = value[key]
-        elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+        if isinstance(value, dict) and isinstance(key, str) and key in value or isinstance(value, list) and type(key) is int and 0 <= key < len(value):
             value = value[key]
         else:
             raise ValueError(f"Missing protected output path {path!r}")

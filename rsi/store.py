@@ -361,10 +361,25 @@ class Store:
         with self._write():
             self.db.execute("UPDATE runs SET finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?", (run_id,))
 
-    def runs(self, limit: int = 50) -> list:
-        """Newest runs first, without their checkpoints: the index a report or dashboard starts from."""
+    def runs(self, project: str | None = None, limit: int = 200) -> list:
+        """Runs without their checkpoints, newest first; one project's versions when it is named."""
         columns = "id, project, version, status" + (", started_at, finished_at" if "started_at" in self._run_columns() else "")
-        return [dict(row) for row in self.db.execute(f"SELECT {columns} FROM runs ORDER BY rowid DESC LIMIT ?", (limit,))]
+        return [dict(row) for row in self.db.execute(
+            f"SELECT {columns} FROM runs WHERE (? IS NULL OR project = ?) ORDER BY rowid DESC LIMIT ?",
+            (project, project, limit))]
+
+    def projects(self) -> list:
+        """Project names, the one with the newest run first."""
+        return [row[0] for row in self.db.execute("SELECT project FROM runs GROUP BY project ORDER BY MAX(rowid) DESC")]
+
+    def progress(self, run_id: str) -> dict:
+        """Where a run stands, read without decoding its whole checkpoint."""
+        row = self.db.execute("""SELECT status, json_extract(checkpoint, '$.phase') AS phase,
+                                        COALESCE(json_array_length(checkpoint, '$.rounds'), 0) AS rounds
+                                 FROM runs WHERE id = ?""", (run_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Unknown run {run_id}")
+        return {**dict(row), "requests": self.attempts(run_id)}
 
     def decisions(self, run_id: str) -> list:
         return [dict(row) for row in self.db.execute(

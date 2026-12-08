@@ -14,10 +14,10 @@ through the whole pipeline and graded. If that full run contradicts the reward, 
 import asyncio
 import json
 
-from .joint_search import llm_steps
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
-from .reliability import readiness
+from .reliability import falls_short, run_score, same_output
 from .sandbox import CodeStepError, check_source, run_calls
+from .trial import LOCKED, case_cost, final_reserve, has_selectable, left, locked, measure
 
 MIN_PAIRS = 2
 MAX_PAIRS = 8
@@ -47,21 +47,11 @@ def step_reward_config(manifest):
     return config
 
 
-def _same(a, b):
-    return json.dumps(a, sort_keys=True, ensure_ascii=False) == json.dumps(b, sort_keys=True, ensure_ascii=False)
-
-
 def _arms(cp):
     arms = [(cp["initial"], cp["initial_dev"]), (cp["pipeline"], cp["runs"])]
     for rd in cp["rounds"]:
         arms.extend((arm["pipeline"], arm["runs"]) for arm in rd["candidates"].values())
     return arms
-
-
-def _score(run):
-    if run.get("execution_error") or "error" in run:
-        return None
-    return run.get("grade", {}).get("score")
 
 
 def preference_pairs(cp):
@@ -70,7 +60,7 @@ def preference_pairs(cp):
     for pipeline, runs in _arms(cp):
         ids = [step["id"] for step in pipeline["steps"]]
         for case_id, run in runs.items():
-            score = _score(run)
+            score = run_score(run)
             if score is None:
                 continue
             for row in run.get("trace", []):
@@ -82,14 +72,14 @@ def preference_pairs(cp):
     for (step_id, case_id), rows in seen.items():
         for index, (inputs, output, suffix, score) in enumerate(rows):
             for other_inputs, other_output, other_suffix, other_score in rows[index + 1:]:
-                if (score == other_score or suffix != other_suffix or not _same(inputs, other_inputs)
-                        or _same(output, other_output)):
+                if (score == other_score or suffix != other_suffix or not same_output(inputs, other_inputs)
+                        or same_output(output, other_output)):
                     continue
                 better, worse = (output, other_output) if score > other_score else (other_output, output)
                 pair = {"case_id": case_id, "sources": inputs, "better": better, "worse": worse}
                 found = pairs.setdefault(step_id, [])
                 if (len(json.dumps(pair, ensure_ascii=False)) <= MAX_PAIR_CHARS and len(found) < MAX_PAIRS
-                        and not any(_same(pair, old) for old in found)):
+                        and not any(same_output(pair, old) for old in found)):
                     found.append(pair)
     return pairs
 
@@ -167,25 +157,23 @@ async def learn_step_rewards(call, cp, manifest):
     return rewards, report
 
 
-async def score_trace(rewards, run):
-    """{step id: {score, pairs, property}} for the rewarded steps that ran in this trace."""
-    scores = {}
-    for row in run.get("trace", []):
-        reward = rewards.get(row["id"])
-        if reward is None or "output" not in row or row.get("skipped"):
+async def score_traces(rewards, runs):
+    """{case id: {step id: {score, pairs, property}}} for the rewarded steps that ran. One process per reward."""
+    scores = {case_id: {} for case_id in runs}
+    for step_id, reward in rewards.items():
+        rows = [(case_id, row) for case_id, run in runs.items() for row in run.get("trace", [])
+                if row["id"] == step_id and "output" in row and not row.get("skipped")]
+        if not rows:
             continue
         try:
-            value, = await _values(reward["source"], [(row["inputs"], row["output"])])
+            values = await _values(reward["source"], [(row["inputs"], row["output"]) for _, row in rows])
         except CodeStepError:
             continue
-        if value is not None:
-            scores[row["id"]] = {"score": round(value, 4), "pairs": reward["pairs"], "property": reward["property"]}
+        for (case_id, _), value in zip(rows, values):
+            if value is not None:
+                scores[case_id][step_id] = {"score": round(value, 4), "pairs": reward["pairs"],
+                                            "property": reward["property"]}
     return scores
-
-
-def _improvable(run):
-    grade = run.get("grade", {})
-    return bool(run.get("execution_error")) or (grade.get("score") is not None and readiness(grade) != "ready")
 
 
 def _step_rows(pipeline, runs, index):
@@ -206,17 +194,17 @@ async def step_search_candidate(call, cp, manifest, active, evaluate, digest, co
     spec, pipeline = cp["spec"], cp["pipeline"]
     if config is None or not config["search"]:
         return {"status": "disabled"}, {}, rewards
-    if cp.get("held_scopes") or spec.get("frozen_diagnostic"):
-        return {"status": "skipped", "reason": "A held rubric or frozen diagnostic fixes the pipeline under study."}, {}, rewards
+    if locked(cp):
+        return LOCKED, {}, rewards
     targets = [index for index, step in enumerate(pipeline["steps"])
                if step["op"] == "llm" and step["id"] in rewards and not {"each", "samples"} & step.keys()]
     if not targets:
         return {"status": "skipped", "reason": "No model step has an accepted local reward yet."}, {}, rewards
     runs = {case["id"]: cp["runs"][case["id"]] for case in active}
-    unsolved = [key for key, run in runs.items() if _improvable(run)]
+    unsolved = [key for key, run in runs.items() if falls_short(run)]
     if not unsolved:
         return {"status": "skipped", "reason": "No scored development case is short of ready."}, {}, rewards
-    if not config["always"] and any(arm["comparison"]["eligible"] for arm in cp["candidates"].values()):
+    if not config["always"] and has_selectable(cp):
         return {"status": "skipped", "reason": "A selectable candidate already exists this round."}, {}, rewards
     report = {"status": "withheld"}
     try:
@@ -239,11 +227,9 @@ async def step_search_candidate(call, cp, manifest, active, evaluate, digest, co
         report.update(step=step["id"], current_local_mean=round(sum(current.values()) / len(current), 4))
         if shortfall >= 1:
             return {**report, "status": "skipped", "reason": "The local rewards see no shortfall on the unsolved cases."}, {}, rewards
-        grading = int(spec.get("metric") == "semantic")
-        width = llm_steps(pipeline) + grading
-        needed = 1 + config["variants"] * len(rows) + len(active) * width + len(manifest["final"]) * 2 * width
-        remaining = getattr(call, "remaining", None)
-        if isinstance(remaining, int) and remaining < needed:
+        width = case_cost(spec, pipeline)
+        needed = 1 + config["variants"] * len(rows) + len(active) * width + final_reserve(manifest, width)
+        if left(call, needed) < needed:
             return {**report, "status": "skipped", "reason": "Insufficient remaining requests for a step search."}, {}, rewards
         findings = [{"claim": item.get("claim"), "need": item.get("need")} for row in cp["cases"]
                     for item in row.get("items", [])
@@ -301,10 +287,8 @@ async def step_search_candidate(call, cp, manifest, active, evaluate, digest, co
         if key in cp["candidates"]:
             best["outcome"] = "already_compared"
             return {**report, "status": "already_compared"}, {}, rewards
-        full = await evaluate(call, spec, plan, active)
-        arm = {"pipeline": plan, "runs": full, "comparison": comparison(runs, full)}
+        arm, best["outcome"] = await measure(call, spec, plan, active, runs, evaluate, comparison)
         gain = arm["comparison"]["mean_gain"]
-        best["outcome"] = "eligible" if arm["comparison"]["eligible"] else "not_eligible"
         report.update(outcome=best["outcome"], mean_gain=gain)
         if gain is not None and gain < 0:
             # The reward preferred an output the final grade liked less: it no longer tracks the task.

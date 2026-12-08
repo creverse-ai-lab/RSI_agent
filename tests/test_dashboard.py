@@ -1,5 +1,6 @@
 """The run report and the local dashboard server, without a model."""
 import asyncio
+import base64
 import json
 import sqlite3
 import sys
@@ -11,7 +12,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from rsi.dashboard import read_options, run_index, run_report, serve
+from rsi.casefile import template_csv, template_xlsx
+from rsi.dashboard import read_options, run_report, serve, version_index
 from rsi.report import build_report, pipeline_diff, targets
 from rsi.store import Store
 from rsi.workflow import build_graph
@@ -126,6 +128,7 @@ class StoreTimeTest(unittest.TestCase):
                 store.pending(record["id"], {"pipeline": {"steps": []}})
                 self.assertIsNotNone(store.get(record["id"])["finished_at"])
                 self.assertEqual([(row["project"], row["status"]) for row in store.runs()], [("p", "pending")])
+                self.assertEqual((store.projects(), store.runs("none")), (["p"], []))
             raw = sqlite3.connect(path)
             raw.executescript("ALTER TABLE runs DROP COLUMN started_at; ALTER TABLE runs DROP COLUMN finished_at;")
             raw.close()
@@ -179,13 +182,45 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.call("/static/dashboard.js")[0], 200)
         examples = json.loads(self.call("/api/examples")[1])
         self.assertIn("trim.json", examples["examples"])
+        self.assertNotIn("joint-search-tariffs.json", examples["examples"])  # only project manifests are offered
+        for field in ('id="project"', 'id="guide"', 'id="metric"', 'id="steps"', 'id="cases"', 'id="no-pipeline"'):
+            self.assertIn(field, page)
+        self.assertNotIn('id="manifest"', page)  # the single JSON box was replaced by separate inputs
         self.assertEqual(examples["defaults"]["rounds"], 2)
         self.assertEqual(json.loads(self.call("/api/examples/trim.json")[1])["project"], "trim-example")
-        runs = json.loads(self.call("/api/runs")[1])["runs"]
+        index = json.loads(self.call("/api/runs")[1])
+        runs = index["runs"]
+        self.assertEqual((index["projects"], index["project"]), (["trim-example"], "trim-example"))
         self.assertEqual((runs[0]["id"], runs[0]["scores"]), (self.run_id, {"split": "final", "initial": 0, "final": 1}))
+        self.assertEqual(json.loads(self.call(f"/api/run/{self.run_id}/manifest")[1])["project"], "trim-example")
         report = json.loads(self.call(f"/api/run/{self.run_id}")[1])
         self.assertEqual(report["run"]["id"], self.run_id)
-        self.assertEqual(run_index(self.db)[0]["project"], "trim-example")
+        self.assertEqual(version_index(self.db)["runs"][0]["version"], 1)
+
+    async def test_the_list_is_one_projects_versions(self):
+        with Store(self.db) as store:
+            other = {**trim_manifest(), "project": "other"}
+            for case in other["design"] + other["dev"] + other["final"]:
+                case["id"] = "o-" + case["id"]
+            await finished_run(store, other)
+            newer = {**trim_manifest(), "guide": trim_manifest()["guide"] + " "}
+            second = await finished_run(store, newer)
+        cache = {}
+        latest = version_index(self.db, cache=cache)
+        self.assertEqual((latest["projects"], latest["project"]), (["trim-example", "other"], "trim-example"))
+        self.assertEqual([(row["version"], row["status"]) for row in latest["runs"]], [(2, "pending"), (1, "superseded")])
+        self.assertEqual(latest["runs"][0]["id"], second)
+        self.assertEqual(set(cache), {second, self.run_id})  # finished summaries are computed once
+        cache[second] = {"phase": "cached", "scores": None, "blocked": False}
+        self.assertEqual(version_index(self.db, cache=cache)["runs"][0]["phase"], "cached")
+        chosen = json.loads(self.call("/api/runs?project=other")[1])
+        self.assertEqual((chosen["project"], [row["version"] for row in chosen["runs"]]), ("other", [1]))
+        self.assertEqual(json.loads(self.call("/api/runs?project=missing")[1])["project"], "trim-example")
+        report = run_report(self.db, second)
+        self.assertEqual([(row["version"], row["project"]) for row in report["versions"]],
+                         [(1, "trim-example"), (2, "trim-example")])
+        with Store(self.db, read_only=True) as store:
+            self.assertEqual(store.progress(second), {"status": "pending", "phase": "review", "rounds": 2, "requests": 0})
 
     def test_requests_from_elsewhere_and_paths_outside_the_app_are_refused(self):
         self.assertEqual(self.call("/api/runs", host="evil.example")[0], 403)
@@ -236,6 +271,27 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         report = json.loads(self.call(f"/api/run/{self.run_id}")[1])
         self.assertEqual((report["run"]["status"], report["release"]["can_decide"],
                           [row["decision"] for row in report["release"]["decisions"]]), ("approved", False, ["hold", "approve"]))
+
+    def test_case_templates_download_and_an_upload_is_parsed(self):
+        for name, build in (("rsi-cases.csv", template_csv), ("rsi-cases.xlsx", template_xlsx)):
+            with self.subTest(name=name):
+                request = urllib.request.Request(f"{self.base}/api/cases/template/{name}")
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    body = response.read()
+                    self.assertEqual(response.headers["Content-Disposition"], f'attachment; filename="{name}"')
+                if name.endswith(".csv"):
+                    self.assertEqual(body, build())
+                upload = {"name": name, "data": base64.b64encode(body).decode()}
+                self.assertEqual(self.call("/api/cases/parse", upload)[0], 403)  # needs the page token
+                status, parsed, _ = self.call("/api/cases/parse", upload, token=self.token)
+                self.assertEqual(status, 200)
+                self.assertEqual([len(json.loads(parsed)[split]) for split in ("design", "dev", "final")], [1, 2, 1])
+        self.assertEqual(self.call("/api/cases/template/other.txt")[0], 404)
+        bad = {"name": "x.csv", "data": base64.b64encode("id,input\na,b\n".encode()).decode()}
+        status, body, _ = self.call("/api/cases/parse", bad, token=self.token)
+        self.assertEqual(status, 400)
+        self.assertIn("구역 열이 없습니다", body)
+        self.assertEqual(self.call("/api/cases/parse", {"name": "x.csv", "data": "@@"}, token=self.token)[0], 400)
 
     def test_run_options_have_safe_defaults(self):
         self.assertEqual(read_options({}), {"rounds": 2, "max_calls": 100, "model": "gpt-6.1-sol", "prompt_form": "free"})

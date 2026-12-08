@@ -40,6 +40,9 @@ function compact(value) {
   if (value >= 1e4) return (value / 1e3).toFixed(1) + "K";
   return Math.round(value).toLocaleString("ko-KR");
 }
+function stamp(text) {
+  return text ? text.replace("T", " ").replace("Z", "") : "–";
+}
 function show(value) {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }

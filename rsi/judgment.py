@@ -20,9 +20,7 @@ def _citation_span(evidence, citation):
         raise ValueError("A citation must locate a field in the supplied evidence")
     value = evidence
     for key in path:
-        if isinstance(value, dict) and isinstance(key, str) and key in value:
-            value = value[key]
-        elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+        if isinstance(value, dict) and isinstance(key, str) and key in value or isinstance(value, list) and type(key) is int and 0 <= key < len(value):
             value = value[key]
         else:
             raise ValueError("Citation path does not resolve in the supplied evidence")

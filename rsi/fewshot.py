@@ -7,9 +7,9 @@ design case contributes its reference output directly (labeled).
 """
 import json
 
-from .joint_search import llm_steps
 from .pipeline import MAX_EXAMPLES, validate_pipeline
-from .reliability import readiness
+from .reliability import falls_short, is_ready
+from .trial import LOCKED, case_cost, final_reserve, has_selectable, left, locked, measure
 
 MAX_EXAMPLE_CHARS = 4000
 
@@ -30,16 +30,6 @@ def few_shot_config(manifest):
             or type(limit) is not int or not 1 <= limit <= MAX_EXAMPLES):
         raise ValueError(f"few_shot must be a boolean or {{\"max_examples\": 1..{MAX_EXAMPLES}, \"always\": boolean}}")
     return {"max_examples": limit, "always": raw.get("always", False)}
-
-
-def _solved(run):
-    grade = run.get("grade", {})
-    return not run.get("execution_error") and "error" not in run and grade.get("score") is not None \
-        and readiness(grade) == "ready"
-
-
-def _improvable(run):
-    return bool(run.get("execution_error")) or (run.get("grade", {}).get("score") is not None and not _solved(run))
 
 
 def _open(step):
@@ -69,7 +59,7 @@ def demonstrations(pipeline, design, runs, targets, limit):
     last = pipeline["steps"][-1]
     for case in design:
         run = runs.get(case["id"], {})
-        if _solved(run):
+        if is_ready(run):
             for row in run.get("trace", []):
                 if row["id"] in found and "output" in row and not row.get("skipped"):
                     add(row["id"], row["inputs"], row["output"], "bootstrapped")
@@ -85,24 +75,21 @@ async def few_shot_candidate(call, cp, manifest, active, evaluate, digest, compa
     cache = cp.get("design_runs")
     if config is None:
         return {"status": "disabled"}, {}, cache
-    if cp.get("held_scopes") or spec.get("frozen_diagnostic"):
-        return {"status": "skipped", "reason": "A held rubric or frozen diagnostic fixes the pipeline under study."}, {}, cache
+    if locked(cp):
+        return LOCKED, {}, cache
     targets = target_steps(pipeline, cp["cases"])
     if not design or not targets:
         return {"status": "skipped", "reason": "No design example or no model step that can take examples."}, {}, cache
     # An output the rubric cannot score is a question for the rubric, not something examples can improve.
-    if not any(_improvable(cp["runs"][case["id"]]) for case in active):
+    if not any(falls_short(cp["runs"][case["id"]]) for case in active):
         return {"status": "skipped", "reason": "No scored development case is short of ready."}, {}, cache
-    if not config["always"] and any(arm["comparison"]["eligible"] for arm in cp["candidates"].values()):
+    if not config["always"] and has_selectable(cp):
         return {"status": "skipped", "reason": "A selectable candidate already exists this round."}, {}, cache
-    grading = int(spec.get("metric") == "semantic")
-    width = llm_steps(pipeline) + grading
-    reserve = len(manifest["final"]) * 2 * width
+    width = case_cost(spec, pipeline)
     key = digest(pipeline)
     known = cache is not None and cache["pipeline_id"] == key
-    needed = len(active) * width + (0 if known else len(design) * width)
-    remaining = getattr(call, "remaining", None)
-    if isinstance(remaining, int) and remaining < needed + reserve:
+    needed = (len(active) + (0 if known else len(design))) * width + final_reserve(manifest, width)
+    if left(call, needed) < needed:
         return {"status": "skipped", "reason": "Insufficient remaining requests for an example trial and final verification."}, {}, cache
     report = {"status": "withheld"}
     try:
@@ -120,9 +107,7 @@ async def few_shot_candidate(call, cp, manifest, active, evaluate, digest, compa
         if plan_id in cp["candidates"] or tried:
             return {**report, "status": "already_compared"}, {}, cache
         base = {case["id"]: cp["runs"][case["id"]] for case in active}
-        runs = await evaluate(call, spec, plan, active)
-        arm = {"pipeline": plan, "runs": runs, "comparison": comparison(base, runs)}
-        outcome = "eligible" if arm["comparison"]["eligible"] else "not_eligible"
+        arm, outcome = await measure(call, spec, plan, active, base, evaluate, comparison)
         return {**report, "status": "compared", "outcome": outcome}, {plan_id: arm}, cache
     except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
         return {**report, "reason": str(error)}, {}, cache

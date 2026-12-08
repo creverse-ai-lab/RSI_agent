@@ -4,7 +4,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from rsi.step_reward import agreement, learn_step_rewards, preference_pairs, score_trace, step_reward_config
+from rsi.step_reward import agreement, learn_step_rewards, preference_pairs, score_traces, step_reward_config
 from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 from .test_sequential_repairs import PunctuationRoles
@@ -89,9 +89,9 @@ class LearnTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["step"], {"id": "draft", "op": "llm", "arg": "both"})
         self.assertEqual(set(payload["pairs"][0]), {"sources", "better", "worse"})
         self.assertEqual(rewards["draft"]["holdout_pairs"], 1)
-        scores = await score_trace(rewards, run("z--", "z--", 0))
-        self.assertEqual(scores, {"draft": {"score": 0.0, "pairs": 3, "property": "No repeated mark remains"}})
-        self.assertEqual((await score_trace(rewards, run("z--", "z-", 1)))["draft"]["score"], 1.0)
+        scores = await score_traces(rewards, {"bad": run("z--", "z--", 0), "good": run("z--", "z-", 1), "none": {}})
+        self.assertEqual(scores["bad"], {"draft": {"score": 0.0, "pairs": 3, "property": "No repeated mark remains"}})
+        self.assertEqual((scores["good"]["draft"]["score"], scores["none"]), (1.0, {}))
         # A reward that still ranks every pair is kept without another model call.
         kept, again = await learn_step_rewards(call, {**cp, "step_rewards": rewards}, {})
         self.assertEqual((again["steps"]["draft"]["outcome"], len(call.payloads), kept), ("kept", 1, rewards))

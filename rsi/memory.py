@@ -7,6 +7,8 @@ and what was measured: the local audit and the cross-case comparison. It never s
 outputs or reference answers. A later run reads lessons from other runs as a prior on which mechanism
 to try; the current case's own verification still decides what may be edited.
 """
+from .pipeline import step_shape
+
 TEXT_LIMIT = 300
 RECALL_WINDOW = 200
 
@@ -32,23 +34,18 @@ def _clip(text):
     return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT - 1] + "…"
 
 
-def _shape(step):
-    extras = [key for key in ("when", "each", "samples", "examples") if key in step]
-    return step["op"] + (" with " + "+".join(extras) if extras else "")
-
-
 def mechanism(edits):
     """Describe step edits by operation and wiring only, with no project text."""
     rows = []
     for edit in edits or []:
         before, after = edit.get("before"), edit.get("after")
         if before is None and isinstance(after, dict):
-            rows.append(f"append {_shape(after)}")
+            rows.append(f"append {step_shape(after)}")
         elif after is None and isinstance(before, dict):
-            rows.append(f"remove {_shape(before)}")
+            rows.append(f"remove {step_shape(before)}")
         elif isinstance(before, dict) and isinstance(after, dict):
             if before["op"] != after["op"]:
-                text = f"replace {_shape(before)} with {_shape(after)}"
+                text = f"replace {step_shape(before)} with {step_shape(after)}"
             else:
                 text = f"edit {after['op']} {'instruction' if after['op'] == 'llm' else 'argument'}"
             if before.get("sources") != after.get("sources"):
@@ -59,7 +56,7 @@ def mechanism(edits):
 
 def structure(before, after):
     def outline(plan):
-        return " > ".join(_shape(step) for step in plan["steps"])
+        return " > ".join(step_shape(step) for step in plan["steps"])
     return [f"from {outline(before)}", f"to {outline(after)}"]
 
 

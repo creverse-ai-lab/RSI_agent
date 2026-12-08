@@ -23,7 +23,7 @@ from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
-from .step_reward import learn_step_rewards, score_trace, step_reward_config, step_search_candidate
+from .step_reward import learn_step_rewards, score_traces, step_reward_config, step_search_candidate
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
@@ -361,36 +361,43 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
 
     case_graph = build_case_graph(call, run_pipeline, lesson_limit)
 
+    def active_cases(cp):
+        """Development cases whose rubric scope is not waiting on a person."""
+        held = cp.get("held_scopes", [])
+        return [case for case in dev if case.get("scope") not in held] if held else dev
+
     def round_queue(cp):
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
-        return exploration_queue(active, cp, manifest.get("case_slots_per_round", len(dev)))
+        return exploration_queue(active_cases(cp), cp, manifest.get("case_slots_per_round", len(dev)))
 
     async def swarm(state):
         """Prepare what the round's cases share. The cases themselves run as parallel subgraphs."""
         cp = state["checkpoint"]
         # Fit local step rewards to the trials measured so far (none exist in the first round).
         rewards, reward_report = await learn_step_rewards(call, cp, manifest)
-        scores = {case["id"]: await score_trace(rewards, cp["runs"][case["id"]]) for case in round_queue(cp)}
+        queue = [case["id"] for case in round_queue(cp)]
+        scores = await score_traces(rewards, {key: cp["runs"][key] for key in queue}) if rewards else {}
         return {"case_results": None,
                 "round_context": {"experience": recall(store, run_id, manifest), "rewards": rewards,
-                                  "reward_report": reward_report, "step_scores": scores}}
+                                  "reward_report": reward_report, "step_scores": scores, "queue": queue}}
 
     def fan_out(state):
         """One Send per scheduled case; a round with no scheduled case goes straight to collection."""
         cp, context = state["checkpoint"], state["round_context"]
+        # What earlier rounds measured is the same for every case; only the case's own row differs.
+        earlier = []
+        for previous in cp["rounds"]:
+            counterexamples = [{"case_id": case_id, **pair} for entry in previous["candidates"].values()
+                               for case_id, pair in entry["comparison"]["pairs"].items()
+                               if pair.get("delta", 0) < 0 or pair.get("new_violations")]
+            earlier.append(({"round": previous["round"], "counterexamples": counterexamples, "selected": previous["selected"],
+                             "rubric_version": previous.get("rubric_version", 1)},
+                            {row["case_id"]: row for row in previous["cases"]}))
+        by_id = {case["id"]: case for case in dev}
         sends = []
-        for case in round_queue(cp):
-            key = case["id"]
-            history = []
-            for previous in cp["rounds"]:
-                own = next(r for r in previous["cases"] if r["case_id"] == key)
-                counterexamples = []
-                for entry in previous["candidates"].values():
-                    for case_id, pair in entry["comparison"]["pairs"].items():
-                        if pair.get("delta", 0) < 0 or pair.get("new_violations"):
-                            counterexamples.append({"case_id": case_id, **pair})
-                history.append({"round": previous["round"], "own": own, "counterexamples": counterexamples,
-                                "selected": previous["selected"], "rubric_version": previous.get("rubric_version", 1)})
+        for key in context["queue"]:
+            case = by_id[key]
+            history = [{"round": shared["round"], "own": rows[key], **{k: v for k, v in shared.items() if k != "round"}}
+                       for shared, rows in earlier]
             sends.append(Send("case", {
                 "spec": cp["spec"], "case": case, "base": cp["pipeline"], "baseline_run": cp["runs"][key],
                 "history": history, "remaining": call.remaining,
@@ -436,7 +443,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             candidate = result.get("candidate")
             if candidate is not None and candidate != cp["pipeline"]:
                 plans[digest(candidate)] = candidate
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        active = active_cases(cp)
         base = {case["id"]: cp["runs"][case["id"]] for case in active}
         async def one(plan):
             runs = await evaluate(call, cp["spec"], plan, active)
@@ -510,7 +517,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     async def redesign(state):
         """Propose one whole-pipeline candidate when item repairs cannot express the needed change."""
         cp = state["checkpoint"]
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        active = active_cases(cp)
         lessons = select_lessons(recall(store, run_id, manifest), (), lesson_limit, kinds=("redesign", "few_shot"))
         report, extra = await redesign_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs,
                                                  experience=lessons)
@@ -519,7 +526,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     async def few_shot(state):
         """Try the current pipeline with worked examples taken from the design split."""
         cp = state["checkpoint"]
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        active = active_cases(cp)
         report, extra, design_runs = await few_shot_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs)
         return commit(cp, "step_search", few_shot=report, design_runs=design_runs,
                       candidates={**cp["candidates"], **extra})
@@ -527,14 +534,14 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     async def step_search(state):
         """Screen instruction variants of one step with its local reward; run only the best end to end."""
         cp = state["checkpoint"]
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        active = active_cases(cp)
         report, extra, rewards = await step_search_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs)
         return commit(cp, "audit_rubric", step_search=report, step_rewards=rewards,
                       candidates={**cp["candidates"], **extra})
 
     async def audit_rubric(state):
         cp = state["checkpoint"]
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        active = active_cases(cp)
         new_spec, report = await audit(call, cp["spec"], manifest.get("design", []), active, cp["runs"],
                                       {k: r["runs"] for k, r in cp["candidates"].items()}, cp["cases"])
         if report["status"] == "error" and call.remaining > 0:

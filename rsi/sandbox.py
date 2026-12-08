@@ -2,8 +2,8 @@
 import ast
 import asyncio
 import json
-import subprocess
 import sys
+from functools import lru_cache
 
 MAX_SOURCE = 8000
 TIMEOUT_SECONDS = 5
@@ -31,6 +31,15 @@ def check_source(source, arity=None):
     """Statically accept only a pure `run` function over JSON values. Returns its positional arity."""
     if not isinstance(source, str) or not source.strip() or len(source) > MAX_SOURCE:
         raise CodeStepError(f"code.arg must be Python source of at most {MAX_SOURCE} characters")
+    count = _checked_arity(source)
+    if arity is not None and count != arity:
+        raise CodeStepError(f"run takes {count} parameters but the step has {arity} sources")
+    return count
+
+
+@lru_cache(maxsize=256)
+def _checked_arity(source):
+    """Every execution validates its pipeline, so an accepted source is parsed only the first time."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError) as err:
@@ -68,10 +77,7 @@ def check_source(source, arity=None):
     args = runs[0].args
     if args.vararg or args.kwarg or args.kwonlyargs or args.defaults:
         raise CodeStepError("run must take one plain positional parameter for each source")
-    count = len(args.posonlyargs) + len(args.args)
-    if arity is not None and count != arity:
-        raise CodeStepError(f"run takes {count} parameters but the step has {arity} sources")
-    return count
+    return len(args.posonlyargs) + len(args.args)
 
 
 _RUNNER = r"""
@@ -144,17 +150,6 @@ def _results(stdout, returncode, count):
     if not isinstance(results, list) or len(results) != count:
         raise CodeStepError("code process returned an incomplete result")
     return results
-
-
-def run_calls_sync(source, calls):
-    """Evaluate run(*arguments) for each argument list. Each row is {"ok": value} or {"error": text}."""
-    request = _request(source, calls)
-    try:
-        done = subprocess.run(_command(), input=request, capture_output=True, timeout=TIMEOUT_SECONDS + 2,
-                              env={}, cwd="/", check=False)
-    except subprocess.TimeoutExpired:
-        raise CodeStepError(f"code did not finish within {TIMEOUT_SECONDS} seconds") from None
-    return _results(done.stdout, done.returncode, len(calls))
 
 
 async def run_calls(source, calls):

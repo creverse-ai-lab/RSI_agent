@@ -15,16 +15,51 @@
     <div class="head"><h2>프로젝트 입력</h2><span class="spacer"></span>
       <label for="example" class="inline">예시 불러오기</label>
       <select id="example" class="auto"><option value="">선택</option></select></div>
-    <p class="sub">수정할 파이프라인과 평가 자료를 JSON으로 넣습니다. <code>guide</code>(요구 사항), <code>metric</code>(exact 또는 semantic), <code>pipeline</code>(현재 단계들), <code>design</code>·<code>dev</code>·<code>final</code>(설계·개발·최종 확인 사례)이 들어갑니다.</p>
-    <textarea id="manifest" spellcheck="false" aria-label="프로젝트 입력 JSON"></textarea>
+
+    <div class="grid fields">
+      <div><label for="project">프로젝트 이름</label><input id="project" type="text" placeholder="예: support-reply"></div>
+      <div><label for="metric">채점 방식</label><select id="metric">
+        <option value="semantic">의미 채점 (가이드 기준으로 모델이 채점)</option>
+        <option value="exact">정확히 일치 (기대값과 같아야 정답)</option></select></div>
+      <div><label for="slots">회차당 진단할 사례 수 (비우면 1)</label><input id="slots" type="number" min="1" placeholder="1"></div>
+    </div>
+    <div class="field"><label for="guide">요구 사항 (가이드)</label>
+      <textarea id="guide" rows="4" placeholder="파이프라인이 지켜야 할 규칙을 문장으로 적습니다."></textarea></div>
+
+    <h3 class="section">현재 파이프라인</h3>
+    <p class="sub">수정할 파이프라인의 단계를 실행 순서대로 넣습니다. 출처에는 <code>input</code>(프로젝트 입력)이나 앞 단계의 ID를 쉼표로 구분해 적습니다. 마지막 단계의 결과가 파이프라인의 출력입니다.</p>
+    <label class="check"><input type="checkbox" id="no-pipeline"> 현재 파이프라인 없음 (설계 사례를 보고 처음부터 만들기)</label>
+    <div id="steps"></div>
+    <button id="add-step" type="button">단계 추가</button>
+
+    <h3 class="section">평가 사례</h3>
+    <div class="filebox">
+      <div><strong>파일로 한꺼번에 넣기</strong>
+        <p class="sub">양식을 내려받아 <code>구역 · 사례ID · 입력 · 기대값 · 검수의견</code> 열을 채운 뒤 올립니다. 구역에는 설계, 개발, 최종 중 하나를 적습니다. 예시 행은 지우고 쓰세요. 올리면 아래 사례가 파일 내용으로 바뀝니다.</p></div>
+      <div class="actions">
+        <a href="/api/cases/template/rsi-cases.xlsx" download><button type="button">엑셀 양식 내려받기</button></a>
+        <a href="/api/cases/template/rsi-cases.csv" download><button type="button">CSV 양식 내려받기</button></a>
+        <button type="button" id="case-upload" class="primary">작성한 파일 올리기</button>
+        <input type="file" id="case-file" class="hidden" accept=".xlsx,.csv" aria-label="사례 파일">
+      </div>
+      <p id="case-note" class="note" aria-live="polite"></p>
+      <p id="case-error" class="error" role="alert"></p>
+    </div>
+    <p class="sub">직접 넣을 때는 입력과 기대값을 글자 그대로 적습니다. 객체·배열·숫자는 <code>{"text": "  Hello "}</code>처럼 쓰면 그 형태로 인식합니다. 숫자나 true처럼 보이는 문자열, 앞뒤 공백이 있는 문자열은 큰따옴표로 감쌉니다. 기대값을 비우면 기대값 없는 사례가 됩니다(의미 채점에서만 가능). 같은 입력을 두 구역에 함께 넣을 수는 없습니다.</p>
+    <div id="cases"></div>
+
+    <p id="kept" class="sub hidden"></p>
+
+    <h3 class="section">실행 설정</h3>
     <div class="grid fields">
       <div><label for="rounds">회차 수</label><select id="rounds"><option>1</option><option selected>2</option><option>3</option></select></div>
       <div><label for="max_calls">요청 한도</label><input id="max_calls" type="number" min="1" max="2000" value="100"></div>
       <div><label for="model">모델 배포 이름</label><input id="model" type="text"></div>
       <div><label for="prompt_form">프롬프트 형태</label><select id="prompt_form"><option value="free">자유롭게 수정</option><option value="preserve">기존 형태 유지</option></select></div>
     </div>
-    <button id="start" class="primary">실행</button>
+    <button id="start" class="primary" type="button">실행</button>
     <span id="form-error" class="error" role="alert"></span>
+    <details id="preview" class="gap"><summary>만들어진 입력 확인</summary><pre id="preview-text"></pre></details>
   </section>
 
   <section id="job" class="card hidden" aria-live="polite">
@@ -36,9 +71,11 @@
   </section>
 
   <section class="card">
-    <div class="head"><h2>지난 실행</h2></div>
+    <div class="head"><h2 id="runs-title">버전 이력</h2><span class="sub">실행할 때마다 이 프로젝트의 버전이 하나씩 늘어납니다</span><span class="spacer"></span>
+      <span id="project-picker" class="hidden"><label for="project-filter" class="inline">다른 프로젝트 보기</label>
+        <select id="project-filter" class="auto"></select></span></div>
     <div class="scroll"><table id="runs"><thead><tr>
-      <th>프로젝트</th><th class="num">버전</th><th>상태</th><th class="num">최초 점수</th><th class="num">최종 점수</th><th>시작</th><th></th>
+      <th class="num">버전</th><th>상태</th><th class="num">최초 점수</th><th class="num">최종 점수</th><th>시작</th><th></th><th></th>
     </tr></thead><tbody></tbody></table></div>
     <p id="runs-empty" class="muted hidden">아직 실행 기록이 없습니다.</p>
   </section>

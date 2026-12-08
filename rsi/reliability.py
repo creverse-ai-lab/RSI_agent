@@ -287,6 +287,23 @@ async def grade_output(call, spec, case, output):
     return grade
 
 
+def run_score(run):
+    """A run's score, or None when it failed to execute or could not be graded."""
+    if not run or run.get("execution_error") or "error" in run:
+        return None
+    return run.get("grade", {}).get("score")
+
+
+def is_ready(run):
+    return run_score(run) is not None and readiness(run["grade"]) == "ready"
+
+
+def falls_short(run):
+    """Failed to execute, or scored and not ready: a case more work on the pipeline could improve.
+    An output the rubric cannot score is a question for the rubric and does not count."""
+    return bool(run.get("execution_error")) or (run.get("grade", {}).get("score") is not None and not is_ready(run))
+
+
 def readiness(grade):
     """Read the absolute disposition, including grades saved before it was explicit."""
     if not grade or grade.get("score") is None:

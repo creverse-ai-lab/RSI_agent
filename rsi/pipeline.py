@@ -8,6 +8,7 @@ An llm step may also carry `examples`: worked inputs and outputs of that same st
 import asyncio
 import json
 import time
+from functools import lru_cache
 
 import jmespath
 from jmespath.exceptions import JMESPathError
@@ -34,6 +35,7 @@ class PipelineExecutionError(ValueError):
         self.elapsed_seconds = elapsed_seconds
 
 
+@lru_cache(maxsize=512)
 def _expression(arg):
     if not arg.strip() or len(arg) > 4096:
         raise ValueError("expr.arg must be a nonempty JMESPath expression of at most 4096 characters")
@@ -128,6 +130,12 @@ def dependencies(step):
     """Every earlier value a step can read, including its condition and pass-through value."""
     when = step.get("when")
     return [*step["sources"], *([when["on"], when["else"]] if when else [])]
+
+
+def step_shape(step):
+    """A step as its op and scheduling fields, with none of the project's text: "code + when, tests"."""
+    extras = [key for key in ("when", "each", "samples", "examples", "tests") if key in step]
+    return step["op"] + (" + " + ", ".join(extras) if extras else "")
 
 
 def llm_calls(step):

@@ -1,11 +1,12 @@
 """The code op and the when/each/samples scheduling fields, without model credentials."""
+import asyncio
 import unittest
 from unittest.mock import patch
 
 from rsi import sandbox
 from rsi.composition import merge_repairs
 from rsi.pipeline import PipelineExecutionError, dependencies, execute, llm_calls, validate_pipeline
-from rsi.sandbox import CodeStepError, check_source, run_calls_sync, verify_new_code
+from rsi.sandbox import CodeStepError, check_source, run_calls, verify_new_code
 from rsi.workflow import metrics
 
 COLLAPSE = '''import re
@@ -18,6 +19,10 @@ VOTE = '''from collections import Counter
 def run(answers):
     return Counter(answers).most_common(1)[0][0]
 '''
+
+
+def run_calls_sync(source, calls):
+    return asyncio.run(run_calls(source, calls))
 
 
 def step(name, op, sources, arg="", **options):

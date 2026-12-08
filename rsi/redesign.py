@@ -8,10 +8,10 @@ A survivor is then compared on every development case exactly like any other can
 import asyncio
 import math
 
-from .joint_search import llm_steps
 from .pipeline import OPS, validate_pipeline
-from .reliability import readiness
+from .reliability import is_ready, readiness, run_score
 from .sandbox import verify_new_code
+from .trial import LOCKED, case_cost, final_reserve, left, locked
 
 FRONTIER_LIMIT = 4
 MAX_ALTERNATIVES = 4
@@ -47,8 +47,7 @@ def restructure_request(route):
 
 
 def _scores(runs):
-    return {key: run["grade"]["score"] for key, run in runs.items()
-            if run.get("grade", {}).get("score") is not None and "execution_error" not in run}
+    return {key: score for key, run in runs.items() if (score := run_score(run)) is not None}
 
 
 def partial_winners(base_runs, arms, *, exclude=()):
@@ -165,34 +164,27 @@ async def _check_alternative(row, current, seen):
         raise ValueError("A redesign proposal needs changes and a check")
 
 
-def _unsolved(run):
-    grade = run.get("grade", {})
-    return bool(run.get("execution_error")) or grade.get("score") is None or readiness(grade) != "ready"
-
-
 async def redesign_candidate(call, cp, manifest, active, evaluate, digest, comparison, *, experience=()):
     """Return (report, new arms). A failed or declined redesign leaves the candidates unchanged."""
     config = redesign_config(manifest)
     spec = cp["spec"]
     if config is None:
         return {"status": "disabled"}, {}
-    if cp.get("held_scopes") or spec.get("frozen_diagnostic"):
-        return {"status": "skipped", "reason": "A held rubric or frozen diagnostic fixes the pipeline under study."}, {}
+    if locked(cp):
+        return LOCKED, {}
     inputs = {case["id"]: case["input"] for case in active}
     trigger, evidence = redesign_evidence({**cp, "case_inputs": inputs}, set(inputs), config)
     if trigger is None:
         return {"status": "skipped", "reason": "No structural request and the item repairs remain selectable."}, {}
     report = {"status": "withheld", "trigger": trigger}
-    grading = int(spec.get("metric") == "semantic")
-    width = max(llm_steps(cp["pipeline"]), 1) + 1
-    reserve = len(manifest["final"]) * 2 * (width + grading)
-    per_trial = len(active) * (width + grading)
+    # A redesign may add a model step, so each case is budgeted for one more call than it costs now.
+    per_case = case_cost(spec, cp["pipeline"], spare=1, floor=1)
+    reserve = final_reserve(manifest, per_case)
+    per_trial = len(active) * per_case
 
     def affordable(extra=0):
-        remaining = getattr(call, "remaining", None)
-        if not isinstance(remaining, int):
-            return MAX_ALTERNATIVES
-        return (remaining - reserve - 1 - extra) // per_trial
+        remaining = left(call)
+        return MAX_ALTERNATIVES if remaining is None else (remaining - reserve - 1 - extra) // per_trial
 
     limit = min(config["candidates"], affordable())
     if limit < 1:
@@ -230,7 +222,7 @@ async def redesign_candidate(call, cp, manifest, active, evaluate, digest, compa
                            "outcome": "already_compared" if key in cp["candidates"] else "pending"})
         racing = [trial for trial in trials if trial["outcome"] == "pending"]
         base = {case["id"]: cp["runs"][case["id"]] for case in active}
-        focus = [case for case in active if _unsolved(base[case["id"]])]
+        focus = [case for case in active if not is_ready(base[case["id"]])]
         rest = [case for case in active if case not in focus]
         partial = {}
         if len(racing) > 1 and focus and rest:

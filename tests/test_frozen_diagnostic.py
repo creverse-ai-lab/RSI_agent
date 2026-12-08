@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import AsyncMock
 
 from rsi.choice_context import _window
-from rsi.diagnostics import marker_move, run_frozen_diagnostic, validate_diagnostic
+from rsi.choice_context import check_intervention as marker_move
+from rsi.diagnostics import run_frozen_diagnostic, validate_diagnostic
 
 
 PROJECT = {

@@ -116,10 +116,6 @@ def check_intervention(config, before, after):
     return {"passed": True, "reason": "No structural intervention constraint was declared."}
 
 
-# Public compatibility entry point for earlier choice_context manifests and their callers.
-marker_move = choice_context.check_intervention
-
-
 def _evidence(config, output, case_input):
     source = {"input": case_input, "output": output}
     if "evidence_paths" not in config:
@@ -128,9 +124,7 @@ def _evidence(config, output, case_input):
     for path in config["evidence_paths"]:
         value = source
         for key in path:
-            if isinstance(value, dict) and isinstance(key, str) and key in value:
-                value = value[key]
-            elif isinstance(value, list) and type(key) is int and 0 <= key < len(value):
+            if isinstance(value, dict) and isinstance(key, str) and key in value or isinstance(value, list) and type(key) is int and 0 <= key < len(value):
                 value = value[key]
             else:
                 raise ValueError(f"Missing frozen evidence at {path!r}")

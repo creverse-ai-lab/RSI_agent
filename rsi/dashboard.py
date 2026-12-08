@@ -10,6 +10,8 @@ It sends nothing anywhere except the model requests the run itself makes.
 """
 import argparse
 import asyncio
+import base64
+import binascii
 import json
 import secrets
 import subprocess
@@ -17,9 +19,11 @@ import sys
 import threading
 import time
 import uuid
+from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .casefile import parse_case_file, template_csv, template_xlsx
 from .model import MODEL, PROMPT_FORMS
 from .report import arm_metrics, build_report
 from .session import decide
@@ -31,7 +35,9 @@ ROOT = Path(__file__).resolve().parents[1]
 EXAMPLES = ROOT / "examples"
 TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
          ".js": "text/javascript; charset=utf-8"}
-MAX_BODY = 2_000_000
+MAX_BODY = 8_000_000
+TEMPLATES = {"rsi-cases.csv": (template_csv, "text/csv; charset=utf-8"),
+             "rsi-cases.xlsx": (template_xlsx, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
 
 
 def cli_command(db, manifest_path, options, env_file):
@@ -98,43 +104,70 @@ class Jobs:
         if run_id and self.db.is_file():
             try:
                 with Store(self.db, read_only=True) as store:
-                    record = store.get(run_id)
-                    state.update(phase=record["checkpoint"].get("phase"), status=record["status"],
-                                 rounds=len(record["checkpoint"].get("rounds", [])), requests=store.attempts(run_id))
+                    state.update(store.progress(run_id))
             except Exception:  # noqa: BLE001 - the run may be between writes; the next poll reads it again.
                 pass
         return state
 
 
-def run_index(db, limit=30):
-    """Recent runs with their first and last score, for the list on the start page."""
+def example_names():
+    """Example files that are project manifests (others in the folder are tariffs or labels)."""
+    names = []
+    for path in sorted(EXAMPLES.glob("*.json")):
+        try:
+            validate_manifest(json.loads(path.read_text()))
+        except (ValueError, TypeError, KeyError, AttributeError):
+            continue
+        names.append(path.name)
+    return names
+
+
+def _scores(checkpoint):
+    """First and last mean score: on the held-out cases once they ran, on the development cases before."""
+    final = checkpoint.get("final") or {}
+    before, after, split = final.get("baseline"), final.get("working"), "final"
+    if not before or not after:
+        before, after, split = checkpoint.get("initial_dev"), checkpoint.get("runs"), "dev"
+    if not before or not after:
+        return None
+    return {"split": split, "initial": arm_metrics(before)["mean_score"], "final": arm_metrics(after)["mean_score"]}
+
+
+def version_index(db, project=None, cache=None):
+    """One project's versions, newest first. Without a name, the project that ran most recently.
+
+    A finished run no longer changes, so its summary is computed once and kept in `cache`.
+    """
     if not Path(db).is_file():
-        return []
-    rows = []
+        return {"projects": [], "project": None, "runs": []}
+    cache = {} if cache is None else cache
     with Store(db, read_only=True) as store:
-        for row in store.runs(limit):
-            checkpoint = store.get(row["id"])["checkpoint"]
-            final = checkpoint.get("final") or {}
-            before, after, split = final.get("baseline"), final.get("working"), "final"
-            if not before or not after:
-                before, after, split = checkpoint.get("initial_dev"), checkpoint.get("runs"), "dev"
-            scores = {"split": split, "initial": arm_metrics(before)["mean_score"], "final": arm_metrics(after)["mean_score"]} \
-                if before and after else None
-            rows.append({**row, "phase": checkpoint.get("phase"), "scores": scores,
-                         "blocked": bool(checkpoint.get("rubric_blocked") or checkpoint.get("release_blocked"))})
-    return rows
+        projects = store.projects()
+        if project not in projects:
+            project = projects[0] if projects else None
+        rows = []
+        for row in store.runs(project) if project else []:
+            summary = cache.get(row["id"]) if row["status"] != "running" else None
+            if summary is None:
+                checkpoint = store.get(row["id"])["checkpoint"]
+                summary = {"phase": checkpoint.get("phase"), "scores": _scores(checkpoint),
+                           "blocked": bool(checkpoint.get("rubric_blocked") or checkpoint.get("release_blocked"))}
+                if row["status"] != "running":
+                    cache[row["id"]] = summary
+            rows.append({**row, **summary})
+    return {"projects": projects, "project": project, "runs": rows}
 
 
 def run_report(db, run_id):
     with Store(db, read_only=True) as store:
         record = store.get(run_id)
-        versions = [row for row in store.runs(500) if row["project"] == record["project"]]
         return build_report(record, usage=store.usage_report(record), requests_by_role=store.requests_by_role(run_id),
-                            versions=sorted(versions, key=lambda row: row["version"]), decisions=store.decisions(run_id))
+                            versions=store.runs(record["project"])[::-1], decisions=store.decisions(run_id))
 
 
 def make_handler(db, jobs, token):
     db = Path(db)
+    summaries = {}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "rsi-dashboard"
@@ -142,10 +175,12 @@ def make_handler(db, jobs, token):
         def log_message(self, *_):
             pass
 
-        def reply(self, status, body, content_type="application/json; charset=utf-8"):
+        def reply(self, status, body, content_type="application/json; charset=utf-8", download=None):
             data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if download:
+                self.send_header("Content-Disposition", f'attachment; filename="{download}"')
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -165,7 +200,8 @@ def make_handler(db, jobs, token):
         def do_GET(self):  # noqa: N802 - name fixed by http.server
             if not self.local():
                 return self.reply(403, {"error": "local requests only"})
-            path = self.path.split("?", 1)[0]
+            url = urlsplit(self.path)
+            path = url.path
             try:
                 if path == "/":
                     return self.page("index.html")
@@ -176,9 +212,14 @@ def make_handler(db, jobs, token):
                     if file.suffix in (".css", ".js") and file.is_file():
                         return self.reply(200, file.read_bytes(), TYPES[file.suffix])
                     return self.reply(404, {"error": "not found"})
+                if path.startswith("/api/cases/template/"):
+                    name = path.rsplit("/", 1)[1]
+                    if name in TEMPLATES:
+                        build, content_type = TEMPLATES[name]
+                        return self.reply(200, build(), content_type, download=name)
+                    return self.reply(404, {"error": "not found"})
                 if path == "/api/examples":
-                    return self.reply(200, {"examples": sorted(p.name for p in EXAMPLES.glob("*.json")
-                                                               if "project" in p.read_text()[:400]),
+                    return self.reply(200, {"examples": example_names(),
                                             "defaults": read_options({})})
                 if path.startswith("/api/examples/"):
                     file = EXAMPLES / Path(path).name
@@ -186,7 +227,11 @@ def make_handler(db, jobs, token):
                         return self.reply(200, json.loads(file.read_text()))
                     return self.reply(404, {"error": "not found"})
                 if path == "/api/runs":
-                    return self.reply(200, {"runs": run_index(db)})
+                    project = parse_qs(url.query).get("project", [None])[0]
+                    return self.reply(200, version_index(db, project, summaries))
+                if path.startswith("/api/run/") and path.endswith("/manifest"):
+                    with Store(db, read_only=True) as store:
+                        return self.reply(200, store.get(path.split("/")[3])["manifest"])
                 if path.startswith("/api/run/"):
                     return self.reply(200, run_report(db, path.rsplit("/", 1)[1]))
                 if path.startswith("/api/job/"):
@@ -210,6 +255,14 @@ def make_handler(db, jobs, token):
                     if not isinstance(data.get("manifest"), dict):
                         raise ValueError("manifest는 JSON 객체여야 합니다.")
                     return self.reply(200, {"job_id": jobs.start(data["manifest"], data.get("options") or {})})
+                if path == "/api/cases/parse":
+                    if not isinstance(data.get("name"), str) or not isinstance(data.get("data"), str):
+                        raise ValueError("파일 이름과 내용이 필요합니다.")
+                    try:
+                        content = base64.b64decode(data["data"], validate=True)
+                    except binascii.Error:
+                        raise ValueError("파일 내용을 읽을 수 없습니다.") from None
+                    return self.reply(200, parse_case_file(data["name"], content))
                 if path.startswith("/api/run/") and path.endswith("/decide"):
                     run_id = path.split("/")[3]
                     with Store(db) as store:

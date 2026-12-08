@@ -40,6 +40,31 @@ python -m rsi.scenario_benchmark --check-only
 
 단위·통합 테스트는 모델 대역을 사용한다. 마지막 명령은 31개 시나리오 명세를 읽고 초기 파이프라인이 각 시나리오의 전제 조건을 만족하는지 로컬에서 확인한다.
 
+## Azure 접속과 모델 배포 준비
+
+기본 예제 `examples/trim.json`을 실행하려면 Azure 리소스에 **배포 이름이 `gpt-6.1-sol`인 모델 하나**가 필요하다. 기본 설정에서는 RSI의 진단·계획·검수 역할과 과제 파이프라인의 LLM 단계가 모두 이 배포를 사용한다. 로컬 단위 테스트와 시나리오 명세 검사에는 Azure 배포나 키가 필요 없다.
+
+1. Azure 리소스의 엔드포인트와 해당 리소스의 API 키를 `rsi-v1/.env`에 저장한다. 아래 두 값을 자신의 리소스 값으로 바꾼다.
+
+   ```dotenv
+   AZURE_OPENAI_ENDPOINT=https://YOUR-RESOURCE.openai.azure.com
+   AZURE_OPENAI_API_KEY=YOUR-RESOURCE-API-KEY
+   ```
+
+2. Azure의 배포 목록에서 **배포 이름**을 확인한다. 배포 이름을 직접 정했다면 CLI의 `--model`에 그 이름을 지정한다. 예를 들어 Sol의 배포 이름이 `rsi-sol-prod`이고 현재 작업공간처럼 접속 정보가 상위 폴더의 `.env`에 있다면, `rsi-v1`에서 다음과 같이 실행한다.
+
+   ```bash
+   python -m rsi run examples/trim.json --env-file ../.env --model rsi-sol-prod --rounds 2 --max-calls 56
+   ```
+
+`.env`에서 읽는 값은 위 두 가지다. 기본 배포를 바꿀 때는 `--model`을 쓰고, 여러 배포를 비교할 때는 과제 설정에 배포 이름을 적는다. RSI는 같은 엔드포인트의 `/openai/v1/responses`로 요청하므로 각 배포가 Responses API, JSON 객체 출력, 사용할 추론 강도(기본 `low`)를 지원해야 한다.
+
+| 실행하려는 작업 | 같은 Azure 리소스에 준비할 배포 |
+| --- | --- |
+| Sol 또는 Astra 하나로 실행 | 기본값을 쓰면 `gpt-6.1-sol` 하나. `--model gpt-6-astra`로 실행하면 `gpt-6-astra` 하나 |
+| 과제 파이프라인의 모델 비교 | 기본 배포와 `optimization_layers.cognify.profiles[].model` 또는 `joint_search.profiles[].model`에 지정한 배포. 아래 공동 탐색 예제는 `gpt-6-astra`와 `gpt-6-luna` 사용 |
+| RSI 진단·수정·검수 역할의 모델 비교 | 기본 배포와 `rsi_model_search.models`에 지정한 후보 배포. 역할이나 단계에 별도의 `model`을 직접 지정했다면 그 배포도 필요 |
+
 ## 파이프라인 실행과 승인
 
 확인된 결함의 수정 범위가 원래 가이드와 일치해도 현재 단계에서 필요한 값을 읽을 수 없으면, R6는 같은 항목을 한 번 다시 계획할 수 있다. 기존 단계의 입력을 바꾸거나 앞선 단계의 출력을 읽는 후속 단계를 제안할 수 있다. 독립 계획 검수를 거친 뒤 R5가 해당 단계에 전달될 실제 값과 지원 연산을 확인한다. R7이 승인된 연결대로 만든 후보를 실행하고, R8이 원래 가이드와 실행 전후 출력을 대조한다. 단계 추가에 성공해도 결함 해소가 확인되어야 후보를 채택한다.
@@ -54,7 +79,7 @@ R6는 보류될 항목까지 포함해 모든 확정 지적에 수정안, 기대
 
 채점 보류가 생기면 R10은 프로젝트가 `diagnostic_criteria`에 선언한 가이드 원문을 인용해 영향받는 기준을 기록한다. 보류 사유와 실험의 `depends_on`이 독립적이라고 확인되면 남은 회차와 예산 안에서 해당 고정 출력의 진단만 진행한다. 기준이 겹치거나 영향 범위를 확인할 수 없으면 기다린다. 미결 상태에서는 새 후보를 채택하거나 승인하지 않는다.
 
-Azure OpenAI의 `AZURE_OPENAI_ENDPOINT`와 `AZURE_OPENAI_API_KEY`를 환경 변수 또는 저장소 루트의 `.env`에 설정한다. 기본 배포 이름은 `gpt-6.1-sol`이다. Astra를 사용하려면 `run`에 `--model gpt-6-astra`를 추가한다. 아래 예제는 문자열 양끝의 공백을 제거하면서 내부 공백을 보존하는 과제다. 첫 명령이 출력한 실행 ID를 `RUN_ID`에 대입한다.
+아래 예제는 기본 배포와 `rsi-v1/.env`를 사용해 문자열 양끝의 공백을 제거하면서 내부 공백을 보존하는 과제를 실행한다. 접속 정보는 같은 이름의 환경 변수로 지정해도 된다. 첫 명령이 출력한 실행 ID를 `RUN_ID`에 대입한다.
 
 ```bash
 python -m rsi run examples/trim.json --rounds 2 --max-calls 56

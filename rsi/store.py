@@ -10,6 +10,9 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .model import MODEL, call_parameters
+from .usage import usage_scope, usage_totals
+
 
 def _encode(data: dict) -> str:
     if not isinstance(data, dict):
@@ -24,12 +27,17 @@ def _digest(encoded: str) -> str:
 class Store:
     """One owner per executing run. Keep this object open until execution pauses."""
 
-    def __init__(self, path):
+    def __init__(self, path, *, read_only=False):
         self.path = Path(path).expanduser().resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock_dir = self.path.parent / (self.path.name + ".locks")
-        self._lock_dir.mkdir(exist_ok=True)
         self._locks = {}
+        self._usage_scopes = {}
+        if read_only:
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, isolation_level=None, timeout=20)
+            self.db.row_factory = sqlite3.Row
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock_dir.mkdir(exist_ok=True)
         self.db = sqlite3.connect(str(self.path), isolation_level=None, timeout=20)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
@@ -57,6 +65,19 @@ class Store:
                 decision TEXT NOT NULL,
                 decided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS request_usage (
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                attempt INTEGER NOT NULL,
+                scope TEXT NOT NULL,
+                role TEXT NOT NULL,
+                input_tokens INTEGER,
+                cached_input_tokens INTEGER,
+                cache_write_tokens INTEGER,
+                output_tokens INTEGER,
+                reasoning_tokens INTEGER,
+                parameters TEXT,
+                PRIMARY KEY(run_id, attempt)
+            );
             CREATE TABLE IF NOT EXISTS attempts (
                 run_id TEXT NOT NULL REFERENCES runs(id),
                 role TEXT NOT NULL,
@@ -64,6 +85,16 @@ class Store:
                 PRIMARY KEY(run_id, role)
             );
         """)
+        if not {"reasoning_tokens", "parameters"} <= self._usage_columns():
+            with self._write():
+                # Another process can open and migrate the same database concurrently.
+                if "reasoning_tokens" not in self._usage_columns():
+                    self.db.execute("ALTER TABLE request_usage ADD COLUMN reasoning_tokens INTEGER")
+                if "parameters" not in self._usage_columns():
+                    self.db.execute("ALTER TABLE request_usage ADD COLUMN parameters TEXT")
+
+    def _usage_columns(self):
+        return {row["name"] for row in self.db.execute("PRAGMA table_info(request_usage)")}
 
     @contextmanager
     def _write(self):
@@ -89,6 +120,7 @@ class Store:
         self._locks[run_id] = handle
 
     def _release(self, run_id):
+        self._usage_scopes.pop(run_id, None)
         handle = self._locks.pop(run_id, None)
         if handle is not None:
             handle.close()
@@ -147,6 +179,8 @@ class Store:
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is no longer the active run")
 
+        self._usage_scopes[run_id] = usage_scope(checkpoint.get("phase"), len(checkpoint.get("rounds", [])))
+
     def save(self, run_id: str, checkpoint: dict):
         self._checkpoint(run_id, checkpoint, "running")
 
@@ -158,7 +192,7 @@ class Store:
     def requests_by_role(self, run_id: str) -> dict:
         return dict(self.db.execute("SELECT role, count FROM attempts WHERE run_id = ?", (run_id,)))
 
-    def reserve_attempt(self, run_id: str, role: str, limit: int) -> int:
+    def reserve_attempt(self, run_id: str, role: str, limit: int, parameters=None) -> int:
         """Reserve before dispatch. Failed calls consume budget, including after restart."""
         if run_id not in self._locks:
             raise ValueError(f"No execution lease for run {run_id}")
@@ -176,12 +210,115 @@ class Store:
                 INSERT INTO attempts(run_id, role, count) VALUES (?, ?, 1)
                 ON CONFLICT(run_id, role) DO UPDATE SET count = count + 1
             """, (run_id, role))
+            if run_id not in self._usage_scopes:
+                cp = json.loads(self.db.execute("SELECT checkpoint FROM runs WHERE id = ?", (run_id,)).fetchone()[0])
+                self._usage_scopes[run_id] = usage_scope(cp.get("phase"), len(cp.get("rounds", [])))
+            self.db.execute("INSERT INTO request_usage(run_id, attempt, scope, role, parameters) VALUES (?, ?, ?, ?, ?)",
+                            (run_id, total + 1, self._usage_scopes[run_id], role,
+                             _encode(parameters) if parameters is not None else None))
             return total + 1
+
+    def record_usage(self, run_id, attempt, inputs, cached, writes, outputs, reasoning=None):
+        # The reservation survives interruption or HTTP failure. An absent response keeps its tokens unknown.
+        changed = self.db.execute(
+            "UPDATE request_usage SET input_tokens=?, cached_input_tokens=?, cache_write_tokens=?, "
+            "output_tokens=?, reasoning_tokens=? WHERE run_id=? AND attempt=?",
+            (inputs, cached, writes, outputs, reasoning, run_id, attempt))
+        if changed.rowcount != 1:
+            raise ValueError("Usage refers to an unknown request reservation")
+
+    def usage_report(self, record):
+        run_id = record["id"]
+        config = record["config"]
+        parameters = config.get("role_parameters", {})
+        tariffs = config.get("model_tariffs", {})
+        default_tariff = tariffs.get(config.get("model"), {
+            "rates": config.get("usd_per_million_tokens"),
+            "long_context_above_input_tokens": config.get("long_context_above_input_tokens"),
+        })
+        rates = default_tariff.get("rates")
+        threshold = default_tariff.get("long_context_above_input_tokens")
+        columns = self._usage_columns()
+        profile = "u.parameters" if "parameters" in columns else "NULL"
+        reasoning = "u.reasoning_tokens" if "reasoning_tokens" in columns else "NULL"
+        source = "request_usage" if columns else """(
+            SELECT NULL AS run_id, NULL AS scope, NULL AS role, NULL AS input_tokens,
+                   NULL AS cached_input_tokens, NULL AS cache_write_tokens, NULL AS output_tokens WHERE 0)"""
+        groups = [dict(row) for row in self.db.execute(f"""
+            WITH measured AS (
+                SELECT scope, role, {profile} AS profile, u.input_tokens AS request_inputs, COUNT(*) AS attempts,
+                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                   COALESCE(SUM(cached_input_tokens), 0) AS cached_input_tokens,
+                   COALESCE(SUM(cache_write_tokens), 0) AS cache_write_tokens,
+                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                   COALESCE(SUM({reasoning}), 0) AS reasoning_tokens,
+                   SUM({reasoning} IS NULL) AS attempts_without_reasoning_breakdown,
+                   SUM(input_tokens IS NULL OR output_tokens IS NULL) AS attempts_without_usage,
+                   SUM(cached_input_tokens IS NULL) AS attempts_without_cache_breakdown,
+                   SUM(cache_write_tokens IS NULL) AS attempts_without_cache_write_breakdown
+                FROM {source} u WHERE run_id=?
+                GROUP BY scope, role, profile, cached_input_tokens IS NULL, cache_write_tokens IS NULL, u.input_tokens
+            ), legacy AS (
+                SELECT a.role, a.count - COALESCE(SUM(m.attempts), 0) AS absent
+                FROM attempts a LEFT JOIN measured m ON m.role=a.role WHERE a.run_id=? GROUP BY a.role
+            )
+            SELECT * FROM measured UNION ALL
+            SELECT 'unattributed', role, NULL, 0, absent, 0, 0, 0, 0, 0, absent, absent, absent, absent
+            FROM legacy WHERE absent > 0
+        """, (run_id, run_id))]
+
+        for row in groups:
+            if row["profile"] is None and row["role"] in parameters:
+                row["profile"] = _encode(parameters[row["role"]])
+            effective = json.loads(row["profile"]) if row["profile"] is not None else {}
+            model = effective.get("model", config.get("model"))
+            tariff = default_tariff if model == config.get("model") else tariffs.get(model, {})
+            limit = tariff.get("long_context_above_input_tokens")
+            row["rates"] = tariff.get("rates")
+            row["long_context"] = limit is not None and (row["request_inputs"] or 0) > limit
+
+        def summarize_role(rows):
+            totals = usage_totals(rows, rates)
+            profiles = {row["profile"] for row in rows}
+            if len(profiles) == 1:
+                profile = profiles.pop()
+                if profile is not None:
+                    totals["parameters"] = json.loads(profile)
+            else:
+                totals["by_parameters"] = [
+                    {"parameters": json.loads(profile) if profile is not None else None,
+                     **usage_totals([r for r in rows if r["profile"] == profile], rates)}
+                    for profile in sorted(profiles, key=lambda value: value or "")
+                ]
+            return totals
+
+        def summarize(rows):
+            return {**usage_totals(rows, rates), "by_role": {
+                role: summarize_role([r for r in rows if r["role"] == role])
+                for role in sorted({r["role"] for r in rows})}}
+
+        scopes = {r["scope"] for r in groups}
+
+        def scoped(scope):
+            rows = [r for r in groups if r["scope"] == scope]
+            return summarize(rows) if rows or "unattributed" not in scopes else None
+
+        rounds = {r["round"] for r in record["checkpoint"].get("rounds", [])}
+        rounds.update(int(s.split(":")[1]) for s in scopes if s.startswith("round:"))
+        return {"usd_per_million_tokens": rates, "long_context_above_input_tokens": threshold,
+                **({"model_tariffs": tariffs} if tariffs else {}), "total": summarize(groups),
+                **{key: scoped(key) for key in ("rsi_model_search", "role_validation") if key in scopes},
+                "setup": scoped("setup"), "rounds": [{"round": n, "usage": scoped(f"round:{n}")} for n in sorted(rounds)],
+                "final": scoped("final"), "unattributed": scoped("unattributed")}
 
     def pending(self, run_id: str, checkpoint: dict):
         if not isinstance(checkpoint.get("pipeline"), dict):
             raise ValueError("Review requires a pipeline in the checkpoint")
         self._checkpoint(run_id, checkpoint, "pending")
+        self._release(run_id)
+
+    def fail_role_search(self, run_id: str, checkpoint: dict):
+        self._checkpoint(run_id, checkpoint, "search_failed")
         self._release(run_id)
 
     def decide(self, run_id: str, decision: str) -> dict:
@@ -211,12 +348,30 @@ class Store:
                                 (run_id, record["project"]))
             return self.get(run_id)
 
-    def approved(self, project: str) -> dict | None:
+    def approved_version(self, project):
         row = self.db.execute("""
-            SELECT r.checkpoint FROM projects p JOIN runs r ON r.id = p.approved_run
-            WHERE p.name = ?
+            SELECT r.checkpoint, r.config, r.manifest FROM projects p JOIN runs r ON r.id = p.approved_run
+            WHERE p.name=?
         """, (project,)).fetchone()
-        return None if row is None else json.loads(row["checkpoint"])["pipeline"]
+        if row is None:
+            return None
+        config = json.loads(row["config"])
+        checkpoint = json.loads(row["checkpoint"])
+        pipeline = checkpoint["pipeline"]
+        if "joint_search" in json.loads(row["manifest"]):
+            task = call_parameters(config.get("role_parameters", {}).get("TASK", {}), config.get("model", MODEL))
+            for step in pipeline["steps"]:
+                if step["op"] == "llm" and "parameters" not in step:
+                    step["parameters"] = task.copy()
+        version = {"pipeline": pipeline, "model": config.get("model")}
+        parameters = checkpoint.get("effective_role_parameters", config.get("role_parameters"))
+        if parameters is not None:
+            version["role_parameters"] = parameters
+        return version
+
+    def approved(self, project: str) -> dict | None:
+        version = self.approved_version(project)
+        return version["pipeline"] if version else None
 
     def close(self):
         for run_id in list(self._locks):

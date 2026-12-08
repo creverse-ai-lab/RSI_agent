@@ -25,7 +25,7 @@ def _effect(comparison, case_id, baseline, rubric_version):
     }
 
 
-def _item(row):
+def _item(row, verified_ids):
     validity = row.get("validity", {})
     feasibility = row.get("feasibility", {})
     audit = row.get("audit", {})
@@ -41,7 +41,8 @@ def _item(row):
         "repair_attempted": bool(row.get("repair_attempted")),
         "local_audit": audit.get("status"),
         "local_audit_reason": audit.get("reason"),
-        "locally_reflected": row.get("status") == "applied" and audit.get("status") == "reflected",
+        "locally_reflected": (row["id"] in verified_ids if verified_ids is not None else
+                              row.get("status") == "applied" and audit.get("status") == "reflected"),
     }
 
 
@@ -53,7 +54,7 @@ def round_research_metrics(round_row, *, fact_labels=None):
     cases = {}
     for case in round_row["cases"]:
         case_id = case["case_id"]
-        items = [_item(row) for row in case.get("items", [])]
+        items = [_item(row, case.get("verified_ids")) for row in case.get("items", [])]
         row = {
             "counts": {
                 "detected": len(items),

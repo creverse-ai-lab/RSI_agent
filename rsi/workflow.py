@@ -11,6 +11,10 @@ from .composition import compose_candidate
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
+from .joint_search import apply_cost_objective, effective_id, hierarchical_variants, joint_rank, llm_steps, profile_variants, validate_joint_search
+from .optimization_layers import layer_enabled, resolve_layers
+from .profile_guard import guard_task_profiles
+from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
@@ -39,9 +43,14 @@ def research_features(manifest):
 
 
 def validate_manifest(data):
+    data = resolve_layers(data)
     if not isinstance(data, dict) or not isinstance(data.get("project"), str) or not data["project"].strip():
         raise ValueError("project must be a nonempty name")
     research_features(data)
+    if "joint_search" in data:
+        validate_joint_search(data["joint_search"])
+    if "rsi_model_search" in data:
+        validate_role_search(data["rsi_model_search"])
     if "reference_input_path" in data:
         path = data["reference_input_path"]
         if not isinstance(path, list) or any(not isinstance(k, str) or not k for k in path):
@@ -230,9 +239,19 @@ class GraphState(TypedDict):
 
 def build_graph(call, manifest, store, run_id, approved, max_rounds):
     """Each completed node commits its entire boundary before scheduling the next."""
+    manifest = resolve_layers(manifest)
     if type(max_rounds) is not int or not 1 <= max_rounds <= 3:
         raise ValueError("max_rounds must be between 1 and 3")
     dev = manifest["dev"]
+
+    joint = manifest.get("joint_search")
+    if joint is not None:
+        validate_joint_search(joint)
+    call = guard_task_profiles(call, manifest, approved)
+
+    def compare_outputs(base, runs):
+        result = comparison(base, runs)
+        return apply_cost_objective(result, base, runs) if joint else result
 
     def commit(cp, phase, **updates):
         next_cp = {**cp, **updates, "phase": phase}
@@ -361,15 +380,71 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         base = {case["id"]: cp["runs"][case["id"]] for case in active}
         async def one(plan):
             runs = await evaluate(call, cp["spec"], plan, active)
-            return {"pipeline": plan, "runs": runs, "comparison": comparison(base, runs)}
+            return {"pipeline": plan, "runs": runs, "comparison": compare_outputs(base, runs)}
+
         results = dict(zip(plans, await asyncio.gather(*(one(plan) for plan in plans.values()))))
-        return commit(cp, "compose", candidates=results)
+        if not joint:
+            return commit(cp, "compose", candidates=results)
+
+        search = {"variants": {}, "more_variants": False}
+        if cp.get("held_scopes") or cp["spec"].get("frozen_diagnostic"):
+            search["skipped"] = "Profile trials require an unrestricted development evaluation."
+        else:
+            parents = [cp["pipeline"], *plans.values()]
+            default = getattr(call, "role_parameters", {}).get("TASK", getattr(call, "default_parameters", None))
+            seen = {effective_id(parent, default, digest) for parent in [cp["initial"], *parents]}
+            for rd in cp["rounds"]:
+                seen.update(effective_id(arm["pipeline"], default, digest) for arm in rd["candidates"].values())
+                seen.update(origin["effective_id"] for origin in rd.get("joint_search", {}).get("variants", {}).values())
+            limit = joint["max_candidates"]
+            options = (parents, joint["profiles"], default, seen, limit + 1, digest)
+            if layer_enabled(manifest, "cognify"):
+                search["strategy"] = "cognify_hierarchical"
+                variants = hierarchical_variants(*options, results)
+            else:
+                variants = profile_variants(*options)
+            by_case = {case["id"]: case for case in active}
+            for i, (key, plan, origin) in enumerate(variants):
+                if i == limit:
+                    search["more_variants"] = True
+                    break
+                # Reserve at least the initial and prospective finalist's TASK calls for final verification.
+                final_min = len(manifest["final"]) * (llm_steps(cp["initial"]) + llm_steps(plan))
+                if call.remaining < final_min + len(active) * llm_steps(plan):
+                    search["skipped"] = "Insufficient remaining requests for the trial and final TASK calls."
+                    break
+                search["variants"][key] = origin
+                arm = await one(plan)
+                # A different TASK profile changes the audited repair. Recheck each originating contract.
+                audits = {}
+                for case in cp["cases"]:
+                    if (case.get("repair_origin") or {}).get("candidate_id") != origin["parent"]:
+                        continue
+                    case_id = case["case_id"]
+                    run = arm["runs"][case_id]
+                    try:
+                        if "error" in run or "execution_error" in run:
+                            raise ValueError("Profile trial failed on the repair's originating case")
+                        audit = await review_repair(call, cp["spec"], by_case[case_id], cp["pipeline"], plan,
+                                                    base[case_id]["output"], run["output"], case,
+                                                    profile_trial={"step_id": origin["step_id"],
+                                                                   "parameters": origin["parameters"]})
+                    except (ValueError, RuntimeError, KeyError, TypeError, OSError) as err:
+                        audit = {"passed": False, "reason": str(err)}
+                    audits[case_id] = audit
+                if audits:
+                    origin["repair_audits"] = audits
+                if all(audit["passed"] for audit in audits.values()):
+                    results[key] = arm
+                else:
+                    origin["rejected_comparison"] = arm["comparison"]
+        return commit(cp, "compose", candidates=results, joint_round=search)
 
     async def compose(state):
         cp = state["checkpoint"]
         if cp.get("held_scopes"):
             return commit(cp, "audit_rubric", composition={"status": "skipped", "reason": "Shared rubric on hold"})
-        report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison)
+        report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, compare_outputs)
         return commit(cp, "audit_rubric", composition=report, candidates={**cp["candidates"], **extra})
 
     async def audit_rubric(state):
@@ -407,7 +482,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         scored = await rescore_outputs(call, cp["proposed_spec"], dev, arms)
         working_runs = scored[digest(cp["pipeline"])]["runs"]
         base = scored.pop(initial_key)
-        results = {k: {**arm, "comparison": comparison(base["runs"], arm["runs"])} for k, arm in scored.items()}
+        results = {k: {**arm, "comparison": compare_outputs(base["runs"], arm["runs"])} for k, arm in scored.items()}
         # Do not mix old and new judgments if a blind rescoring call failed.
         missing = {k: {case_id: run["error"] for case_id, run in arm["runs"].items() if "error" in run and "output" in run}
                    for k, arm in {initial_key: base, **scored}.items()}
@@ -495,8 +570,11 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         if pair_issues and not eligible:
             judge_issues.extend(f"{key[:12]}/{reason}" for key, reason in pair_issues.items())
         withheld = unresolved or bool(judge_issues)
-        selected = max(eligible, key=lambda k: (results[k]["comparison"]["mean_gain"],
-                                                -results[k]["comparison"]["task_calls"], k), default=None)
+        if joint:
+            selected = max(eligible, key=lambda k: joint_rank(k, results[k]["comparison"]), default=None)
+        else:
+            selected = max(eligible, key=lambda k: (results[k]["comparison"]["mean_gain"],
+                                                    -results[k]["comparison"]["task_calls"], k), default=None)
         chosen = cp if withheld else results.get(selected, base)
         number = len(cp["rounds"]) + 1
         rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"), "baseline": digest(base["pipeline"]),
@@ -505,6 +583,11 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
                                   "selected": None if withheld else digest(chosen["pipeline"]),
                                   "rubric_audit": report, "rubric_version": cp["spec"].get("rubric_version", 1),
                                   "provisional_comparisons": provisional}]
+        if joint:
+            winner = results[selected]["comparison"] if selected is not None and not withheld else {}
+            rounds[-1]["joint_search"] = {**cp.get("joint_round", {}), "selected": rounds[-1]["selected"],
+                                          "selection_basis": winner.get("selection_basis", "hold" if withheld else "incumbent"),
+                                          "inference_cost_usd": winner.get("inference_cost_usd")}
         held_scopes = scoped_hold(report, dev) if unresolved else []
         held_ids = {c["id"] for c in dev if c.get("scope") in held_scopes}
         if any(row["case_id"] not in held_ids for row in ungraded):
@@ -525,8 +608,9 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
                                 for item in row["items"])):
                     pending.append(key)
         stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or
-                (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])))
-        clean = {k: v for k, v in cp.items() if k not in {"candidates", "composition", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
+                (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
+                 and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
+        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
         phase = "finalize" if stop else "swarm"
         if pending and number < max_rounds and call.remaining >= 1 + diagnostic_min_calls(probe):
             phase = "held_diagnostics"
@@ -589,7 +673,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         initial = await evaluate(call, cp["spec"], cp["initial"], manifest["final"])
         final = initial if cp["initial"] == cp["pipeline"] else await evaluate(
             call, cp["spec"], cp["pipeline"], manifest["final"])
-        review = comparison(initial, final)
+        review = compare_outputs(initial, final)
         missing = {key: row["error"] for key, row in review["pairs"].items() if "error" in row}
         if missing and call.remaining > 0:
             save_rejections(cp, {"baseline": initial} if final is initial else {"baseline": initial, "working": final})
@@ -600,6 +684,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         reasons = quality_failures("dev", cp["runs"]) + quality_failures("final", final)
         if evidence_gap:
             reasons.append("최종 출력의 일부 기준을 판정할 증거가 부족합니다.")
+        if joint and cp["initial"] != cp["pipeline"]:
+            # Development selects; the final split can veto but never choose an alternative.
+            dev_comparison = compare_outputs(cp["initial_dev"], cp["runs"])
+            if (dev_comparison["selection_basis"] == "lower_measured_cost" and review["mean_gain"] == 0
+                    and review["selection_basis"] != "lower_measured_cost"):
+                reasons.append("Final evaluation did not confirm the development inference cost saving.")
         if final_gap:
             reasons.append("최종 확인 사례에 현재 명세로 채점할 수 없는 출력이 있습니다.")
         reasons.extend(f"final/{key}: {message}" for key, message in missing.items())

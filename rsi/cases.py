@@ -334,6 +334,7 @@ async def verify_item(call, spec, case, base, baseline_run, item, visible_litera
     operational = {
         "guide": spec["guide"], "input": case["input"], "output": baseline_run["output"],
         "trace": baseline_run["trace"], "pipeline": base,
+        "mode": "runtime_feasibility",
         "suspected_operation": runtime_issue(item, base, visible_literals),
     }
     validity = {"item": item.copy(), "spec": spec, "case": case, "actual": baseline_run}
@@ -522,7 +523,7 @@ def protected_value(output, rule):
     return value
 
 
-def intervention_contract(route, selected, pipeline, case_id, baseline_run):
+def intervention_contract(route, selected, pipeline, case_id, baseline_run, *, release_paths=None):
     roles = route.get("component_roles", {})
     available = {step["id"] for step in pipeline["steps"]}
     if not isinstance(roles, dict) or any(key not in available or not isinstance(role, str) or not role.strip()
@@ -531,11 +532,23 @@ def intervention_contract(route, selected, pipeline, case_id, baseline_run):
     preserve = route.get("preserve", [])
     if not isinstance(preserve, list):
         raise ValueError("preserve must be a list of output invariants")
+    frozen_rules = []
     for rule in preserve:
-        if not isinstance(rule, dict) or set(rule) - {"path", "ignore_literals", "reason"}:
+        if not isinstance(rule, dict) or set(rule) - {"path", "ignore_literals", "reason", "until_item"}:
             raise ValueError("Unknown output preservation rule")
         required_text(rule, "reason")
-        protected_value(baseline_run["output"], rule)
+        frozen = deepcopy(rule)
+        frozen_value = deepcopy(protected_value(baseline_run["output"], frozen))
+        if "until_item" in frozen:
+            owner = required_text(frozen, "until_item")
+            if not frozen["path"] or frozen["path"] not in (release_paths or {}).get(owner, []):
+                # An unknown owner or an unreviewed path cannot relax preservation.
+                frozen.pop("until_item")
+            elif owner in {i["id"] for i in selected}:
+                # The router may share a preserve list across items. This exact path belongs to this item.
+                continue
+        frozen["frozen_value"] = frozen_value
+        frozen_rules.append(frozen)
     for key in ("expected_behavior", "risk", "new_component_role"):
         if key in route:
             required_text(route, key)
@@ -549,7 +562,7 @@ def intervention_contract(route, selected, pipeline, case_id, baseline_run):
         raise ValueError("Change needs an authorized existing or new component")
     return {"case_id": case_id, "case_evidence": evidence, "new_component_role": route.get("new_component_role"),
             "expected_behavior": route.get("expected_behavior") or route["hypothesis"],
-            "risk": route.get("risk") or route["falsifier"], "component_roles": roles, "preserve": preserve}
+            "risk": route.get("risk") or route["falsifier"], "component_roles": roles, "preserve": frozen_rules}
 
 
 def repair_record(case):
@@ -578,7 +591,7 @@ def repair_record(case):
         record["deferred_reasons"] = experiment["deferred_reasons"]
     for key in ("repair_stage", "probe_mode", "before_output", "probe_error", "preservation_checks",
                 "diagnostic_decision", "diagnostic_match", "frozen_diagnostic", "candidate_diagnostic", "trial_feasibility",
-                "intervention_check", "incomplete", "marker_move"):
+                "intervention_check", "incomplete", "marker_move", "repair_steps", "verified_ids", "covered_ids"):
         if key in case:
             record[key] = case[key]
     if "output" in case.get("probe", {}):
@@ -597,20 +610,27 @@ def prior_repairs(history):
     return records
 
 
-async def review_repair(call, spec, case, before_plan, after_plan, before_output, after_output, case_result):
+async def review_repair(call, spec, case, before_plan, after_plan, before_output, after_output, case_result,
+                        *, profile_trial=None):
     """Evaluate one frozen intervention on a probe or on an independently assembled plan."""
     contract = case_result["intervention"]
     checks = []
     for rule in contract["preserve"]:
-        before = protected_value(before_output, rule)
         try:
+            # Older checkpoints anchor preservation at the original case output.
+            before = rule["frozen_value"] if "frozen_value" in rule else protected_value(before_output, rule)
             passed = same_output(before, protected_value(after_output, rule))
         except ValueError:
             passed = False
         checks.append({"path": rule["path"], "reason": rule["reason"], "passed": passed})
     items = case_result["items"]
     experiment = case_result["experiment"]
+    if "verified_ids" in case_result:
+        experiment = {**experiment, "ids": [*case_result["verified_ids"], *case_result.get("covered_ids", [])]}
+    experiment = {**experiment, "preserve": contract["preserve"]}
     audit = await call("R8", {
+        **({"profile_trial": profile_trial} if profile_trial is not None else {}),
+        **({"step_context": case_result["step_context"]} if "step_context" in case_result else {}),
         "spec": spec, "input": case["input"], "experiment": experiment,
         "checklist": [{k: v for k, v in row.items() if k != "audit"} for row in items],
         "baseline_pipeline": before_plan, "candidate_pipeline": after_plan,
@@ -621,7 +641,7 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
     effects += [f"Protected path {check['path']!r} changed: {check['reason']}" for check in checks
                 if not check["passed"]]
     selected = set(experiment["ids"])
-    reflected = {row["id"] for row in items if row["status"] == "applied"
+    reflected = {row["id"] for row in items if row["status"] in ("applied", "covered")
                  and verdicts[row["id"]]["status"] == "reflected"}
     if effects or any(v["status"] == "regressed" for v in verdicts.values()):
         reason = "R8 or a preservation check found regressions or out-of-scope changes"
@@ -636,110 +656,228 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
             "preservation_checks": checks}
 
 
-async def change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history):
-    result["repair_stage"] = "authorization"
-    contract = intervention_contract(route, selected, base, case["id"], baseline_run)
-    result["intervention"] = contract
-    previous = prior_repairs(history)
+async def item_proposal(call, spec, case, plan, run, route, item, contract, previous, verified_items, rejection=None):
     tools = route.get("existing_tools", {})
-    if not isinstance(tools, dict) or set(tools) - {i["id"] for i in selected}:
-        raise ValueError("Existing-tool requests must address selected item IDs")
+    if item["id"] in tools:
+        request = tools[item["id"]]
+        if not isinstance(request, dict) or request.get("op") not in {"strip", "select", "join", "replace"}:
+            raise ValueError("Unsupported direct tool")
+        step = {k: request[k] for k in ("id", "op", "arg", "sources")}
+        return {"edits": [{"index": len(plan["steps"]), "before": None, "after": step}],
+                "check": required_text(request, "check"), "reason": required_text(request, "reason")}
+    return await call("R7", {
+        "mode": "patch", "spec": spec, "input": case["input"], "actual_output": run["output"],
+        **({"rejected_proposal": rejection} if rejection else {}),
+        "experiment": {**route, "ids": [item["id"]]},
+        "authorized_item": {k: v for k, v in item.items() if k != "required_fact"},
+        "pipeline": plan, "intervention": contract, "prior_repairs": previous, "verified_items": verified_items,
+    })
 
-    async def propose(item):
-        if item["id"] in tools:
-            request = tools[item["id"]]
-            # Direct tool reuse appends one known, deterministic operation. Custom
-            # expressions, prompt design and stage rewiring go through R7.
-            if not isinstance(request, dict) or request.get("op") not in {"strip", "select", "join", "replace"}:
-                raise ValueError("Unsupported direct tool")
-            step = {k: request[k] for k in ("id", "op", "arg", "sources")}
-            return {"edits": [{"index": len(base["steps"]), "before": None, "after": step}],
-                    "check": required_text(request, "check"), "reason": required_text(request, "reason")}
-        return await call("R7", {
-            "mode": "patch", "spec": spec, "input": case["input"], "actual_output": baseline_run["output"],
-            "experiment": route, "authorized_item": {k: v for k, v in item.items() if k != "required_fact"},
-            "pipeline": base,
-            "intervention": contract, "prior_repairs": previous,
-        })
 
-    result["repair_stage"] = "patches"
-    proposals = await asyncio.gather(*(propose(item) for item in selected), return_exceptions=True)
-    assembled = base
-    applied = []
-    for item, proposal in zip(selected, proposals):
-        if isinstance(proposal, BudgetExceeded):
-            item["reason"] = "R7 patch unavailable within the request budget"
-            item["patch_failure"] = {"stage": "proposal", "type": "BudgetExceeded"}
-            continue
-        item["repair_attempted"] = True
-        stage = "proposal"
-        try:
-            if isinstance(proposal, Exception):
-                item["patch_failure"] = {"stage": stage, "type": type(proposal).__name__}
-                item["reason"] = f"Patch withheld: {proposal}"
-                continue
-            item["proposal"] = proposal
-            reason = required_text(proposal, "reason")
-            required_text(proposal, "check")
-            if proposal.get("edits") == []:
-                item["reason"] = reason
-                continue
-            # Verify both the independent proposal and its applicability after prior edits.
-            stage = "baseline_validation"
-            splice_pipeline(base, proposal.get("edits"))
-            stage = "authorization"
-            if contract["component_roles"] or contract["new_component_role"]:
-                for edit in proposal["edits"]:
-                    if edit["before"] is None:
-                        if not contract["new_component_role"]:
-                            raise ValueError("No new component was authorized")
-                    elif edit["before"]["id"] not in contract["component_roles"]:
-                        raise ValueError(f"Unauthorized change to step {edit['before']['id']}")
-            stage = "assembly"
-            assembled = splice_pipeline(assembled, proposal["edits"])
-            applied.append((item["id"], proposal["edits"]))
-            item.update(status="applied", reason=reason)
-        except (ValueError, TypeError, KeyError) as error:
-            item["reason"] = f"Patch withheld: {error}"
-            item["patch_failure"] = {"stage": stage, "type": type(error).__name__}
-            if isinstance(error, PatchPreconditionError):
-                item["patch_failure"].update(error.details)
-                if stage == "assembly":
-                    writer = previous_patch_writer(applied, proposal["edits"], error.details)
-                    if writer is not None:
-                        item["patch_failure"]["previous_writer"] = writer
+def check_edit_authorization(contract, edits):
+    if contract["component_roles"] or contract["new_component_role"]:
+        for edit in edits:
+            if edit["before"] is None:
+                if not contract["new_component_role"]:
+                    raise ValueError("No new component was authorized")
+            elif edit["before"]["id"] not in contract["component_roles"]:
+                raise ValueError(f"Unauthorized change to step {edit['before']['id']}")
 
-    if assembled == base:
-        result["reason"] = ("No executable change; see per-item reasons"
-                            if any(item["repair_attempted"] for item in selected)
-                            else "No repair attempted within the request budget")
-        return
-    result["proposed_pipeline"] = assembled
-    result["repair_stage"] = "probe"
-    result["before_output"] = baseline_run["output"]
-    # A newly appended repair operates on the actual recorded output from this case.
-    # Replacing an earlier component still requires a fresh end-to-end run.
-    steps = base["steps"]
-    prefix = baseline_run.get("trace", [])
-    if (assembled["steps"][:len(steps)] == steps and len(prefix) == len(steps)
+
+def audit_contract(contracts, releasing=()):
+    """Build a trial-local view of protections. Rejected trials never mutate accepted contracts."""
+    if releasing:
+        contracts = {key: {**contract, "preserve": [rule for rule in contract["preserve"]
+                                                   if rule.get("until_item") not in releasing]}
+                     for key, contract in contracts.items()}
+    if len(contracts) == 1:
+        return next(iter(contracts.values()))
+    merged = {**next(reversed(contracts.values())), "per_item": contracts, "preserve": [], "case_evidence": []}
+    for contract in contracts.values():
+        merged["case_evidence"].extend(contract["case_evidence"])
+        for rule in contract["preserve"]:
+            if rule not in merged["preserve"]:
+                merged["preserve"].append(rule)
+    return merged
+
+
+def verified_prefix(plan, candidate, run):
+    steps = plan["steps"]
+    prefix = run.get("trace", [])
+    if (prefix and candidate["steps"][:len(steps)] == steps and len(prefix) == len(steps)
             and all("source_order" in row or len(row.get("inputs", {})) == 1 for row in prefix)
-            and "execution_error" not in baseline_run and "output" in prefix[-1]
-            and same_output(prefix[-1]["output"], baseline_run["output"])):
-        result["probe_mode"] = "frozen_parent"
-        after = await run_pipeline(assembled, case["input"], reuse_prefix=prefix)
-    else:
-        result["probe_mode"] = "end_to_end"
-        after = await run_pipeline(assembled, case["input"])
-    result["probe"] = after
-    result["repair_stage"] = "audit"
-    report = await review_repair(call, spec, case, base, assembled, baseline_run["output"], after["output"], result)
-    result.update(side_effects=report["side_effects"], preservation_checks=report["preservation_checks"])
-    for item in result["items"]:
-        item["audit"] = report["items"][item["id"]]
-    if report["passed"]:
-        result["candidate"] = assembled
-    else:
-        result["reason"] = report["reason"]
+            and "execution_error" not in run and "output" in prefix[-1]
+            and same_output(prefix[-1]["output"], run["output"])):
+        return prefix
+    return None
+
+
+async def change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history,
+                           *, item_routes=None, verify_step=None):
+    """Advance the working plan only after the individual patch passes its independent checks."""
+    current_plan, current_run = base, baseline_run
+    contracts = {}
+    verified = result["verified_ids"] = []
+    covered = result["covered_ids"] = []
+    collateral = {}
+    steps = result["repair_steps"] = []
+    previous = prior_repairs(history)
+    applied = []
+    verified_items = []
+    original_decision = result.get("diagnostic_decision")
+    selected_ids = {i["id"] for i in selected}
+    release_paths = {i["id"]: i["repair_plan"].get("output_paths", []) for i in selected
+                     if i.get("plan_review", {}).get("status") == "aligned"
+                     and not i["repair_plan"].get("duplicate_of")}
+    for index, item in enumerate(selected):
+        key = item["id"]
+        if index:
+            release_paths.pop(selected[index - 1]["id"], None)
+        entry = {"id": key, "outcome": "unattempted"}
+        steps.append(entry)
+        trial = {"candidate": None, "before_output": baseline_run["output"]}
+        stage = "authorization"
+        try:
+            item_route = route if item_routes is None else item_routes[key]
+            tools = item_route.get("existing_tools", {})
+            if not isinstance(tools, dict) or set(tools) - selected_ids:
+                raise ValueError("Existing-tool requests must address selected item IDs")
+            contract = intervention_contract(item_route, [item], current_plan, case["id"], current_run,
+                                             release_paths=release_paths)
+            cumulative = {**contracts, key: contract}
+            trial["intervention"] = audit_contract(cumulative, [*verified, key])
+            item_route = {**item_route, "preserve": trial["intervention"]["preserve"]}
+            rejection = None
+            for attempt in range(2):
+                stage = "proposal"
+                proposal = await item_proposal(call, spec, case, current_plan, current_run,
+                                               item_route, item, trial["intervention"], previous, list(verified_items), rejection)
+                item["repair_attempted"] = True
+                if not isinstance(proposal, dict):
+                    raise ValueError("A repair proposal must be an object")
+                item["proposal"] = proposal
+                reason = required_text(proposal, "reason")
+                required_text(proposal, "check")
+                if proposal.get("edits") == []:
+                    break
+                stage = "assembly" if verified else "baseline_validation"
+                plan = splice_pipeline(current_plan, proposal.get("edits"))
+                stage = "authorization"
+                try:
+                    check_edit_authorization(contract, proposal["edits"])
+                    break
+                except ValueError as error:
+                    remaining = getattr(call, "remaining", None)
+                    if (attempt or key in tools
+                            or isinstance(remaining, int) and remaining < 2 * (len(selected) - index)):
+                        raise
+                    rejection = {"reason": str(error), "edits": proposal["edits"]}
+                    entry["rejected_proposal"] = rejection
+            if not proposal["edits"]:
+                item["reason"] = entry["reason"] = reason
+                entry.update(outcome="rejected", stage=stage)
+                if not verified:
+                    result["reason"] = reason
+                continue
+
+            stage = "probe"
+            prefix = verified_prefix(current_plan, plan, current_run)
+            trial.update(proposed_pipeline=plan, probe_mode="frozen_parent" if prefix is not None else "end_to_end")
+            kwargs = {"reuse_prefix": prefix} if prefix is not None else {}
+            probe = await run_pipeline(plan, case["input"], **kwargs)
+            trial["probe"] = probe
+            if "execution_error" in probe:
+                raise ValueError(f"Candidate probe failed: {probe['execution_error']}")
+            entry.update(before_output=current_run["output"], after_output=probe["output"])
+            stage = "audit"
+            # R8 compares the full sequence to the original and the active edit to its immediate parent.
+            audited_ids = [*verified, *covered, key]
+            audit_case = {"intervention": trial["intervention"], "experiment": {**item_route, "ids": audited_ids},
+                          "items": [{**row, "status": "applied"} if row["id"] == key else row
+                                    for row in result["items"]],
+                          "step_context": {"active_item": key, "prior_verified_ids": [*verified, *covered],
+                                           "step_before_pipeline": current_plan, "step_before_output": current_run["output"]}}
+            report = await review_repair(call, spec, case, base, plan, baseline_run["output"], probe["output"], audit_case)
+            entry["audit"] = report
+            trial.update(side_effects=report["side_effects"], preservation_checks=report["preservation_checks"],
+                         reason=report["reason"])
+            output_check = (item.get("need") in {"format", "preserve_content", "missing_fact"}
+                            and item.get("step") == base["steps"][-1]["id"] and "execution_error" not in current_run)
+            if report["passed"] and output_check and same_output(current_run["output"], probe["output"]):
+                # A no-op on the observed output cannot establish that this patch fixed the defect.
+                if key in collateral and verify_step is None:
+                    reason = f"Earlier verified repair {collateral[key]} already satisfies this output check."
+                    covered.append(key)
+                    contracts[key] = contract
+                    result["intervention"] = audit_contract(contracts, verified)
+                    item.update(status="covered", audit=report["items"][key], reason=reason)
+                    entry.update(outcome="covered", stage=stage, reason=reason, covered_by=collateral[key])
+                    continue
+                trial["reason"] = "The verified parent and proposed patch have identical output for this output check."
+            elif report["passed"]:
+                trial["candidate"] = plan
+                if verify_step is not None:
+                    stage = "diagnostic"
+                    trial["prior_verified_ids"] = list(verified)
+                    await verify_step(item, trial)
+                    trial.pop("prior_verified_ids")
+                    for field in ("candidate_diagnostic", "intervention_check", "diagnostic_decision"):
+                        if field in trial:
+                            entry[field] = trial[field]
+            if trial["candidate"] is not None:
+                current_plan, current_run = plan, probe
+                contracts[key] = contract
+                collateral = {other: key for other, disposition in report["items"].items()
+                              if other not in audited_ids and disposition["status"] == "reflected"
+                              and not same_output(baseline_run["output"], probe["output"])}
+                verified.append(key)
+                applied.append((key, proposal["edits"]))
+                verified_items.append({"id": key, "claim": item["claim"], "check": proposal["check"]})
+                item.update(status="applied", reason=reason)
+                for row in result["items"]:
+                    if row["id"] in verified or "audit" not in row:
+                        row["audit"] = report["items"][row["id"]]
+                entry.update(outcome="verified", reason=trial["reason"])
+            else:
+                item.update(status="deferred", audit=report["items"][key], reason=trial["reason"])
+                entry.update(outcome="rejected", reason=trial["reason"])
+        except Exception as error:
+            # Budget, tool and role errors can stop one item without losing an earlier verified result.
+            budget = isinstance(error, BudgetExceeded)
+            if stage == "proposal" and not budget:
+                item["repair_attempted"] = True
+            failure = {"stage": stage, "type": type(error).__name__}
+            if isinstance(error, PatchPreconditionError):
+                failure.update(error.details)
+                writer = previous_patch_writer(applied, item["proposal"]["edits"], error.details)
+                if writer is not None:
+                    failure["previous_writer"] = writer
+            item.update(status="deferred", reason=f"Repair withheld during {stage}: {error}", patch_failure=failure)
+            entry.update(outcome="rejected" if item["repair_attempted"] else "unattempted", reason=item["reason"],
+                         failure=failure)
+            trial.update(candidate=None, reason=item["reason"])
+            if budget or stage in ("probe", "audit", "diagnostic"):
+                trial["incomplete"] = True
+            if stage == "probe":
+                trial["probe_error"] = {"type": type(error).__name__, "reason": str(error)}
+                if isinstance(error, PipelineExecutionError):
+                    trial["probe_error"].update(step=error.step_id, trace=error.trace)
+                entry["probe_error"] = trial["probe_error"]
+        if trial.get("incomplete"):
+            result["incomplete"] = entry["incomplete"] = True
+        entry["stage"] = stage
+        # Project the verified tip (or the failed attempt when none passed) for legacy readers.
+        if not verified or entry["outcome"] == "verified":
+            for name in ("probe", "probe_error", "probe_mode", "side_effects", "preservation_checks",
+                         "candidate_diagnostic", "intervention_check"):
+                if name not in trial:
+                    result.pop(name, None)
+            if entry["outcome"] == "verified" and "diagnostic_decision" not in trial:
+                if original_decision is None:
+                    result.pop("diagnostic_decision", None)
+                else:
+                    result["diagnostic_decision"] = original_decision
+            result.update(trial, repair_stage=stage)
 
 
 async def evaluator_audit(call, spec, case, baseline_run):
@@ -759,9 +897,270 @@ async def evaluator_audit(call, spec, case, baseline_run):
         return {**audit, **grade_error(error), "status": "error", "reason": f"Frozen-output regrade incomplete: {error}"}
 
 
+def read_item_plan(raw, key, item, steps, base, confirmed):
+    plan = {field: required_text(raw, field) for field in ("step", "action", "expected_behavior", "falsifier")}
+    if plan["step"] not in steps or (item["step"] in steps and item["step"] != plan["step"]):
+        raise ValueError("Plan changed the finding's target step")
+    for field in ("new_component_role", "duplicate_of"):
+        if field in raw and raw[field] is not None:
+            plan[field] = required_text(raw, field)
+    if "output_paths" in raw:
+        paths = raw["output_paths"]
+        if (not isinstance(paths, list) or any(not isinstance(path, list) or not path
+                or any(not ((type(k) is int and k >= 0) or (isinstance(k, str) and k.strip())) for k in path)
+                for path in paths) or len({tuple(path) for path in paths}) != len(paths)):
+            raise ValueError("output_paths must list unique nonempty paths to the intended output fields")
+        plan["output_paths"] = deepcopy(paths)
+    if "existing_tool" in raw and raw["existing_tool"] is not None:
+        tool = raw["existing_tool"]
+        if (not isinstance(tool, dict) or tool.get("op") not in {"strip", "select", "join", "replace"}
+                or set(tool) != {"id", "op", "sources", "arg", "check", "reason"}
+                or not plan.get("new_component_role")):
+            raise ValueError("Invalid direct-tool append in plan")
+        step = {k: tool[k] for k in ("id", "op", "sources", "arg")}
+        validate_pipeline({"steps": [*base["steps"], step]})
+        required_text(tool, "check")
+        required_text(tool, "reason")
+        plan["existing_tool"] = deepcopy(tool)
+    representative = plan.get("duplicate_of")
+    if representative is not None and (representative not in confirmed or representative == key):
+        raise ValueError("Invalid duplicate representative")
+    return plan
+
+
+async def plan_confirmed_items(call, spec, case, base, run, items):
+    """Draft for every confirmed finding, recover omitted entries, then review scope independently."""
+    confirmed = {item["id"]: item for item in items if item["validity"]["status"] == "confirmed"}
+    if not confirmed:
+        return
+    runtime = execution_evidence(run)
+    visible = json.dumps([case["input"], runtime], ensure_ascii=False)
+    symptoms = []
+    for key, item in confirmed.items():
+        symptom = {"id": key, **runtime_issue(item, base, visible)}
+        symptom.update({k: v for k, v in blind_allegation(item, case, run).items() if k == "claim"})
+        symptoms.append(symptom)
+        item.pop("repair_plan", None)
+        item["plan_review"] = {"status": "unavailable", "reason": "No complete plan was reviewed."}
+    steps = {s["id"] for s in base["steps"]}
+    proposals = []
+    try:
+        pending = symptoms
+        for attempt in range(2):
+            payload = {"mode": "plan_confirmed_items", "guide": spec["guide"], "input": case["input"],
+                       "actual": runtime, "pipeline": base, "checklist": pending, "allowed_operation_ids": sorted(OPS)}
+            if attempt:
+                payload["previous_plan_errors"] = {row["id"]: confirmed[row["id"]]["plan_review"]["reason"]
+                                                   for row in pending}
+            try:
+                response = await call("R6", payload)
+            except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
+                for row in pending:
+                    confirmed[row["id"]]["plan_review"]["reason"] = f"R6 planning unavailable: {error}"
+                break
+            plans = response.get("repair_plans") if isinstance(response, dict) else None
+            requested = {row["id"] for row in pending}
+            malformed = not isinstance(plans, dict) or bool(set(plans) - requested)
+            missing = []
+            for symptom in pending:
+                key = symptom["id"]
+                item = confirmed[key]
+                try:
+                    if malformed:
+                        raise ValueError("R6 plans must be keyed by the requested finding IDs")
+                    plan = read_item_plan(plans.get(key), key, item, steps, base, confirmed)
+                    item["repair_plan"] = plan
+                    proposals.append({"id": key, "finding": {k: item[k] for k in ("step", "claim", "evidence") if k in item},
+                                      "plan": plan})
+                except (ValueError, TypeError, KeyError) as error:
+                    item["plan_review"]["reason"] = f"Plan unavailable: {error}"
+                    missing.append(symptom)
+            remaining = getattr(call, "remaining", None)
+            if not missing or (isinstance(remaining, int) and remaining < 2):
+                break
+            pending = missing
+        roots = {p["id"] for p in proposals if not p["plan"].get("duplicate_of")}
+        for proposal in proposals[:]:
+            representative = proposal["plan"].get("duplicate_of")
+            if representative is not None and representative not in roots:
+                confirmed[proposal["id"]]["plan_review"]["reason"] = "Duplicate plan lacks a valid nonduplicate representative."
+                proposals.remove(proposal)
+        if not proposals:
+            return
+        response = await call("PLAN_REVIEW", {"guide": spec["guide"], "items": proposals})
+        rows = response.get("items") if isinstance(response, dict) else None
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Expected one scope review per submitted plan")
+        reviewed = {required_text(row, "id"): row for row in rows}
+        if len(rows) != len(reviewed) or set(reviewed) != {p["id"] for p in proposals}:
+            raise ValueError("Scope review IDs do not match the proposed plans")
+        for key, row in reviewed.items():
+            status = row.get("status")
+            if status in ("aligned", "out_of_scope", "unclear") and isinstance(row.get("reason"), str) and row["reason"].strip():
+                confirmed[key]["plan_review"] = {"status": status, "reason": row["reason"]}
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
+        for item in confirmed.values():
+            if item["plan_review"]["status"] == "unavailable":
+                item["plan_review"]["reason"] = f"Plan or scope review unavailable: {error}"
+
+
+def reviewed_route(item, authorization=None):
+    """Carry the reviewed proposal into R5/R7 while retaining any narrower router contract."""
+    plan = item["repair_plan"]
+    fresh = authorization is None
+    if fresh:
+        authorization = {"route": "change", "reason": item["plan_review"]["reason"],
+                         "component_roles": {plan["step"]: plan["action"]}, "preserve": [],
+                         "risk": "Check existing behavior outside this finding."}
+        if plan.get("new_component_role"):
+            authorization["new_component_role"] = plan["new_component_role"]
+    roles = authorization.get("component_roles", {})
+    route = {**authorization, "ids": [item["id"]], "reviewed_plan": plan, "hypothesis": plan["action"],
+             "expected_behavior": plan["expected_behavior"], "falsifier": plan["falsifier"],
+             "component_roles": {plan["step"]: plan["action"]} if plan["step"] in roles else {}}
+    if plan.get("new_component_role") and authorization.get("new_component_role"):
+        route["new_component_role"] = plan["new_component_role"]
+    else:
+        route.pop("new_component_role", None)
+    # Only reuse a direct operation that was itself reviewed under the allowed append surface.
+    direct = plan.get("existing_tool")
+    authorized = authorization.get("existing_tools", {}).get(item["id"])
+    if "new_component_role" in route and direct and (fresh or authorized == direct):
+        route["existing_tools"] = {item["id"]: direct}
+    else:
+        route.pop("existing_tools", None)
+    return route
+
+
+async def focused_repair_plan(call, case, base, baseline_run, item):
+    plan = reviewed_route(item)
+    if item["feasibility"]["status"] == "unknown":
+        runtime = execution_evidence(baseline_run)
+        trial = {"mode": "trial_feasibility", "input": case["input"], "pipeline": base, "observed": runtime,
+                 "repair_step": item["repair_plan"]["step"], "experiment": plan["hypothesis"],
+                 "expected_behavior": plan["expected_behavior"], "inspect_prerequisites": True,
+                 "allowed_operation_ids": sorted(OPS)}
+        feasible = await verdict(call, "R5", trial, {"possible", "unknown", "impossible"}, operational_prerequisites)
+        item["trial_feasibility"] = feasible
+        if feasible["status"] != "possible":
+            item["reason"] = feasible["reason"]
+            return None
+        item["initial_feasibility"], item["feasibility"] = item["feasibility"], feasible
+    return plan
+
+
 async def route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable):
     items = result["items"]
-    route = await call("R6", routing)
+    await plan_confirmed_items(call, spec, case, base, baseline_run, items)
+    aligned = {item["id"] for item in items if item.get("plan_review", {}).get("status") == "aligned"
+               and not item["repair_plan"].get("duplicate_of")}
+    if any(i.get("plan_review", {}).get("status") == "unavailable" for i in items):
+        result["incomplete"] = True
+    decision = await call("R6", routing)
+    if decision.get("route") == "change":
+        selected = single_experiment(decision, items)
+        ids = [i["id"] for i in selected if i["id"] in aligned]
+        if ids != decision["ids"]:
+            decision = {**decision, "route": "change" if ids else "defer", "ids": ids,
+                        "reason": "Only independently aligned, nonduplicate plans can be executed."}
+            if "existing_tools" in decision:
+                decision["existing_tools"] = {k: v for k, v in decision["existing_tools"].items() if k in ids}
+    first = await prepare_route(call, spec, case, base, baseline_run, run_pipeline, decision, result, actionable)
+    plans = {}
+    guards = {}
+
+    def remember(prepared, row):
+        route, selected, config = prepared
+        for item in selected:
+            if item["id"] in aligned:
+                plans[item["id"]] = reviewed_route(item, route)
+        if config:
+            matched = row.get("diagnostic_match", {}).get("item_id") or selected[0]["id"]
+            guards[matched] = config
+
+    if first:
+        remember(first, result)
+    # Preserve explicit controls and non-repair experiments.
+    initial_kind = decision["route"]
+    if initial_kind in ("observe", "rubric_gap", "evaluator") and not first:
+        return
+    if initial_kind == "keep" and spec.get("frozen_diagnostic"):
+        return
+    considered = set(decision.get("ids", [])) if initial_kind == "diagnostic" else set()
+    if initial_kind == "change" and not first and not result.get("diagnostic_match"):
+        # Without a match decision the project guard still covers all selected items on its step.
+        guard_step = spec.get("frozen_diagnostic", {}).get("repair_step")
+        considered.update(i["id"] for i in items if i["step"] == guard_step and i["id"] in decision["ids"])
+    if result.get("diagnostic_match", {}).get("item_id"):
+        considered.add(result["diagnostic_match"]["item_id"])
+    if not first:
+        for item in items:
+            if item["id"] in considered:
+                item["reason"] = result["reason"]
+                item["repair_planning"] = {"outcome": "deferred", "reason": result["reason"]}
+    primary_deferred = decision.get("deferred_reasons", {})
+    for item in items:
+        key = item["id"]
+        if key in plans or key in considered or key not in aligned:
+            continue
+        if item["feasibility"]["status"] == "impossible" or item["feasibility"].get("incomplete"):
+            continue
+        if initial_kind in ("keep", "defer") and primary_deferred.get(key) and item["feasibility"]["status"] == "possible":
+            continue
+        remaining = getattr(call, "remaining", None)
+        if isinstance(remaining, int) and remaining <= 2 * len(plans):
+            item["reason"] = "Insufficient remaining requests to plan another repair and review the queued items."
+            result["incomplete"] = True
+            continue
+        focus = {"items": [item], "candidate": None}
+        try:
+            plan = await focused_repair_plan(call, case, base, baseline_run, item)
+            if plan:
+                prepared = await prepare_route(call, spec, case, base, baseline_run, run_pipeline, plan, focus, [item])
+                if prepared:
+                    remember(prepared, focus)
+                else:
+                    item["reason"] = focus["reason"]
+            item["repair_planning"] = {"outcome": "queued" if key in plans else "deferred", "reason": item["reason"]}
+            if focus.get("frozen_diagnostic"):
+                item["repair_planning"]["diagnostic"] = focus["frozen_diagnostic"]
+            if focus.get("incomplete") or item.get("trial_feasibility", {}).get("incomplete"):
+                result["incomplete"] = True
+        except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
+            result["incomplete"] = True
+            item["repair_planning"] = {"outcome": "unavailable", "reason": str(error)}
+            item["reason"] = f"Item repair plan unavailable: {error}"
+    if not plans:
+        if initial_kind == "keep" and any(i["validity"]["status"] == "confirmed" for i in items):
+            result["route"] = "defer"
+        return
+
+    by_id = {item["id"]: item for item in items}
+    ordered = [by_id[key] for key in plans]
+    first_route = next(iter(plans.values()))
+    result.update(route="change", experiment={**first_route, "ids": list(plans)})
+    result["diagnostic_guards"] = []
+
+    async def verify_step(item, trial):
+        guard_ids = [*result["verified_ids"], item["id"]]
+        tested = []
+        for key in guard_ids:
+            config = guards.get(key)
+            if config is None or config in tested:
+                continue
+            await verify_diagnostic_candidate(call, config, case, baseline_run, trial)
+            if trial["candidate"] is None:
+                return
+            tested.append(config)
+        if item["id"] in guards:
+            result["diagnostic_guards"].append({"item_id": item["id"], "config": guards[item["id"]]})
+
+    await change_candidate(call, spec, case, base, baseline_run, first_route, ordered, result, run_pipeline, history,
+                           item_routes=plans, verify_step=verify_step if guards else None)
+
+
+async def prepare_route(call, spec, case, base, baseline_run, run_pipeline, route, result, actionable):
+    items = result["items"]
     selected = single_experiment(route, items)
     config = spec.get("frozen_diagnostic")
     pending = []
@@ -790,7 +1189,9 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
         if diagnostic.get("incomplete") or diagnostic["route"] == "diagnostic" or match is not None:
             result.update({k: v for k, v in diagnostic.items() if k != "items"})
             if route["route"] != "change":
-                await apply_diagnostic_repair(call, spec, case, base, baseline_run, result, run_pipeline, history)
+                trial_route = await diagnostic_repair_plan(call, spec, case, base, result)
+                if trial_route:
+                    return trial_route, [next(i for i in items if i["id"] == trial_route["ids"][0])], config
                 return
             if result["diagnostic_decision"] != "test_repair":
                 return
@@ -824,9 +1225,7 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
             required_text(route, key)
         if "component_roles" not in route or "preserve" not in route:
             raise ValueError("Change requires explicit component roles and preservation checks")
-        await change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history)
-        if checked_config:
-            await verify_diagnostic_candidate(call, checked_config, case, baseline_run, result)
+        return route, selected, checked_config
     elif route["route"] == "observe":
         replay = await run_pipeline(base, case["input"])
         result["observation"] = {"trace": replay["trace"], "output": replay["output"],
@@ -850,7 +1249,7 @@ async def diagnose_frozen_hold(call, spec, case, base, baseline_run, previous_ca
     # A historical checklist may also include attempted edits and audits. Start a fresh experiment.
     items = [{k: deepcopy(v) for k, v in item.items()
               if k in ("id", "step", "claim", "evidence", "alternative", "need", "runtime_excerpt",
-                       "validity", "feasibility")}
+                       "validity", "feasibility", "repair_plan", "plan_review")}
              for item in previous_case.get("items", [])]
     for item in items:
         item.update(status="deferred", repair_attempted=False)
@@ -914,15 +1313,19 @@ async def verify_diagnostic_candidate(call, config, case, baseline_run, result):
         result.update(candidate=None, reason="The candidate still exhibits the diagnosed defect: " + probe["reason"])
 
 
-async def apply_diagnostic_repair(call, spec, case, base, baseline_run, result, run_pipeline, history):
+async def diagnostic_repair_plan(call, spec, case, base, result):
     """A supported diagnostic justifies a small test. R5 checks its runtime prerequisites."""
     if result.get("diagnostic_decision") != "test_repair":
         return
     config = result.get("diagnostic_config") or spec["frozen_diagnostic"]
     key, = result["experiment"]["ids"]
     item = next(i for i in result["items"] if i["id"] == key)
+    if item.get("plan_review", {}).get("status") != "aligned" or item["repair_plan"].get("duplicate_of"):
+        result.update(diagnostic_decision="defer_repair", reason="The repair requires an independently aligned plan.")
+        return
     payload = {"mode": "trial_feasibility", "input": case["input"], "pipeline": base,
-               "repair_step": config["repair_step"], "experiment": config["repair_hint"],
+               "repair_step": config["repair_step"], "experiment": item["repair_plan"]["action"],
+               "diagnostic_constraint": config["repair_hint"],
                "observed": result["frozen_diagnostic"], "inspect_prerequisites": True,
                "allowed_operation_ids": sorted(OPS)}
     feasible = await verdict(call, "R5", payload, {"possible", "impossible", "unknown"}, operational_prerequisites)
@@ -938,9 +1341,7 @@ async def apply_diagnostic_repair(call, spec, case, base, baseline_run, result, 
              "risk": "The change may break other requirements or previously successful cases.",
              "diagnostic_evidence": result["frozen_diagnostic"], "trial_feasibility": feasible}
     result.update(route="change", experiment=route)
-    await change_candidate(call, spec, case, base, baseline_run, route, [item], result, run_pipeline, history)
-    await verify_diagnostic_candidate(call, config, case, baseline_run, result)
-    finish_repair_record(result, actionable=True)
+    return route
 
 
 def finish_repair_record(result, actionable):
@@ -1022,6 +1423,13 @@ async def explore(call, spec, case, base, baseline_run, history, remaining, run_
         for item in result["items"]:
             item.setdefault("status", "deferred")
             item.setdefault("reason", result["reason"])
+    for item in result["items"]:
+        review = item.get("plan_review", {})
+        if review and not item["repair_attempted"]:
+            if review["status"] != "aligned":
+                item["reason"] = f"Plan review {review['status']}: {review['reason']}"
+            elif item["repair_plan"].get("duplicate_of"):
+                item["reason"] = f"Duplicate plan; representative is {item['repair_plan']['duplicate_of']}"
     if spec.get("research_features", {}).get("finesure") and result["route"] == "change":
         result["post_repair_fact_coverage"] = await recheck_fact_coverage(
             call, diagnostic_facts(spec, case_facts), case["input"], result["fact_coverage"],

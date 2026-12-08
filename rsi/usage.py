@@ -1,0 +1,134 @@
+"""Report Azure token usage and price it only when the required quantities are known."""
+from decimal import Decimal, InvalidOperation
+
+
+def token_counts(usage, *, cache_minimum=1):
+    def count(value):
+        return value if type(value) is int and value >= 0 else None
+
+    usage = usage if isinstance(usage, dict) else {}
+    inputs = count(usage.get("input_tokens"))
+    details = usage.get("input_tokens_details") or {}
+    details = details if isinstance(details, dict) else {}
+    cached = count(details.get("cached_tokens"))
+    writes = count(details.get("cache_write_tokens"))
+    if inputs is not None and inputs < cache_minimum:
+        if cached is None:
+            cached = 0
+        if writes is None:
+            writes = 0
+    if inputs is None or (cached or 0) + (writes or 0) > inputs:
+        cached = writes = None
+    return inputs, cached, writes, count(usage.get("output_tokens"))
+
+
+def reasoning_count(usage):
+    """Return the observed subset of output tokens used for reasoning."""
+    if not isinstance(usage, dict):
+        return None
+    details = usage.get("output_tokens_details")
+    reasoning = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    outputs = usage.get("output_tokens")
+    if type(reasoning) is int and type(outputs) is int and 0 <= reasoning <= outputs:
+        return reasoning
+    return None
+
+
+RATE_KEYS = ("uncached_input", "cached_input", "output")
+
+
+def price_rates(values, cache_write=None):
+    if values is None and cache_write is None:
+        return None
+    if values is None:
+        raise ValueError("--cache-write-usd-per-million requires --usd-per-million")
+    try:
+        keys = RATE_KEYS
+        prices = list(values)
+        if cache_write is not None:
+            keys = (*keys, "cache_write")
+            prices.append(cache_write)
+        rates = [Decimal(str(v)) for v in prices]
+    except InvalidOperation as error:
+        raise ValueError("Pricing requires three nonnegative finite USD rates per million tokens") from error
+    if len(rates) != len(keys) or any(not r.is_finite() or r < 0 for r in rates):
+        raise ValueError("Pricing requires three nonnegative finite USD rates per million tokens")
+    return dict(zip(keys, map(str, rates)))
+
+
+def usage_scope(phase, completed_rounds):
+    if phase in ("rsi_model_search", "role_validation"):
+        return phase
+    if phase in (None, "specify", "baseline"):
+        return "setup"
+    if phase in ("finalize", "freeze_pool", "pool_select", "generate_controls", "score_controls",
+                 "pool_audit", "review"):
+        return "final"
+    return f"round:{completed_rounds + 1}"
+
+
+def meter(
+    inputs=None,
+    cached=None,
+    writes=None,
+    outputs=None,
+    reasoning=None,
+    *,
+    threshold=None,
+):
+    return {
+        "attempts": 1,
+        "long_context": threshold is not None
+        and inputs is not None
+        and inputs > threshold,
+        "attempts_without_usage": int(inputs is None or outputs is None),
+        "reasoning_tokens": reasoning or 0,
+        "attempts_without_reasoning_breakdown": int(reasoning is None),
+        "attempts_without_cache_breakdown": int(cached is None),
+        "attempts_without_cache_write_breakdown": int(writes is None),
+        "input_tokens": inputs or 0,
+        "cached_input_tokens": cached or 0,
+        "cache_write_tokens": writes or 0,
+        "output_tokens": outputs or 0,
+    }
+
+
+def cost_bounds(rows, rates):
+    if (not rows and rates is None) or any(r["attempts_without_usage"] for r in rows):
+        return None
+    low = high = Decimal(0)
+    for row in rows:
+        tariff = row.get("rates", rates)
+        if tariff and row.get("long_context"):
+            tariff = tariff.get("long_context")
+        if not tariff:
+            return None
+        normal, read, output = (Decimal(tariff[k]) for k in RATE_KEYS)
+        write = Decimal(tariff["cache_write"]) if "cache_write" in tariff else None
+        cached, writes = row["cached_input_tokens"], row["cache_write_tokens"]
+        if writes and write is None:
+            return None
+        known = cached * read + writes * (write or 0) + row["output_tokens"] * output
+        remainder = row["input_tokens"] - cached - writes
+        possible = [normal]
+        if row["attempts_without_cache_breakdown"]:
+            possible.append(read)
+        if row["attempts_without_cache_write_breakdown"] and write is not None:
+            possible.append(write)
+        low += known + remainder * min(possible)
+        high += known + remainder * max(possible)
+    return {"min": float(low / 1_000_000), "max": float(high / 1_000_000)}
+
+
+def usage_totals(rows, rates):
+    """Amounts count the tokens Azure returned. Missing responses are counted separately."""
+    fields = ("attempts", "input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens",
+              "attempts_without_usage", "attempts_without_cache_breakdown", "attempts_without_cache_write_breakdown")
+    bounds = cost_bounds(rows, rates)
+    exact = bounds["min"] if bounds is not None and bounds["min"] == bounds["max"] else None
+    return {**{key: sum(r[key] for r in rows) for key in fields},
+            "reasoning_tokens": sum(r.get("reasoning_tokens", 0) for r in rows),
+            "attempts_without_reasoning_breakdown": sum(
+                r.get("attempts_without_reasoning_breakdown", r["attempts"]) for r in rows),
+            "estimated_cost_usd": exact,
+            "estimated_cost_range_usd": bounds}

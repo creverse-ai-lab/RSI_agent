@@ -10,6 +10,19 @@ from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 
 
+def planning_reply(role, payload):
+    if role == "R6" and payload.get("mode") == "plan_confirmed_items":
+        return {"repair_plans": {row["id"]: {"step": row["step"] or payload["pipeline"]["steps"][-1]["id"],
+                "action": "Apply the guide's correction at the indicated component",
+                "expected_behavior": "The reported discrepancy is resolved", "falsifier": "The discrepancy persists",
+                "new_component_role": "Append an output transformation if authorized"}
+                for row in payload["checklist"]}}
+    if role == "PLAN_REVIEW":
+        return {"items": [{"id": row["id"], "status": "aligned", "reason": "Targets the guide and component"}
+                          for row in payload["items"]]}
+    return None
+
+
 class RoleFixture:
     remaining = 200
 
@@ -31,6 +44,8 @@ class RoleFixture:
     async def __call__(self, role, p):
         await asyncio.sleep(0)
         self.calls.append((role, deepcopy(p)))
+        if (reply := planning_reply(role, p)) is not None:
+            return reply
         if role == "R1":
             return {"requirements": [{"id": "G1", "requirement": "trim outside",
                                       "question": "Is outside whitespace present?",
@@ -100,7 +115,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(cp["final"]["baseline"]), {"held-out"})
             self.assertEqual(cp["runs"]["leading"]["grade"]["score"], 1)
             self.assertEqual(cp["pipeline"]["steps"][-1]["op"], "strip")
-            self.assertEqual({r for r, _ in call.calls}, {f"R{i}" for i in range(1, 11)} | {"R9_reference", "CONTROL"})
+            self.assertEqual({r for r, _ in call.calls}, {f"R{i}" for i in range(1, 11)} | {"R9_reference", "CONTROL", "PLAN_REVIEW"})
             for role, p in call.calls:
                 if role == "R9":
                     fields = {"mode", "A", "B"} if p.get("mode") == "pair" else {"output"}
@@ -122,7 +137,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
     async def test_observation_loop_stops_at_three_and_resumes_completed_stage(self):
         class Observer(RoleFixture):
             async def __call__(self, role, payload):
-                if role == "R6":
+                if role == "R6" and not payload.get("mode"):
                     return {"route": "observe", "ids": [], "reason": "repeat probe",
                             "hypothesis": "intermittent issue", "falsifier": "stable output"}
                 return await super().__call__(role, payload)

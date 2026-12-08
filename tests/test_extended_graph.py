@@ -42,6 +42,10 @@ class ExtendedGraphTest(unittest.IsolatedAsyncioTestCase):
 
         class Composer(RoleFixture):
             async def __call__(self, role, p):
+                if role == "R3" and p.get("mode") == "details":
+                    step = "dash" if "--" in p["case"]["input"]["text"] else "dots"
+                    return {"items": [{"claim": "Repeated delimiter remains", "evidence": "Two consecutive marks",
+                                       "alternative": "Intentional repetition", "need": "format", "step": step}]}
                 if role == "R7" and p.get("mode") == "patch":
                     use_dash = "--" in p["input"]["text"]
                     idx, symbol = (1, "-") if use_dash else (2, ".")

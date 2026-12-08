@@ -1,5 +1,7 @@
 import json
 import unittest
+
+from .test_workflow import planning_reply
 from unittest.mock import AsyncMock
 
 from rsi.cases import diagnose, explore, extract_case_facts, extract_required_facts, recheck_fact_coverage, verify_item
@@ -152,6 +154,8 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
                 return {"status": "confirmed", "reason": "omits closing time"}
             if role == "R5":
                 return {"status": "impossible", "reason": "blocked independently"}
+            if (reply := planning_reply(role, payload)) is not None:
+                return reply
             self.assertEqual(role, "R6")
             self.assertEqual(payload["upstream_feedback"], [feedback])
             return {"route": "change", "ids": ["i1"], "reason": "retain closing time",
@@ -172,6 +176,10 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
                                       {"status": "confirmed", "reason": "observable"},
                                       {"status": "impossible", "reason": "input incomplete"},
                                       BudgetExceeded("request exhausted"),
+                                      {"repair_plans": {"i1": {"step": "finish", "action": "Recover the missing input",
+                                                               "expected_behavior": "Input is available",
+                                                               "falsifier": "Input still missing"}}},
+                                      {"items": [{"id": "i1", "status": "aligned", "reason": "Addresses the input"}]},
                                       {"route": "defer", "ids": [], "reason": "wait for source",
                                        "hypothesis": "missing source", "falsifier": "source was available"}])
         call.remaining = 10
@@ -196,6 +204,10 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
 
         for withheld in (False, True):
             async def call(role, payload):
+                if (reply := planning_reply(role, payload)) is not None:
+                    if "repair_plans" in reply:
+                        reply["repair_plans"]["i2"]["duplicate_of"] = "i1"
+                    return reply
                 if role == "R3":
                     if payload["mode"] == "overview":
                         return {"lenses": ["content"]}
@@ -213,6 +225,9 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
                 if role == "R5":
                     return {"status": "possible", "reason": "present in input"}
                 if role == "R6":
+                    if payload.get("mode") == "plan_item_repair":
+                        self.assertEqual([row["id"] for row in payload["checklist"]], ["i2"])
+                        return {"route": "defer", "ids": [], "reason": "The same closure fact is covered by i1."}
                     return route
                 if role == "R7":
                     return {"reason": "retain input fact", "check": "has closing time",

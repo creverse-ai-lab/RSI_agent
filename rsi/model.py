@@ -12,10 +12,11 @@ from collections import Counter
 from pathlib import Path
 
 from .reliability import semantic_spec
+from .usage import cost_bounds, meter, reasoning_count, token_counts
 
 MODEL = "gpt-6.1-sol"
 PROMPT_DIR = Path(__file__).parent / "prompts"
-ROLES = frozenset(["TASK", "CONTROL", "R7_compose", "R9_reference", "DIAGNOSTIC_JUDGE"] + [f"R{i}" for i in range(1, 11)])
+ROLES = frozenset(["TASK", "CONTROL", "R7_compose", "R9_reference", "DIAGNOSTIC_JUDGE", "PLAN_REVIEW"] + [f"R{i}" for i in range(1, 11)])
 
 
 class BudgetExceeded(RuntimeError):
@@ -67,22 +68,25 @@ def _post(endpoint, key, payload, timeout):
         return json.load(response)
 
 
-def _http_message(err, secret):
-    """Expose bounded Azure diagnostics; omit URLs, credentials and arbitrary body text."""
-    details = []
+def _error_body(err):
     try:
         body = json.loads(err.read(16384))
-        error = body.get("error", {}) if isinstance(body, dict) else {}
-        for field in ("code", "param", "message"):
-            value = error.get(field) if isinstance(error, dict) else None
-            if isinstance(value, str) and value:
-                value = re.sub(r"https?://\S+", "[url]", value.replace(secret, "[redacted]"),
-                               flags=re.IGNORECASE)
-                value = re.sub(r"(?i)(bearer|api[-_ ]?key|token|secret)\s*[:=]\s*\S+",
-                               r"\1=[redacted]", value)
-                details.append(f"{field}={' '.join(value.split())[:240]}")
     except (ValueError, OSError, AttributeError):
-        pass
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _http_message(err, secret, body):
+    """Expose bounded Azure diagnostics; omit URLs, credentials and arbitrary body text."""
+    details = []
+    error = body.get("error")
+    for field in ("code", "param", "message"):
+        value = error.get(field) if isinstance(error, dict) else None
+        if isinstance(value, str) and value:
+            value = re.sub(r"https?://\S+", "[url]", value.replace(secret, "[redacted]"), flags=re.IGNORECASE)
+            value = re.sub(r"(?i)(bearer|api[-_ ]?key|token|secret)\s*[:=]\s*\S+",
+                           r"\1=[redacted]", value)
+            details.append(f"{field}={' '.join(value.split())[:240]}")
     return " ".join([f"Azure HTTP {err.code}", *details])
 
 
@@ -103,21 +107,54 @@ def _content(body, model):
     return result
 
 
+def call_parameters(values, default_model):
+    if not isinstance(values, dict) or values.keys() - {"model", "reasoning_effort", "max_output_tokens"}:
+        raise ValueError("Expected model, reasoning_effort and/or max_output_tokens")
+    model = values.get("model", default_model)
+    effort = values.get("reasoning_effort", "low")
+    limit = values.get("max_output_tokens", 6000)
+    if not isinstance(model, str) or not model.strip() or model != model.strip():
+        raise ValueError("Expected a nonempty Azure deployment name")
+    if effort not in ("none", "minimal", "low", "medium", "high", "xhigh"):
+        raise ValueError("Invalid reasoning_effort")
+    if type(limit) is not int or limit <= 0:
+        raise ValueError("max_output_tokens must be a positive integer")
+    return {"model": model, "reasoning_effort": effort, "max_output_tokens": limit}
+
+
+def step_parameters(values):
+    if not isinstance(values, dict) or set(values) != {"model", "reasoning_effort", "max_output_tokens"}:
+        raise ValueError("LLM step parameters require model, reasoning_effort and max_output_tokens")
+    return call_parameters(values, None)
+
+
 class AzureModel:
     def __init__(self, *, env_file=None, concurrency=4, max_calls=1000, model=MODEL, timeout=180,
-                 on_attempt=None):
+                 on_attempt=None, on_usage=None, role_parameters=None, on_metered_usage=None,
+                 on_profile_attempt=None, model_tariffs=None):
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
         if type(max_calls) is not int or max_calls < 0:
             raise ValueError("max_calls must be a nonnegative integer")
         self._endpoint, self._key = _config(env_file)
         self.model = model
+        self.default_parameters = call_parameters({}, model)
+        self.role_parameters = {}
+        if role_parameters is not None:
+            if not isinstance(role_parameters, dict) or role_parameters.keys() - ROLES:
+                raise ValueError("Unknown RSI role in parameter profile")
+            self.role_parameters = {role: call_parameters(values, model) for role, values in role_parameters.items()}
         self.max_calls = max_calls
         self.timeout = timeout
+        self.on_profile_attempt = on_profile_attempt
+        self.model_tariffs = model_tariffs or {}
         self.on_attempt = on_attempt
+        self.on_usage = on_usage
+        self.on_metered_usage = on_metered_usage
         self._slots = asyncio.Semaphore(concurrency)
         self._attempts = Counter()
-        self._input_tokens = self._output_tokens = 0
+        self._input_tokens = self._output_tokens = self._cached_input_tokens = self._cache_write_tokens = 0
+        self._attempts_with_usage = self._attempts_with_cache_breakdown = self._attempts_with_cache_writes = 0
         self._elapsed = 0.0
         # Freeze role prompts at run start so parallel calls share the same versions.
         self.prompts = {role: (PROMPT_DIR / f"{role}.md").read_text(encoding="utf-8")
@@ -131,49 +168,106 @@ class AzureModel:
     def stats(self):
         return {"attempts": sum(self._attempts.values()), "by_role": dict(self._attempts),
                 "input_tokens": self._input_tokens, "output_tokens": self._output_tokens,
+                "cached_input_tokens": self._cached_input_tokens, "cache_write_tokens": self._cache_write_tokens,
+                "attempts_without_cache_write_breakdown": sum(self._attempts.values()) - self._attempts_with_cache_writes,
+                "attempts_without_usage": sum(self._attempts.values()) - self._attempts_with_usage,
+                "attempts_without_cache_breakdown": sum(self._attempts.values()) - self._attempts_with_cache_breakdown,
                 "elapsed_seconds": round(self._elapsed, 4)}
+
+    def _record_usage(self, ticket, usage, model):
+        cache_minimum = 1024 if model.startswith("gpt-6-astra") else 1
+        inputs, cached, writes, outputs = token_counts(usage, cache_minimum=cache_minimum)
+        self._input_tokens += inputs or 0
+        self._cached_input_tokens += cached or 0
+        self._cache_write_tokens += writes or 0
+        self._output_tokens += outputs or 0
+        self._attempts_with_usage += inputs is not None and outputs is not None
+        self._attempts_with_cache_breakdown += cached is not None
+        self._attempts_with_cache_writes += writes is not None
+        if self.on_metered_usage is not None:
+            self.on_metered_usage(ticket, inputs, cached, writes, outputs, reasoning_count(usage))
+        if self.on_usage is not None:
+            self.on_usage(ticket, inputs, cached, writes, outputs)
+
+        threshold = self.model_tariffs.get(model, {}).get("long_context_above_input_tokens")
+        return meter(inputs, cached, writes, outputs, reasoning_count(usage), threshold=threshold)
+
+    async def task_with_parameters(self, payload, parameters):
+        return await self._call("TASK", payload, step_parameters(parameters))
+
+    async def validation_call(self, role, payload, profile):
+        if role not in ROLES:
+            raise ValueError("Unknown validation role")
+        return await self._call(role, payload, step_parameters(profile), attempt_limit=1)
+
+    async def measure_role_profile(self, role, profile, payload):
+        """One calibration observation against the production role prompt and shared ledger."""
+        if role not in ROLES or role == "TASK":
+            raise ValueError("Role calibration requires an RSI role")
+        result = await self.validation_call(role, payload, profile)
+        bounds = result.usage["estimated_cost_range_usd"]
+        return result, bounds["max"] if bounds is not None else None
 
     async def __call__(self, role, payload):
         if role not in ROLES:
             raise ValueError("Unknown RSI role")
+        return await self._call(role, payload, self.role_parameters.get(role, self.default_parameters))
+
+    async def _call(self, role, payload, params, *, attempt_limit=3):
         if isinstance(payload.get("spec"), dict):
             # Modes receive their own evidence explicitly; other prompts need only the grading contract.
             payload = {**payload, "spec": semantic_spec(payload["spec"])}
         request = {
-            "model": self.model, "store": False, "reasoning": {"effort": "low"},
-            "max_output_tokens": 6000, "instructions": self.prompts[role],
+            "model": params["model"], "store": False, "reasoning": {"effort": params["reasoning_effort"]},
+            "max_output_tokens": params["max_output_tokens"], "instructions": self.prompts[role],
             "input": "Return one JSON object.\n" + json.dumps(payload, ensure_ascii=False, allow_nan=False),
             "text": {"format": {"type": "json_object"}},
         }
-        return await self.request(role, request)
+        return await self.request(role, request, attempt_limit=attempt_limit)
 
-    async def request(self, role, request):
+    async def request(self, role, request, *, attempt_limit=3):
         """Dispatch a prepared Responses request using this run's shared budget."""
-        for attempt in range(1, 4):
+        model = request["model"]
+        ledger = []
+        for attempt in range(1, attempt_limit + 1):
             async with self._slots:
                 if self.remaining <= 0:
                     raise BudgetExceeded("Azure request budget exhausted")
-                if self.on_attempt is not None:
-                    self.on_attempt(role)
+                ticket = None
+                if self.on_profile_attempt is not None:
+                    ticket = self.on_profile_attempt(role, {
+                        "model": model, "reasoning_effort": request.get("reasoning", {}).get("effort"),
+                        "max_output_tokens": request.get("max_output_tokens"),
+                    })
+                elif self.on_attempt is not None:
+                    ticket = self.on_attempt(role)
+                ledger.append(meter())
                 self._attempts[role] += 1
                 started = time.monotonic()
                 try:
                     body = await asyncio.to_thread(_post, self._endpoint, self._key,
                                                    request, self.timeout)
                 except urllib.error.HTTPError as err:
-                    if err.code not in {429, 500, 502, 503, 504} or attempt == 3:
-                        raise RuntimeError(_http_message(err, self._key)) from None
+                    failure = _error_body(err)
+                    if failure.get("usage"):
+                        ledger[-1] = self._record_usage(ticket, failure["usage"], model)
+                    if err.code not in {429, 500, 502, 503, 504} or attempt == attempt_limit:
+                        raise RuntimeError(_http_message(err, self._key, failure)) from None
                     wait = err.headers.get("Retry-After", "")
                     delay = min(int(wait), 60) if wait.isdigit() else 2 ** attempt
                 except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError):
-                    if attempt == 3:
-                        raise RuntimeError("Azure connection failed after three attempts") from None
+                    if attempt == attempt_limit:
+                        raise RuntimeError(f"Azure connection failed after {attempt_limit} attempt(s)") from None
                     delay = 2 ** attempt
                 else:
                     usage = body.get("usage") or {}
-                    self._input_tokens += usage.get("input_tokens", 0)
-                    self._output_tokens += usage.get("output_tokens", 0)
-                    return RoleResult(_content(body, self.model), usage, attempt)
+                    ledger[-1] = self._record_usage(ticket, usage, model)
+                    totals = {k: sum(row[k] for row in ledger) for k in ("input_tokens", "output_tokens")}
+                    result = RoleResult(_content(body, model), totals, attempt)
+                    if role == "TASK" or attempt_limit == 1:
+                        rates = self.model_tariffs.get(model, {}).get("rates")
+                        result.usage["estimated_cost_range_usd"] = cost_bounds(ledger, rates)
+                    return result
                 finally:
                     self._elapsed += time.monotonic() - started
             if self.remaining <= 0:

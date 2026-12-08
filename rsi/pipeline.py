@@ -5,12 +5,14 @@ import time
 import jmespath
 from jmespath.exceptions import JMESPathError
 
+from .model import step_parameters
+
 
 OPS = {"llm", "select", "strip", "join", "replace", "expr"}
 
 
 class PipelineExecutionError(ValueError):
-    """A validated tool failed on this input; completed and failing steps are retained."""
+    """A pipeline step failed on this input; completed and failing steps are retained."""
 
     def __init__(self, step_id, reason, trace, usage, elapsed_seconds):
         super().__init__(f"{step_id}: {reason}")
@@ -48,9 +50,13 @@ def validate_pipeline(pipeline):
         raise ValueError("pipeline must have 1 to 12 steps")
     available = {"input"}
     for step in steps:
-        if not isinstance(step, dict) or set(step) != {"id", "op", "arg", "sources"}:
+        if not isinstance(step, dict) or set(step) - {"parameters"} != {"id", "op", "arg", "sources"}:
             raise ValueError("each step must have id, op, arg and sources")
         step_id, op, arg, sources = (step[k] for k in ("id", "op", "arg", "sources"))
+        if "parameters" in step:
+            if op != "llm":
+                raise ValueError("Only an llm step accepts model parameters")
+            step_parameters(step["parameters"])
         if not isinstance(step_id, str) or not step_id.strip() or step_id in available:
             raise ValueError("step ids must be nonempty, unique and distinct from input")
         if not isinstance(op, str) or op not in OPS or not isinstance(arg, str):
@@ -102,7 +108,8 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
     validate_pipeline(pipeline)
     values = {"input": case_input}
     trace = []
-    usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0}
+    usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0,
+             "estimated_cost_range_usd": {"min": 0.0, "max": 0.0}}
     started = time.monotonic()
     if len(reuse_prefix) >= len(pipeline["steps"]):
         raise ValueError("A frozen prefix must leave a new step to execute")
@@ -111,27 +118,48 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
         sources = {name: values[name] for name in step["sources"]}
         step_start = time.monotonic()
         entry = {"id": step["id"], "op": op, "arg": arg, "inputs": sources, "source_order": list(sources)}
+        if "parameters" in step:
+            entry["parameters"] = step["parameters"]
+        elif op == "llm" and isinstance(getattr(call, "default_parameters", None), dict):
+            entry["effective_parameters"] = getattr(call, "role_parameters", {}).get("TASK", call.default_parameters)
         if index < len(reuse_prefix):
             saved = reuse_prefix[index]
             order = saved.get("source_order")
             if order is None and len(sources) == 1:
                 order = list(saved.get("inputs", {}))
             if ("error" in saved or "output" not in saved or order != list(sources) or
-                    any(json.dumps(saved.get(key), sort_keys=True) != json.dumps(entry[key], sort_keys=True)
-                        for key in ("id", "op", "arg", "inputs"))):
+                    ("effective_parameters" in saved and saved["effective_parameters"] != entry.get("effective_parameters")) or
+                    any(json.dumps(saved.get(key), sort_keys=True) != json.dumps(entry.get(key), sort_keys=True)
+                        for key in ("id", "op", "arg", "inputs", "parameters"))):
                 raise ValueError(f"Frozen trace does not match step {step['id']}")
             value = saved["output"]
             values[step["id"]] = value
             trace.append({**entry, "output": value, "reused": True, "elapsed_seconds": 0.0})
             continue
         if op == "llm":
-            result = await call("TASK", {"instruction": arg, "sources": sources})
-            if not isinstance(result, dict) or "output" not in result:
-                raise ValueError("TASK response must contain output")
-            value = result["output"]
+            payload = {"instruction": arg, "sources": sources}
+            if "parameters" in step:
+                if not hasattr(call, "task_with_parameters"):
+                    raise ValueError("TASK executor does not support step parameters")
+                result = await call.task_with_parameters(payload, step["parameters"])
+            else:
+                result = await call("TASK", payload)
             cost = getattr(result, "usage", {"calls": 1})
-            for key in usage:
+            bounds = cost.get("estimated_cost_range_usd")
+            total = usage.get("estimated_cost_range_usd")
+            if bounds is None:
+                usage.pop("estimated_cost_range_usd", None)
+            elif total is not None:
+                for key in ("min", "max"):
+                    total[key] += bounds[key]
+            for key in ("calls", "input_tokens", "output_tokens"):
                 usage[key] += cost.get(key, 0)
+            if not isinstance(result, dict) or "output" not in result:
+                reason = "TASK response must contain output"
+                entry.update(error=reason, elapsed_seconds=round(time.monotonic() - step_start, 6))
+                raise PipelineExecutionError(step["id"], reason, [*trace, entry], usage,
+                                             round(time.monotonic() - started, 6))
+            value = result["output"]
         else:
             try:
                 value = _tool(op, arg, list(sources.values()))

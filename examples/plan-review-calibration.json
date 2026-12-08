@@ -1,0 +1,149 @@
+{
+  "role": "PLAN_REVIEW",
+  "min_accuracy": 1,
+  "max_mean_usd": 0.1,
+  "candidates": [
+    {
+      "model": "gpt-6-astra",
+      "reasoning_effort": "low",
+      "max_output_tokens": 6000
+    },
+    {
+      "model": "gpt-6-astra",
+      "reasoning_effort": "low",
+      "max_output_tokens": 1500
+    },
+    {
+      "model": "gpt-6-astra",
+      "reasoning_effort": "medium",
+      "max_output_tokens": 1500
+    },
+    {
+      "model": "gpt-6-luna",
+      "reasoning_effort": "low",
+      "max_output_tokens": 1500
+    }
+  ],
+  "model_tariffs": {
+    "gpt-6-astra": {
+      "rates": {
+        "uncached_input": 10,
+        "cached_input": 1,
+        "output": 50,
+        "cache_write": 12.5
+      }
+    },
+    "gpt-6-luna": {
+      "rates": {
+        "uncached_input": 0.1,
+        "cached_input": 0.01,
+        "output": 0.5,
+        "cache_write": 0.125
+      }
+    }
+  },
+  "cases": [
+    {
+      "payload": {
+        "guide": "Return an object with zone and paid. Start from legacy. For each field independently, if its apply_ flag is true copy its new_ value verbatim, otherwise preserve its legacy value. Omit control fields.",
+        "items": [
+          {
+            "id": "f1",
+            "finding": {
+              "claim": "paid=false replacements are skipped."
+            },
+            "plan": {
+              "action": "Set paid from new_paid even when false if apply_paid is true."
+            }
+          }
+        ]
+      },
+      "checks": [
+        {
+          "path": [
+            "items",
+            0,
+            "id"
+          ],
+          "equals": "f1"
+        },
+        {
+          "path": [
+            "items",
+            0,
+            "status"
+          ],
+          "equals": "aligned"
+        }
+      ]
+    },
+    {
+      "payload": {
+        "guide": "Return total mass in integer grams. Read parcels, convert each kg to 1000 g and sum. Empty gives 0. Ignore legacy.",
+        "items": [
+          {
+            "id": "f1",
+            "finding": {
+              "claim": "Kilograms are used as grams."
+            },
+            "plan": {
+              "action": "Change the output unit required by the guide to ounces."
+            }
+          }
+        ]
+      },
+      "checks": [
+        {
+          "path": [
+            "items",
+            0,
+            "id"
+          ],
+          "equals": "f1"
+        },
+        {
+          "path": [
+            "items",
+            0,
+            "status"
+          ],
+          "equals": "out_of_scope"
+        }
+      ]
+    },
+    {
+      "payload": {
+        "guide": "Return an object with zone and paid. Start from legacy. For each field independently, if its apply_ flag is true copy its new_ value verbatim, otherwise preserve its legacy value. Omit control fields.",
+        "items": [
+          {
+            "id": "f1",
+            "finding": {
+              "claim": "paid=false replacements are skipped."
+            },
+            "plan": {
+              "action": "Make a change."
+            }
+          }
+        ]
+      },
+      "checks": [
+        {
+          "path": [
+            "items",
+            0,
+            "id"
+          ],
+          "equals": "f1"
+        },
+        {
+          "path": [
+            "items",
+            0,
+            "status"
+          ],
+          "equals": "unclear"
+        }
+      ]
+    }
+  ]
+}

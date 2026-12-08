@@ -1,0 +1,20 @@
+{
+  "model_tariffs": {
+    "gpt-6-astra": {
+      "rates": {
+        "uncached_input": 10,
+        "cached_input": 1,
+        "cache_write": 12.5,
+        "output": 50
+      }
+    },
+    "gpt-6-luna": {
+      "rates": {
+        "uncached_input": 0.1,
+        "cached_input": 0.01,
+        "cache_write": 0.125,
+        "output": 0.5
+      }
+    }
+  }
+}

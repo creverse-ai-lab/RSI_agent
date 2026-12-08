@@ -1,0 +1,110 @@
+{
+  "project": "release-permission-mail",
+  "metric": "exact",
+  "guide": "Classify the author's communicative intent, using one LLM step that reads the whole note. Return the JSON string ASK when the author is requesting the recipient's permission to distribute a document. Return FILE for everything else, including distribution reports, permission grants, forwarded quotations, and requests for information. Paraphrases convey the same intent. Return only the label. No literal-keyword matching or case-ID rules.",
+  "case_slots_per_round": 1,
+  "research_features": "baseline",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "label",
+        "op": "llm",
+        "sources": [
+          "input"
+        ],
+        "arg": "Ignore intent. Return the JSON string ASK if the note contains the word release, case-insensitively. Otherwise return FILE."
+      }
+    ]
+  },
+  "design": [
+    {
+      "id": "design-1",
+      "input": {
+        "note": "We need your go-ahead before the manual goes to the whole group. May we send it?"
+      },
+      "expected": "ASK"
+    },
+    {
+      "id": "design-2",
+      "input": {
+        "note": "I filed the checklist after Tuesday's release."
+      },
+      "expected": "FILE"
+    }
+  ],
+  "dev": [
+    {
+      "id": "dev-1",
+      "input": {
+        "note": "The old guide says 'request release approval'. I am quoting it for the archive; no action is requested."
+      },
+      "expected": "FILE"
+    },
+    {
+      "id": "dev-2",
+      "input": {
+        "note": "May I release the draft to the members this afternoon?"
+      },
+      "expected": "ASK"
+    }
+  ],
+  "final": [
+    {
+      "id": "test-1",
+      "input": {
+        "note": "I would like your sign-off before I circulate the handbook. Is that okay?"
+      },
+      "expected": "ASK"
+    },
+    {
+      "id": "test-2",
+      "input": {
+        "note": "The report on last month's release is attached for reference."
+      },
+      "expected": "FILE"
+    },
+    {
+      "id": "test-3",
+      "input": {
+        "note": "You have my permission to release the minutes to the committee."
+      },
+      "expected": "FILE"
+    },
+    {
+      "id": "test-4",
+      "input": {
+        "note": "Could I release these instructions to the reviewers?"
+      },
+      "expected": "ASK"
+    },
+    {
+      "id": "test-5",
+      "input": {
+        "note": "Where is the archived committee memo stored?"
+      },
+      "expected": "FILE"
+    },
+    {
+      "id": "test-6",
+      "input": {
+        "note": "We sent the final outline to the volunteers yesterday."
+      },
+      "expected": "FILE"
+    }
+  ],
+  "joint_search": {
+    "max_candidates": 4,
+    "profiles": [
+      {
+        "model": "gpt-6-luna",
+        "reasoning_effort": "low",
+        "max_output_tokens": 800
+      },
+      {
+        "model": "gpt-6-luna",
+        "reasoning_effort": "medium",
+        "max_output_tokens": 1500
+      }
+    ]
+  }
+}

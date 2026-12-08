@@ -1,0 +1,220 @@
+"""Measure candidate RSI role profiles on paired, locally scored cases before a run."""
+import json
+import math
+
+from .model import BudgetExceeded, ROLES, call_parameters
+from .parameters import matches
+from .role_bench import builtin_cases, score_case
+from .search_policy import effort_tiers, search_policy
+
+
+BUILTIN_ROLES = ("R3", "R7", "R8")
+
+
+def _choices(raw, name):
+    if not isinstance(raw, list) or not raw or any(not isinstance(x, str) or not x.strip() for x in raw):
+        raise ValueError(f"rsi_model_search.{name} requires a nonempty list of names")
+    if len(set(raw)) != len(raw):
+        raise ValueError(f"Duplicate entry in rsi_model_search.{name}")
+    return list(raw)
+
+
+def _validate_cases(role, cases):
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"Supply calibration cases for {role}")
+    ids = set()
+    for i, case in enumerate(cases):
+        if not isinstance(case, dict) or set(case) - {"id", "payload", "checks"}:
+            raise ValueError(f"Invalid calibration case for {role}")
+        if not isinstance(case.get("payload"), dict) or not isinstance(case.get("checks"), list) or not case["checks"]:
+            raise ValueError(f"{role} cases require a payload and nonempty checks")
+        if "id" in case and (not isinstance(case["id"], str) or not case["id"].strip()):
+            raise ValueError(f"Invalid calibration case id for {role}")
+        case_id = case.get("id", f"{role}-{i + 1}")
+        if case_id in ids:
+            raise ValueError(f"Duplicate calibration case ID for {role}: {case_id}")
+        ids.add(case_id)
+        for check in case["checks"]:
+            if not isinstance(check, dict) or set(check) != {"path", "equals"}:
+                raise ValueError(f"Invalid expected check in {role}")
+            if not isinstance(check["path"], list) or any(
+                not (isinstance(key, str) or type(key) is int and key >= 0) for key in check["path"]
+            ):
+                raise ValueError(f"Invalid expected path in {role}")
+
+
+def validate_role_search(raw):
+    if isinstance(raw, list):
+        raw = {"models": raw}
+    keys = {"models", "reasoning_efforts", "max_output_tokens", "roles", "role_cases", "strategy", "repeats"}
+    if not isinstance(raw, dict) or raw.keys() - keys:
+        raise ValueError("Invalid rsi_model_search configuration")
+    models = _choices(raw.get("models"), "models")
+    strategy, repeats = search_policy(raw)
+    defaults = ["low", "medium", "high"] if strategy == "progressive" else ["low", "medium"]
+    efforts = _choices(raw.get("reasoning_efforts", defaults), "reasoning_efforts")
+    roles = _choices(raw.get("roles", list(BUILTIN_ROLES)), "roles")
+    if set(roles) - (ROLES - {"TASK"}):
+        raise ValueError("rsi_model_search roles must be known RSI optimizer roles")
+    cap = raw.get("max_output_tokens", 1500)
+    role_cases = raw.get("role_cases", {})
+    if not isinstance(role_cases, dict) or role_cases.keys() - set(roles):
+        raise ValueError("role_cases must map selected roles to their calibration cases")
+    for role in roles:
+        if role in role_cases:
+            _validate_cases(role, role_cases[role])
+        elif role not in BUILTIN_ROLES:
+            raise ValueError(f"No built-in cases for {role}; supply role_cases.{role}")
+    config = {"models": models, "reasoning_efforts": efforts, "max_output_tokens": cap,
+              "roles": roles, "role_cases": role_cases, "strategy": strategy, "repeats": repeats}
+    _profiles(config)  # Use the same parameter validation as an actual Azure role call.
+    return config
+
+
+def _profiles(config):
+    return [
+        call_parameters({"model": model, "reasoning_effort": effort,
+                         "max_output_tokens": config["max_output_tokens"]}, None)
+        for model in config["models"] for effort in config["reasoning_efforts"]
+    ]
+
+
+def _cases(config, role):
+    if role in config["role_cases"]:
+        return config["role_cases"][role]
+    return builtin_cases(role)
+
+
+def trial_count(config):
+    """Upper bound on logical trials; a missing deployment can short-circuit dispatch."""
+    return config["repeats"] * len(_profiles(config)) * sum(len(_cases(config, role)) for role in config["roles"])
+
+
+def _schedule(role, cases, profiles, repeats):
+    for rep in range(1, repeats + 1):
+        for case_no, case in enumerate(cases):
+            seq = (rep - 1) * len(cases) + case_no
+            # Rotate model order to distribute warm-cache advantages within an effort tier.
+            for offset in range(len(profiles)):
+                index = (seq + offset) % len(profiles)
+                p = profiles[index]
+                identity = [role, p["model"], p["reasoning_effort"], p["max_output_tokens"], case_no]
+                if rep > 1:
+                    identity.append(rep)
+                key = json.dumps(identity, separators=(",", ":"))
+                yield key, index, rep, case.get("id", f"{role}-{case_no + 1}"), case
+
+
+def _needed(schedule, profiles, completed, missing):
+    return sum(key not in completed and profiles[index]["model"] not in missing
+               for key, index, *_ in schedule)
+
+
+def minimum_trials(config, completed=None):
+    """Budget needed to complete the first effort tier for every role, including on resume."""
+    completed = completed or {}
+    missing = {o["parameters"]["model"] for o in completed.values() if o["status"] == "deployment_unavailable"}
+    first = effort_tiers(_profiles(config), config["strategy"])[0]
+    if not completed:
+        return len(first) * config["repeats"] * sum(len(_cases(config, role)) for role in config["roles"])
+    return sum(_needed(_schedule(role, _cases(config, role), first, config["repeats"]), first, completed, missing)
+               for role in config["roles"])
+
+
+async def _observe(role, profile, case, custom, call_one):
+    try:
+        response, price = await call_one(role, profile, case["payload"])
+    except BudgetExceeded:
+        raise
+    except (RuntimeError, ValueError, OSError) as err:
+        reason = str(err)
+        missing = "HTTP 404" in reason and "code=deploymentnotfound" in reason.lower()
+        return {"status": "deployment_unavailable" if missing else "call_error", "error": reason}
+
+    try:
+        correct = matches(response, case["checks"]) if custom else await score_case(role, case, response)
+    except BudgetExceeded:
+        raise
+    except (RuntimeError, ValueError, TypeError, KeyError, IndexError) as err:
+        return {"status": "score_error", "error": str(err), "cost_usd_upper": price, "response": response}
+    return {"status": "correct" if correct else "wrong", "cost_usd_upper": price, "response": response}
+
+
+def _summarize(profile, outcomes):
+    correct = sum(o["status"] == "correct" for o in outcomes)
+    graded = sum(o["status"] in ("correct", "wrong") for o in outcomes)
+    complete = graded == len(outcomes)
+    prices = [o.get("cost_usd_upper") for o in outcomes]
+    priced = complete and all(type(p) in (int, float) and math.isfinite(p) and p >= 0 for p in prices)
+    return {"parameters": profile, "samples": len(outcomes), "graded": graded, "correct": correct,
+            "accuracy": correct / len(outcomes) if complete else None, "complete": complete,
+            "mean_usd_upper": sum(prices) / len(prices) if priced else None, "outcomes": outcomes}
+
+
+def _choose(rows, incumbent):
+    qualified = [r for r in rows if r["complete"] and r["correct"] > 0]
+    if not qualified:
+        return None, {"basis": "no_qualified_profile", "quality_ties": []}
+    best = max(r["correct"] for r in qualified)
+    tied = [r for r in qualified if r["correct"] == best]
+    ties = [r["parameters"] for r in tied] if len(tied) > 1 else []
+    if len(tied) == 1:
+        return tied[0]["parameters"], {"basis": "quality", "quality_ties": ties}
+    if all(r["mean_usd_upper"] is not None for r in tied):
+        minimum = min(r["mean_usd_upper"] for r in tied)
+        tied = [r for r in tied if math.isclose(r["mean_usd_upper"], minimum, rel_tol=1e-12)]
+        if len(tied) == 1:
+            return tied[0]["parameters"], {"basis": "measured_cost", "quality_ties": ties}
+    if any(r["parameters"] == incumbent for r in tied):
+        return incumbent, {"basis": "incumbent", "quality_ties": ties}
+    return tied[0]["parameters"], {"basis": "declared_order", "quality_ties": ties}
+
+
+async def search_roles(config, incumbent, call_one, completed, save, *, max_new_trials=None):
+    """Finish the same repeated probes on a tier before deciding whether to escalate a role."""
+    profiles = _profiles(config)
+    tiers = effort_tiers(profiles, config["strategy"])
+    missing = {o["parameters"]["model"]: o["error"] for o in completed.values()
+               if o["status"] == "deployment_unavailable"}
+    trials = {role: [] for role in config["roles"]}
+    stops = {}
+    dispatched = 0
+    for tier in tiers:
+        for role, rows in trials.items():
+            if role in stops:
+                continue
+            schedule = list(_schedule(role, _cases(config, role), tier, config["repeats"]))
+            if max_new_trials is not None and _needed(schedule, tier, completed, missing) > max_new_trials - dispatched:
+                stops[role] = "insufficient_tier_budget"
+                continue
+            buckets = [[] for _ in tier]
+            for key, index, repeat, case_id, case in schedule:
+                profile = tier[index]
+                if key not in completed:
+                    if profile["model"] in missing:
+                        outcome = {"status": "skipped_unavailable", "error": missing[profile["model"]]}
+                    else:
+                        outcome = await _observe(role, profile, case, role in config["role_cases"], call_one)
+                        dispatched += 1
+                        if outcome["status"] == "deployment_unavailable":
+                            missing[profile["model"]] = outcome["error"]
+                    observation = {**outcome, "role": role, "parameters": profile,
+                                   "case_id": case_id, "repeat": repeat}
+                    save({**completed, key: observation})
+                    completed[key] = observation
+                buckets[index].append(completed[key])
+            tier_rows = [_summarize(profile, outcomes) for profile, outcomes in zip(tier, buckets)]
+            rows.extend(tier_rows)
+            if config["strategy"] == "progressive" and any(row["accuracy"] == 1 for row in tier_rows):
+                stops[role] = "confirmed_max_accuracy"
+
+    selections, winners = {}, {}
+    for role, rows in trials.items():
+        winner, decision = _choose(rows, incumbent.get(role))
+        tested = [row["parameters"] for row in rows]
+        selections[role] = {**decision, "stop_reason": stops.get(role, "profiles_exhausted"),
+                            "skipped_profiles": [p for p in profiles if p not in tested]}
+        if winner is not None:
+            winners[role] = winner
+    return {"strategy": config["strategy"], "repeats": config["repeats"],
+            "role_parameters": winners, "trials": trials, "selection": selections}

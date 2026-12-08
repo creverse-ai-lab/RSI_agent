@@ -5,7 +5,7 @@ from rsi.cases import evaluator_audit, explore, repair_record
 from rsi.model import BudgetExceeded
 from rsi.pipeline import PipelineExecutionError
 from rsi.rubric import audit
-from .test_workflow import RoleFixture
+from .test_workflow import RoleFixture, planning_reply
 
 
 class CaseRoutesTest(unittest.IsolatedAsyncioTestCase):
@@ -19,6 +19,8 @@ class CaseRoutesTest(unittest.IsolatedAsyncioTestCase):
     async def run_route(self, route, patch=None, run_pipeline=None, **details):
         roles = RoleFixture()
         async def call(role, payload):
+            if (reply := planning_reply(role, payload)) is not None:
+                return reply
             if role == "R6":
                 return {"expected_behavior": "trim", "risk": "lose internal spaces", "component_roles": {},
                         "new_component_role": "trim", "preserve": [], "route": route, "ids": ["i1"] if route == "change" else [],

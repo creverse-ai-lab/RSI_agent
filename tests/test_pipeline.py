@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from rsi.model import AzureModel, BudgetExceeded, RoleResult
-from rsi.workflow import comparison
+from rsi.workflow import comparison, evaluate
 from rsi.pipeline import PipelineExecutionError, execute, validate_pipeline
 
 
@@ -17,6 +17,21 @@ def step(name, op, sources, arg=""):
 
 
 class PipelineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_task_output_is_scored_and_metered_even_with_null_reference(self):
+        async def model(role, payload):
+            reply = {} if payload["sources"]["input"] == "bad" else {"output": None}
+            return RoleResult(reply, {"input_tokens": 7, "output_tokens": 2}, 1)
+
+        cases = [{"id": key, "input": key, "expected": None} for key in ("bad", "ok")]
+        plan = {"steps": [step("answer", "llm", ["input"], "return null")]}
+        runs = await evaluate(model, {"metric": "exact"}, plan, cases)
+        bad = runs["bad"]
+        self.assertEqual(bad["grade"]["violations"], ["execution_failed"])
+        self.assertIn("must contain output", bad["trace"][-1]["error"])
+        self.assertEqual(bad["usage"]["input_tokens"], 7)
+        metrics = comparison(runs, runs)["candidate_metrics"]
+        self.assertEqual((metrics["mean_score"], metrics["graded"], metrics["task_attempts"]), (0.5, 2, 2))
+
     async def test_tool_failure_preserves_partial_trace_and_model_errors_propagate(self):
         pipeline = {"steps": [step("clean", "strip", ["input"]),
                               step("missing", "select", ["clean"], "key")]}

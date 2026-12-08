@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock
 
-from rsi.cases import change_candidate, previous_patch_writer, prior_repairs, repair_record
+from rsi.cases import change_candidate, previous_patch_writer, prior_repairs, repair_record, review_repair
 from rsi.pipeline import execute
 
 
@@ -91,9 +91,11 @@ class InterventionTest(unittest.IsolatedAsyncioTestCase):
                     "side_effects": []}
 
         await change_candidate(call, {}, self.case, self.base, baseline, route, [first, self.item],
-                               result, AsyncMock(return_value={"output": "marked"}), [])
-        self.assertIsNone(result["candidate"])
-        result.update(repair_attempted=True, repair_outcome="attempted_no_candidate")
+                               result, AsyncMock(return_value={"output": "marked", "trace": []}), [])
+        self.assertEqual(result["candidate"]["steps"][0]["arg"], "i2")
+        self.assertEqual(result["verified_ids"], ["i2"])
+        self.assertEqual([step["outcome"] for step in result["repair_steps"]], ["verified", "rejected"])
+        result.update(repair_attempted=True, repair_outcome="candidate")
         log = repair_record(json.loads(json.dumps(result, sort_keys=True)))
         applied, withheld = log["changes"]
         self.assertEqual([applied["id"], withheld["id"]], route["ids"])
@@ -141,3 +143,143 @@ class InterventionTest(unittest.IsolatedAsyncioTestCase):
         plan["steps"][2] = {**steps[2], "sources": ["a", "z"]}
         with self.assertRaisesRegex(ValueError, "Frozen trace"):
             await execute(None, plan, inputs, reuse_prefix=saved)
+
+    async def test_unchanged_output_cannot_verify_a_new_formatting_patch(self):
+        self.item["need"] = "format"
+        row, payloads = await self.exercise(self.output)
+        self.assertTrue(payloads["R8"])
+        self.assertIsNone(row["candidate"])
+        self.assertEqual(row["repair_steps"][0]["outcome"], "rejected")
+        self.assertIn("identical output", row["reason"])
+
+    async def test_unchanged_output_already_covered_by_audited_parent(self):
+        first = {**self.item, "id": "i1", "need": "format"}
+        second = {**first, "id": "i2"}
+        route = {"ids": ["i1", "i2"], "hypothesis": "format", "falsifier": "unmarked",
+                 "component_roles": {"draft": "format"}, "preserve": []}
+        result = {"items": [first, second], "experiment": route, "candidate": None}
+        async def call(role, payload):
+            if role == "R7":
+                step = payload["pipeline"]["steps"][0]
+                return {"edits": [{"index": 0, "before": step, "after": {**step, "arg": payload["authorized_item"]["id"]}}],
+                        "check": "check marks", "reason": "apply marking"}
+            self.assertEqual(role, "R8")
+            return {"items": [{"id": key, "status": "reflected", "reason": "Both marks are visible."}
+                              for key in ("i1", "i2")], "side_effects": []}
+        await change_candidate(call, {}, self.case, self.base, {"trace": [], "output": "missing marks"},
+                               route, [first, second], result, AsyncMock(return_value={"output": "both marks", "trace": []}), [])
+        self.assertEqual(result["verified_ids"], ["i1"])
+        self.assertEqual(result["covered_ids"], ["i2"])
+        self.assertEqual(result["candidate"]["steps"][0]["arg"], "i1")
+        self.assertEqual(result["repair_steps"][1]["outcome"], "covered")
+        self.assertEqual(result["repair_steps"][1]["covered_by"], "i1")
+
+    async def test_later_protections_freeze_values_from_the_verified_parent(self):
+        items = [{**self.item, "id": key} for key in ("i1", "i2", "i3")]
+        plan = {"ids": ["i1", "i2", "i3"], "hypothesis": "repair each field", "falsifier": "fields regress",
+                "component_roles": {"draft": "produce fields"}, "preserve": []}
+        routes = {key: {**plan, "ids": [key]} for key in plan["ids"]}
+        routes["i1"]["preserve"] = [{"path": ["record"], "reason": "preserve the record id"}]
+        routes["i2"]["preserve"] = [{"path": ["fixed"], "reason": "retain the corrected value"},
+                                    {"path": ["added"], "reason": "preserve the newly created field"}]
+        original = {"record": "R", "fixed": "wrong"}
+        fixed = {"record": "R", "fixed": "right", "added": None}
+        improved = {**fixed, "second": True}
+        outputs = {"i1": fixed, "i2": improved, "i3": {**improved, "record": "changed", "fixed": "wrong"}}
+        result = {"items": items, "experiment": plan, "candidate": None}
+
+        async def call(role, payload):
+            if role == "R7":
+                before = payload["pipeline"]["steps"][0]
+                key = payload["authorized_item"]["id"]
+                return {"edits": [{"index": 0, "before": before, "after": {**before, "arg": key}}],
+                        "check": "inspect fields", "reason": "update one field"}
+            self.assertEqual(role, "R8")
+            return {"items": [{"id": i["id"], "status": "reflected", "reason": "checked fields"}
+                              for i in items], "side_effects": []}
+
+        async def execute_case(pipeline, _):
+            return {"output": outputs[pipeline["steps"][0]["arg"]], "trace": []}
+
+        await change_candidate(call, {}, self.case, self.base, {"output": original, "trace": []}, plan, items,
+                               result, execute_case, [], item_routes=routes)
+        self.assertEqual(result["verified_ids"], ["i1", "i2"])
+        self.assertEqual([s["outcome"] for s in result["repair_steps"]], ["verified", "verified", "rejected"])
+        rules = result["intervention"]["preserve"]
+        self.assertEqual([r["frozen_value"] for r in rules], ["R", "right", None])
+        self.assertNotIn("frozen_value", routes["i2"]["preserve"][0])
+        failed = result["repair_steps"][2]["audit"]["preservation_checks"]
+        self.assertEqual([r["path"] for r in failed if not r["passed"]], [["record"], ["fixed"]])
+
+        # The composition gate is called with the original case and a deserialized contract.
+        saved = json.loads(json.dumps(result))
+        for probe, expected in [(improved, True), (original, False), ({**improved, "added": False}, False)]:
+            audit = await review_repair(call, {}, self.case, self.base, result["candidate"], original, probe, saved)
+            self.assertEqual(audit["passed"], expected)
+
+    async def test_shipment_field_unlocks_only_for_its_reviewed_owner_on_adoption(self):
+        original = {"quantity": 2, "state": "raw", "lot": "A"}
+        quantity_fixed = {**original, "quantity": 1}
+        both_fixed = {**quantity_fixed, "state": "packed"}
+        for paths, reject_owner, owner_verified in [
+                ([["state"]], False, True), ([["state"]], True, False), ([["lot"]], False, False)]:
+            with self.subTest(paths=paths, reject_owner=reject_owner):
+                items = [{**self.item, "id": key, "plan_review": {"status": "aligned"},
+                          "repair_plan": {"output_paths": paths if key == "i2" else [["quantity"]]}}
+                         for key in ("i1", "i2", "i3")]
+                rules = [{"path": ["state"], "until_item": "i2", "reason": "Hold while correcting quantity"},
+                         {"path": ["lot"], "reason": "The lot must always be preserved"}]
+                shared = {"route": "change", "ids": ["i1", "i2"], "hypothesis": "Correct shipment",
+                          "falsifier": "Wrong quantity or state", "component_roles": {"draft": "Format shipment"},
+                          "preserve": rules}
+                routes = {"i1": shared, "i2": shared, "i3": {**shared, "preserve": []}}
+                result = {"items": items, "experiment": shared, "candidate": None}
+                calls = []
+
+                async def call(role, payload):
+                    calls.append((role, payload))
+                    if role == "R7":
+                        before = payload["pipeline"]["steps"][0]
+                        key = payload["authorized_item"]["id"]
+                        return {"edits": [{"index": 0, "before": before, "after": {**before, "arg": key}}],
+                                "check": "Check shipment fields", "reason": "Apply delta to verified parent"}
+                    self.assertEqual(role, "R8")
+                    return {"items": [{"id": i["id"], "status": "reflected", "reason": "Checked every field"}
+                                      for i in items], "side_effects": []}
+
+                async def verify_step(item, trial):
+                    if reject_owner and item["id"] == "i2":
+                        trial.update(candidate=None, reason="Independent diagnostic rejected the owner")
+
+                async def run(pipeline, _):
+                    # The third item tries to modify a lasting invariant, and on rollback also the locked state.
+                    key = pipeline["steps"][0]["arg"]
+                    output = {"i1": quantity_fixed, "i2": both_fixed, "i3": {**both_fixed, "lot": "X"}}[key]
+                    return {"output": output, "trace": []}
+
+                await change_candidate(call, {}, self.case, self.base, {"output": original, "trace": []}, shared,
+                                       items, result, run, [], item_routes=routes, verify_step=verify_step)
+                expected = ["i1", "i2"] if owner_verified else ["i1"]
+                self.assertEqual(result["verified_ids"], expected)
+                self.assertEqual(result["probe"]["output"], both_fixed if owner_verified else quantity_fixed)
+                self.assertEqual(rules[0]["until_item"], "i2")
+                checks = result["repair_steps"][2]["audit"]["preservation_checks"]
+                failed = {tuple(c["path"]) for c in checks if not c["passed"]}
+                self.assertEqual(failed, {("lot",)} if owner_verified else {("lot",), ("state",)})
+                # Composition replays only the committed, independently verified contract.
+                saved = json.loads(json.dumps(result))
+                replay = await review_repair(call, {}, self.case, self.base, result["candidate"], original, both_fixed, saved)
+                self.assertEqual(replay["passed"], owner_verified)
+                if paths == [["state"]]:
+                    second_payload = next(q for r, q in calls if r == "R7" and q["authorized_item"]["id"] == "i2")
+                    self.assertTrue(all(rule["path"] != ["state"] for rule in second_payload["intervention"]["preserve"]))
+
+    async def test_legacy_preservation_rules_compare_with_original_output(self):
+        row, _ = await self.exercise({"text": "Ann saw (d)<u>her</u> car", "answer": 2})
+        for rule in row["intervention"]["preserve"]:
+            del rule["frozen_value"]
+        judge = AsyncMock(return_value={"items": [{"id": "i1", "status": "reflected", "reason": "underlined"}],
+                                        "side_effects": []})
+        audit = await review_repair(judge, {}, self.case, self.base, row["candidate"], self.output,
+                                    {**self.output, "answer": 3}, row)
+        self.assertFalse(audit["passed"])

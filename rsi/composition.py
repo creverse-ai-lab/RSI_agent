@@ -1,7 +1,9 @@
 """Compose observed repairs across rounds; only replay edits that passed their local audit."""
 from copy import deepcopy
 
+from .cases import verify_diagnostic_candidate
 from .pipeline import validate_pipeline
+from .reliability import same_output
 
 
 def merge_repairs(current, sources):
@@ -125,8 +127,25 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
             run = runs[case_id]
             if "error" in run or "execution_error" in run:
                 raise ValueError(f"Composition failed on source case {case_id}")
-            audits[source_id] = await review_repair(call, cp["spec"], cases[case_id], source["parent"], plan,
-                                                    source["before_output"], run["output"], source["case"])
+            row = source["case"]
+            audit = await review_repair(call, cp["spec"], cases[case_id], source["parent"], plan,
+                                        source["before_output"], run["output"], row)
+            audits[source_id] = audit
+            guards = row.get("diagnostic_guards")
+            if guards is None:
+                guards = [{"config": row["diagnostic_config"]}] if row.get("candidate_diagnostic") else []
+            probe = row.get("probe", {})
+            if audit["passed"] and guards and ("output" not in probe or not same_output(run["output"], probe["output"])):
+                for guard in guards:
+                    check = {"candidate": plan, "probe": run}
+                    await verify_diagnostic_candidate(call, guard["config"], cases[case_id],
+                                                      {"output": source["before_output"]}, check)
+                    evidence = {k: check[k] for k in ("intervention_check", "candidate_diagnostic") if k in check}
+                    audit.setdefault("diagnostics", []).append({"item_id": guard.get("item_id"),
+                                                               "id": guard["config"]["id"], **evidence})
+                    if check["candidate"] is None:
+                        audit.update(passed=False, reason=check["reason"])
+                        break
         if not all(a["passed"] for a in audits.values()):
             return report, {}
         arm = {"pipeline": plan, "runs": runs, "comparison": comparison(cp["runs"], runs)}

@@ -11,10 +11,14 @@ from langsmith import tracing_context
 from .cases import repair_record
 from .frozen_pool import compare_frozen_pool, validate_frozen_pool
 from .model import AzureModel, MODEL, PROMPT_DIR
+from .optimization_layers import layer_budget, layer_enabled, resolve_layers, validate_role_changes
 from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
+from .parameters import calibrate, read_profiles
+from .role_search import minimum_trials, search_roles, validate_role_search
 from .pipeline import execute
 from .store import Store
+from .usage import price_rates
 from .workflow import build_graph, checkpoint_pool, digest, validate_manifest
 
 
@@ -25,6 +29,15 @@ def load(path):
 def review(record, full=False, fact_labels=None):
     cp = record["checkpoint"]
     summary = {key: record[key] for key in ("id", "project", "version", "status")}
+    manifest = record.get("manifest", {})
+    if "optimization_layers" in manifest:
+        summary["optimization_layers"] = {name: layer_enabled(manifest, name)
+                                          for name in ("cognify", "optimas")}
+    parameters = cp.get("effective_role_parameters", record.get("config", {}).get("role_parameters"))
+    if parameters:
+        summary["role_parameters"] = parameters
+    if "rsi_model_search" in cp and not full:
+        summary["rsi_model_search"] = cp["rsi_model_search"]
     if full:
         return {**summary, "checkpoint": cp}
     final = cp.get("final", {})
@@ -49,15 +62,37 @@ def review(record, full=False, fact_labels=None):
                                                    for k in ("status", "reason", "incomplete")
                                                    if k in case["candidate_diagnostic"]}
                 row["diagnostic_decision"] = case.get("diagnostic_decision")
-            if case["route"] == "change":
-                row["repair_log"] = repair_record(case)
+            plans = [{"id": item["id"], **{k: item[k] for k in ("repair_plan", "plan_review") if k in item}}
+                     for item in case.get("items", []) if "repair_plan" in item or "plan_review" in item]
+            if plans:
+                row["repair_plans"] = plans
+            if case["route"] == "change" or case.get("items"):
+                log = repair_record(case)
+                # Historical runs have no per-item sequence. Show recorded attempts in changes
+                # and leave any other finding visible with the reason it was held.
+                accounted = {s["id"] for s in case.get("repair_steps", [])}
+                accounted.update(entry["id"] for entry in log["changes"] if entry.get("repair_attempted"))
+                selected = case.get("experiment", {}).get("ids", [])
+                unattempted = [
+                    {"id": item["id"], "claim": item.get("claim"),
+                     "reason": (case.get("reason") if item["id"] in selected else item.get("reason")) or item.get("reason"),
+                     "validity": item.get("validity", {}).get("status"),
+                     "feasibility": item.get("feasibility", {}).get("status")}
+                    for item in case.get("items", [])
+                    if item["id"] not in accounted and not item.get("repair_attempted")
+                ]
+                if unattempted:
+                    log["unattempted_items"] = unattempted
+                row["repair_log"] = log
             cases.append(row)
         checks = {candidate: {key: {"status": result["status"], "reason": result.get("reason")}
                               for key, result in results.items()}
                   for candidate, results in r.get("evaluator_checks", {}).items()}
         composition = r.get("composition") or {}
         labels = (fact_labels or {}).get(str(r["round"]))
-        rows.append({"round": r["round"], "cases": cases, "research_metrics": round_research_metrics(r, fact_labels=labels),
+        rows.append({"round": r["round"], "cases": cases,
+            **({"joint_search": r["joint_search"]} if "joint_search" in r else {}),
+            "research_metrics": round_research_metrics(r, fact_labels=labels),
             "evaluator_checks": checks,
             "held_scopes": r.get("held_scopes", []),
             "composition": {k: composition[k] for k in ("status", "action", "reason", "sources", "pipeline_id")
@@ -81,7 +116,8 @@ def review(record, full=False, fact_labels=None):
 def optimizer_version():
     files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / f for f in
               ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "model.py",
-               "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py"))]
+               "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
+               "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py"))]
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({p.name: p.read_text() for p in files})
 
@@ -154,29 +190,121 @@ async def check_pool(args):
         raise ValueError("Exact pool cases need an expected output")
     if args.max_calls < 1:
         raise ValueError("max-calls must be positive")
-    model = AzureModel(env_file=args.env_file, max_calls=args.max_calls) if spec["metric"] == "semantic" else None
+    deployment = getattr(args, "model", MODEL)
+    settings, _ = read_profiles([load(path) for path in getattr(args, "parameters", [])], deployment)
+    model = AzureModel(env_file=args.env_file, max_calls=args.max_calls, model=deployment,
+                       role_parameters=settings) if spec["metric"] == "semantic" else None
     with tracing_context(enabled=False):
         report = await compare_frozen_pool(model, spec, pool)
     return {**report, "requests": model.stats["attempts"] if model else 0}
 
 
+async def configure_run_roles(model, manifest, store, record, config):
+    cp = record["checkpoint"]
+    if "effective_role_parameters" in cp:
+        model.role_parameters.update(cp["effective_role_parameters"])
+        return cp
+    run_id = record["id"]
+    incumbent = {role: model.role_parameters.get(role, model.default_parameters) for role in config["roles"]}
+    progress = cp.get("role_search_observations", {})
+    report = cp.get("rsi_model_search")
+    if report is None:
+        reserved = layer_budget(manifest) + 2  # Keep Optimas validation and R1/R2 setup funded.
+        minimum = minimum_trials(config, progress) + reserved
+        if model.remaining < minimum:
+            raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
+        cp = {**cp, "phase": "rsi_model_search"}
+        store.save(run_id, cp)
+
+        def save_progress(observations):
+            store.save(run_id, {**cp, "role_search_observations": observations})
+
+        report = await search_roles(config, incumbent, model.measure_role_profile, progress, save_progress,
+                                    max_new_trials=model.remaining - reserved)
+        cp = {k: v for k, v in cp.items() if k != "role_search_observations"}
+        cp["rsi_model_search"] = report
+        store.save(run_id, cp)
+    if set(config["roles"]) == set(report["role_parameters"]) and layer_enabled(manifest, "optimas"):
+        cp = {**cp, "phase": "role_validation"}
+        store.save(run_id, cp)
+
+        def save_validation(state):
+            store.save(run_id, {**cp, "role_validation": state})
+
+        report = await validate_role_changes(manifest, report, incumbent, model, save_validation,
+                                             cp.get("role_validation", {}))
+        cp.pop("role_validation", None)
+        cp["rsi_model_search"] = report
+    missing = [role for role in config["roles"] if role not in report["role_parameters"]]
+    if missing:
+        reason = "No eligible measured RSI model profile for " + ", ".join(missing)
+        cp.update(phase="rsi_model_search", release_blocked=True,
+                  final={"status": "role_search_failed", "release_reasons": [reason]})
+        store.fail_role_search(run_id, cp)
+        return cp
+    model.role_parameters.update(report["role_parameters"])
+    cp.update(phase="specify", effective_role_parameters=dict(model.role_parameters))
+    store.save(run_id, cp)
+    return cp
+
+
 async def run(args, store):
-    manifest = load(args.manifest)
+    manifest = resolve_layers(load(args.manifest))
     validate_manifest(manifest)
-    cfg = {"model": MODEL, "rounds": args.rounds, "max_calls": args.max_calls,
+    deployment = getattr(args, "model", MODEL)
+    rates = price_rates(getattr(args, "usd_per_million", None), getattr(args, "cache_write_usd_per_million", None))
+    long_prices = getattr(args, "long_usd_per_million", None)
+    threshold = getattr(args, "long_context_above", None)
+    if threshold is not None and (threshold <= 0 or not rates):
+        raise ValueError("--long-context-above requires a positive input-token limit and short-context rates")
+    if long_prices is not None:
+        if threshold is None:
+            raise ValueError("--long-usd-per-million requires --long-context-above and short-context rates")
+        rates["long_context"] = price_rates(long_prices[:3], long_prices[3])
+    if deployment.startswith("gpt-6-astra") and rates and "cache_write" not in rates:
+        raise ValueError("Astra pricing requires --cache-write-usd-per-million")
+    cfg = {"model": deployment, "rounds": args.rounds, "max_calls": args.max_calls,
            "concurrency": args.concurrency, "optimizer_version": optimizer_version()}
+    if rates is not None:
+        cfg["usd_per_million_tokens"] = rates
+    if threshold is not None:
+        cfg["long_context_above_input_tokens"] = threshold
+    settings, tariffs = read_profiles([load(path) for path in getattr(args, "parameters", [])], deployment)
+    if deployment in tariffs and rates is not None and tariffs[deployment] != {
+            "rates": rates, "long_context_above_input_tokens": threshold}:
+        raise ValueError("Conflicting profile and CLI tariff for the same deployment")
+    if settings:
+        cfg["role_parameters"] = settings
+    if tariffs:
+        cfg["model_tariffs"] = tariffs
+    role_search = None
+    if "rsi_model_search" in manifest:
+        role_search = validate_role_search(manifest["rsi_model_search"])
+        minimum = minimum_trials(role_search) + layer_budget(manifest) + 2
+        if args.max_calls < minimum:
+            raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
     record = store.begin(manifest["project"], manifest, cfg)
     if record["status"] == "running":
         run_id = record["id"]
         print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
         left = args.max_calls - store.attempts(run_id)
-        model = AzureModel(env_file=args.env_file, concurrency=args.concurrency, max_calls=max(0, left),
-                           on_attempt=lambda role: store.reserve_attempt(run_id, role, args.max_calls))
-        graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds)
+        runtime_tariffs = dict(tariffs)
+        if rates is not None:
+            runtime_tariffs[deployment] = {"rates": rates, "long_context_above_input_tokens": threshold}
+        model = AzureModel(env_file=args.env_file, model=deployment, concurrency=args.concurrency, max_calls=max(0, left),
+                           model_tariffs=runtime_tariffs,
+                           on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
+                           on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts),
+                           role_parameters=settings)
         with tracing_context(enabled=False):
-            await graph.ainvoke({"checkpoint": record["checkpoint"]})
+            cp = record["checkpoint"]
+            if role_search is not None:
+                cp = await configure_run_roles(model, manifest, store, record, role_search)
+            if cp.get("phase") != "rsi_model_search":
+                graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds)
+                await graph.ainvoke({"checkpoint": cp})
         record = store.get(run_id)
-    return {**review(record), "requests": store.attempts(record["id"]),
+    return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
             "requests_by_role": store.requests_by_role(record["id"])}
 
 
@@ -190,12 +318,28 @@ def main():
     run_cmd.add_argument("--max-calls", type=int, default=300)
     run_cmd.add_argument("--concurrency", type=int, default=4)
     run_cmd.add_argument("--env-file", type=Path)
+    run_cmd.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
+    run_cmd.add_argument("--parameters", action="append", type=Path, default=[],
+                         help="배포별 단가, 역할별 모델 설정 또는 calibrate-parameters 결과 JSON")
+    tune = sub.add_parser("calibrate-parameters", help="같은 개발 예제에서 품질 기준을 충족하는 최저 추정비용 설정 선택")
+    tune.add_argument("file", type=Path)
+    tune.add_argument("--env-file", type=Path)
+    tune.add_argument("--max-calls", type=int, default=60)
+    run_cmd.add_argument("--usd-per-million", nargs=3, metavar=("INPUT", "CACHED", "OUTPUT"),
+                         help="이 배포에 적용되는 100만 토큰당 USD 단가 (일반 입력, 캐시 입력, 출력)")
+    run_cmd.add_argument("--long-context-above", type=int, metavar="TOKENS",
+                         help="한 요청의 입력 토큰이 이 수를 초과하면 장문 단가 적용")
+    run_cmd.add_argument("--long-usd-per-million", nargs=4, metavar=("INPUT", "CACHED", "OUTPUT", "WRITE"),
+                         help="장문 요청의 일반 입력, 캐시 입력, 출력, 캐시 쓰기 단가")
+    run_cmd.add_argument("--cache-write-usd-per-million", help="기본 캐시 쓰기의 100만 토큰당 USD 단가")
     pool_export = sub.add_parser("pool-export", help="동결한 개발 출력과 평가 명세를 JSON으로 내보내기")
     pool_export.add_argument("run_id")
     pool_export.add_argument("--synthetic", action="store_true", help="합성 대조쌍만 독립 검수용으로 내보내기")
     pool_check = sub.add_parser("pool-check", help="저장된 후보를 기존·현재 평가기로 독립 채점해 비교")
     pool_check.add_argument("file", type=Path)
     pool_check.add_argument("--env-file", type=Path)
+    pool_check.add_argument("--model", default=MODEL)
+    pool_check.add_argument("--parameters", action="append", type=Path, default=[])
     pool_check.add_argument("--max-calls", type=int, default=300)
     pool_check.add_argument("--case-id", help="지정한 개발 사례만 비교")
     show = sub.add_parser("review")
@@ -212,15 +356,22 @@ def main():
     invoke.add_argument("project")
     invoke.add_argument("input_json", type=Path)
     invoke.add_argument("--env-file", type=Path)
+    invoke.add_argument("--model", default=None, help="기본값은 승인된 실행의 Azure 배포")
     args = parser.parse_args()
     try:
+        if args.command == "calibrate-parameters":
+            data = asyncio.run(calibrate(load(args.file), env_file=args.env_file, max_calls=args.max_calls))
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            if not data["role_parameters"]:
+                parser.exit(2, "품질·비용 기준을 충족한 설정이 없습니다.\n")
+            return
         if args.command == "pool-check":
             data = asyncio.run(check_pool(args))
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
         if args.command != "run" and not args.db.expanduser().is_file():
             raise ValueError(f"Run database not found: {args.db}")
-        with Store(args.db) as store:
+        with Store(args.db, read_only=args.command not in {"run", "decide"}) as store:
             if args.command == "run":
                 if min(args.max_calls, args.concurrency) < 1:
                     raise ValueError("max-calls and concurrency must be positive")
@@ -230,22 +381,33 @@ def main():
             elif args.command == "review":
                 record = store.get(args.run_id)
                 labels = read_fact_labels(args.fact_labels, record) if args.fact_labels else None
-                data = {**review(record, args.full, labels), "requests": store.attempts(args.run_id),
+                data = {**review(record, args.full, labels), "usage": store.usage_report(record), "requests": store.attempts(args.run_id),
                         "requests_by_role": store.requests_by_role(args.run_id)}
             elif args.command == "decide":
                 data = review(store.decide(args.run_id, args.decision))
             else:
-                plan = store.approved(args.project)
-                if plan is None:
+                version = store.approved_version(args.project)
+                if version is None:
                     raise ValueError("이 프로젝트에 사람이 승인한 버전이 없습니다.")
+                plan = version["pipeline"]
                 if args.command == "export":
                     data = plan
                 else:
-                    async def task(role, payload):
-                        return await model(role, payload)
-                    model = AzureModel(env_file=args.env_file) if any(s["op"] == "llm" for s in plan["steps"]) else None
-                    data = asyncio.run(execute(task, plan, load(args.input_json)))
+                    model = None
+                    if any(s["op"] == "llm" for s in plan["steps"]):
+                        parameters = dict(version.get("role_parameters", {}))
+                        if args.model and "TASK" in parameters:
+                            parameters["TASK"] = {**parameters["TASK"], "model": args.model}
+                        if args.model:
+                            plan = {"steps": [
+                                {**step, "parameters": {**step["parameters"], "model": args.model}}
+                                if "parameters" in step else step for step in plan["steps"]]}
+                        model = AzureModel(env_file=args.env_file, model=args.model or version["model"] or MODEL,
+                                           role_parameters=parameters)
+                    data = asyncio.run(execute(model, plan, load(args.input_json)))
         print(json.dumps(data, ensure_ascii=False, indent=2))
+        if args.command == "run" and data["status"] == "search_failed":
+            parser.exit(2, "RSI role model search failed; see rsi_model_search and release_reasons.\n")
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         parser.exit(1, f"RSI: {exc}\n")
 

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="rsi-token" content="{{token}}">
+<title>RSI 결과</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="viz-root">
+<main>
+  <header class="top">
+    <a href="/" class="sub">← 실행 화면</a>
+    <h1 id="title">결과</h1><span id="status"></span><span class="spacer"></span>
+    <span id="decide" class="hidden">
+      <button data-decision="approve" class="primary">승인</button>
+      <button data-decision="hold">보류</button>
+      <button data-decision="reject">반려</button>
+    </span>
+  </header>
+  <p id="decide-error" class="error" role="alert"></p>
+  <div id="notices"></div>
+  <div id="content"></div>
+</main>
+<div id="tooltip" class="tooltip hidden" role="status"></div>
+<script src="/static/common.js"></script>
+<script src="/static/dashboard.js"></script>
+</body>
+</html>

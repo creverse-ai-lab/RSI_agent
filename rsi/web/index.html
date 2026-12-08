@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="rsi-token" content="{{token}}">
+<title>RSI 실행</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="viz-root">
+<main>
+  <header class="top"><h1>RSI 파이프라인 수정 실행</h1><span class="sub">로컬 실행 · 1/2 입력과 실행</span></header>
+
+  <section class="card">
+    <div class="head"><h2>프로젝트 입력</h2><span class="spacer"></span>
+      <label for="example" class="inline">예시 불러오기</label>
+      <select id="example" class="auto"><option value="">선택</option></select></div>
+    <p class="sub">수정할 파이프라인과 평가 자료를 JSON으로 넣습니다. <code>guide</code>(요구 사항), <code>metric</code>(exact 또는 semantic), <code>pipeline</code>(현재 단계들), <code>design</code>·<code>dev</code>·<code>final</code>(설계·개발·최종 확인 사례)이 들어갑니다.</p>
+    <textarea id="manifest" spellcheck="false" aria-label="프로젝트 입력 JSON"></textarea>
+    <div class="grid fields">
+      <div><label for="rounds">회차 수</label><select id="rounds"><option>1</option><option selected>2</option><option>3</option></select></div>
+      <div><label for="max_calls">요청 한도</label><input id="max_calls" type="number" min="1" max="2000" value="100"></div>
+      <div><label for="model">모델 배포 이름</label><input id="model" type="text"></div>
+      <div><label for="prompt_form">프롬프트 형태</label><select id="prompt_form"><option value="free">자유롭게 수정</option><option value="preserve">기존 형태 유지</option></select></div>
+    </div>
+    <button id="start" class="primary">실행</button>
+    <span id="form-error" class="error" role="alert"></span>
+  </section>
+
+  <section id="job" class="card hidden" aria-live="polite">
+    <div class="head"><h2>실행 상태</h2><span id="job-state" class="chip"><span class="dot"></span><span></span></span></div>
+    <div class="progress" aria-hidden="true"><div id="job-bar"></div></div>
+    <p id="job-text" class="sub gap"></p>
+    <p id="job-error" class="error"></p>
+    <a id="job-link" class="hidden"><button class="primary">결과 대시보드 열기</button></a>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>지난 실행</h2></div>
+    <div class="scroll"><table id="runs"><thead><tr>
+      <th>프로젝트</th><th class="num">버전</th><th>상태</th><th class="num">최초 점수</th><th class="num">최종 점수</th><th>시작</th><th></th>
+    </tr></thead><tbody></tbody></table></div>
+    <p id="runs-empty" class="muted hidden">아직 실행 기록이 없습니다.</p>
+  </section>
+</main>
+<script src="/static/common.js"></script>
+<script src="/static/runner.js"></script>
+</body>
+</html>

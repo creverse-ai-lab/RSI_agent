@@ -93,6 +93,12 @@ class Store:
                 PRIMARY KEY(run_id, round, position)
             );
         """)
+        if not {"started_at", "finished_at"} <= self._run_columns():
+            with self._write():
+                # Wall-clock bounds of a run, for reports. Older rows keep NULL.
+                for column in ("started_at", "finished_at"):
+                    if column not in self._run_columns():
+                        self.db.execute(f"ALTER TABLE runs ADD COLUMN {column} TEXT")
         if not {"reasoning_tokens", "parameters"} <= self._usage_columns():
             with self._write():
                 # Another process can open and migrate the same database concurrently.
@@ -100,6 +106,9 @@ class Store:
                     self.db.execute("ALTER TABLE request_usage ADD COLUMN reasoning_tokens INTEGER")
                 if "parameters" not in self._usage_columns():
                     self.db.execute("ALTER TABLE request_usage ADD COLUMN parameters TEXT")
+
+    def _run_columns(self):
+        return {row["name"] for row in self.db.execute("PRAGMA table_info(runs)")}
 
     def _usage_columns(self):
         return {row["name"] for row in self.db.execute("PRAGMA table_info(request_usage)")}
@@ -156,8 +165,8 @@ class Store:
             baseline = self.approved(project)
             self.db.execute("""
                 INSERT INTO runs(id, project, version, manifest_hash, config_hash,
-                                 manifest, config, baseline, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running')
+                                 manifest, config, baseline, status, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
             """, (run_id, project, version, manifest_hash, config_hash, manifest_json,
                   config_json, None if baseline is None else _encode(baseline)))
             self.db.execute("UPDATE projects SET current_run = ? WHERE name = ?", (run_id, project))
@@ -340,11 +349,26 @@ class Store:
         if not isinstance(checkpoint.get("pipeline"), dict):
             raise ValueError("Review requires a pipeline in the checkpoint")
         self._checkpoint(run_id, checkpoint, "pending")
+        self._finished(run_id)
         self._release(run_id)
 
     def fail_role_search(self, run_id: str, checkpoint: dict):
         self._checkpoint(run_id, checkpoint, "search_failed")
+        self._finished(run_id)
         self._release(run_id)
+
+    def _finished(self, run_id: str):
+        with self._write():
+            self.db.execute("UPDATE runs SET finished_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?", (run_id,))
+
+    def runs(self, limit: int = 50) -> list:
+        """Newest runs first, without their checkpoints: the index a report or dashboard starts from."""
+        columns = "id, project, version, status" + (", started_at, finished_at" if "started_at" in self._run_columns() else "")
+        return [dict(row) for row in self.db.execute(f"SELECT {columns} FROM runs ORDER BY rowid DESC LIMIT ?", (limit,))]
+
+    def decisions(self, run_id: str) -> list:
+        return [dict(row) for row in self.db.execute(
+            "SELECT decision, decided_at FROM decisions WHERE run_id = ? ORDER BY rowid", (run_id,))]
 
     def decide(self, run_id: str, decision: str) -> dict:
         statuses = {"approve": "approved", "hold": "held", "reject": "rejected"}

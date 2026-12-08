@@ -138,6 +138,7 @@ class RubricGraphTest(unittest.IsolatedAsyncioTestCase):
                 runs["already-clean"] = {"error": "TASK returned no output"}
             return runs
 
+        self.m["few_shot"] = False  # Keep the failed repair as the round's only candidate.
         with patch("rsi.workflow.evaluate", candidate_error):
             cp = (await self.graph_run(RubricFixture()))["checkpoint"]
         self.assertEqual(cp["spec"]["rubric_version"], 2)

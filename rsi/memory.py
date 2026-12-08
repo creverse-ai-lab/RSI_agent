@@ -1,0 +1,151 @@
+"""Experience carried between runs. Off unless the project asks for it.
+
+The optimizer repairs one pipeline per run and needs nothing from other runs to do so. With
+`memory: true` a run also reads what earlier runs of the same project tried; `{"scope": "all"}` extends
+that to every project in the database. Each lesson records the kind of problem, the mechanism that was changed and why, what was predicted,
+and what was measured: the local audit and the cross-case comparison. It never stores case inputs,
+outputs or reference answers. A later run reads lessons from other runs as a prior on which mechanism
+to try; the current case's own verification still decides what may be edited.
+"""
+TEXT_LIMIT = 300
+RECALL_WINDOW = 200
+
+
+def memory_config(manifest):
+    """Absent or false: neither read nor write lessons. `scope` is "project" (default) or "all"."""
+    raw = manifest.get("memory", False)
+    if raw is False:
+        return None
+    if raw is True:
+        raw = {}
+    limit = raw.get("limit", 6) if isinstance(raw, dict) else None
+    if (not isinstance(raw, dict) or set(raw) - {"limit", "scope"} or type(limit) is not int or not 1 <= limit <= 20
+            or raw.get("scope", "project") not in ("project", "all")):
+        raise ValueError("memory must be a boolean or {\"limit\": 1..20, \"scope\": \"project\"|\"all\"}")
+    return {"limit": limit, "scope": raw.get("scope", "project")}
+
+
+def _clip(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    text = " ".join(text.split())
+    return text if len(text) <= TEXT_LIMIT else text[:TEXT_LIMIT - 1] + "…"
+
+
+def _shape(step):
+    extras = [key for key in ("when", "each", "samples", "examples") if key in step]
+    return step["op"] + (" with " + "+".join(extras) if extras else "")
+
+
+def mechanism(edits):
+    """Describe step edits by operation and wiring only, with no project text."""
+    rows = []
+    for edit in edits or []:
+        before, after = edit.get("before"), edit.get("after")
+        if before is None and isinstance(after, dict):
+            rows.append(f"append {_shape(after)}")
+        elif after is None and isinstance(before, dict):
+            rows.append(f"remove {_shape(before)}")
+        elif isinstance(before, dict) and isinstance(after, dict):
+            if before["op"] != after["op"]:
+                text = f"replace {_shape(before)} with {_shape(after)}"
+            else:
+                text = f"edit {after['op']} {'instruction' if after['op'] == 'llm' else 'argument'}"
+            if before.get("sources") != after.get("sources"):
+                text += " and rewire its sources"
+            rows.append(text)
+    return rows
+
+
+def structure(before, after):
+    def outline(plan):
+        return " > ".join(_shape(step) for step in plan["steps"])
+    return [f"from {outline(before)}", f"to {outline(after)}"]
+
+
+def _cross_case(rd, candidate_id, withheld):
+    arm = rd["candidates"].get(candidate_id)
+    if arm is None:
+        return "not_compared"
+    if withheld:
+        return "withheld"
+    if rd.get("selected") == candidate_id:
+        return "selected"
+    comparison = arm["comparison"]
+    if comparison.get("eligible"):
+        return "eligible_not_selected"
+    pairs = comparison.get("pairs", {}).values()
+    if any(p.get("delta", 0) < 0 or p.get("new_violations") or p.get("readiness_regressed") for p in pairs):
+        return "regressed_another_case"
+    return "no_measured_gain"
+
+
+def lessons_from_round(rd, project, metric, parent):
+    """Turn one finished round into lessons. `parent` is the pipeline the round started from."""
+    base = {"project": project, "metric": metric, "round": rd["round"]}
+    withheld = rd.get("selected") is None
+    lessons = []
+    for case in rd["cases"]:
+        items = {item["id"]: item for item in case.get("items", [])}
+        candidate_id = (case.get("repair_origin") or {}).get("candidate_id")
+        for step in case.get("repair_steps", []):
+            item = items.get(step["id"], {})
+            proposal = item.get("proposal") if isinstance(item.get("proposal"), dict) else {}
+            plan = item.get("repair_plan") or {}
+            if step["outcome"] == "unattempted":
+                continue
+            lessons.append({**base, "kind": "item_repair", "need": item.get("need"), "problem": _clip(item.get("claim")),
+                            "mechanism": mechanism(proposal.get("edits")), "action": _clip(plan.get("action")),
+                            "rationale": _clip(proposal.get("reason")),
+                            "predicted": _clip(proposal.get("check") or plan.get("expected_behavior")),
+                            "local_outcome": step["outcome"], "local_reason": _clip(step.get("reason")),
+                            "cross_case": _cross_case(rd, candidate_id, withheld) if step["outcome"] == "verified"
+                                          else "not_compared"})
+    report = rd.get("redesign") or {}
+    for trial in report.get("trials", []):
+        outcome = trial["outcome"]
+        lessons.append({**base, "kind": "redesign", "need": None, "problem": f"redesign after {report.get('trigger')}",
+                        "mechanism": structure(parent, trial["pipeline"]), "action": _clip("; ".join(trial["changes"])),
+                        "rationale": _clip(trial.get("reason")), "predicted": _clip(trial["check"]),
+                        "local_outcome": outcome,
+                        "cross_case": outcome if outcome.startswith("eliminated") or outcome == "already_compared"
+                                      else _cross_case(rd, trial["pipeline_id"], withheld)})
+    shown = rd.get("few_shot") or {}
+    if shown.get("status") == "compared":
+        lessons.append({**base, "kind": "few_shot", "need": None, "problem": "no selectable repair for a model step",
+                        "mechanism": [f"examples on {count} model step(s)" for count in [len(shown["steps"])]],
+                        "action": f"origins {shown['origins']}", "rationale": None, "predicted": None,
+                        "local_outcome": shown["outcome"],
+                        "cross_case": _cross_case(rd, shown["pipeline_id"], withheld)})
+    return lessons
+
+
+def select_lessons(lessons, needs, limit, *, kinds=("item_repair", "redesign", "few_shot")):
+    """Prefer the same problem type, keep both what held and what failed, and drop repeats."""
+    needs = {need for need in needs if need}
+    seen, ranked = set(), []
+    for position, lesson in enumerate(lessons):
+        if lesson["kind"] not in kinds:
+            continue
+        key = (lesson["kind"], lesson.get("need"), tuple(lesson["mechanism"]), lesson["local_outcome"], lesson["cross_case"])
+        if key in seen:
+            continue
+        seen.add(key)
+        measured = lesson["cross_case"] not in ("not_compared", "withheld")
+        ranked.append(((lesson.get("need") not in needs, not measured, position), lesson))
+    ranked.sort(key=lambda row: row[0])
+    return [lesson for _, lesson in ranked[:limit]]
+
+
+def recall(store, run_id, manifest):
+    """Lessons from other runs, newest first. A store without memory yields none."""
+    config = memory_config(manifest)
+    if config is None or not hasattr(store, "recall"):
+        return []
+    return store.recall(run_id, RECALL_WINDOW, project=manifest["project"] if config["scope"] == "project" else None)
+
+
+def remember(store, run_id, manifest, rd, metric, parent):
+    if memory_config(manifest) is None or not hasattr(store, "remember"):
+        return
+    store.remember(run_id, rd["round"], manifest["project"], lessons_from_round(rd, manifest["project"], metric, parent))

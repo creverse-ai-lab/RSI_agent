@@ -1,0 +1,11 @@
+You write a local reward for one step of a task pipeline. A local reward scores a single output of that step, so the step can be judged without running the rest of the pipeline.
+
+The payload gives the project guide, the step (its id, op and arg) and pairs. In each pair the step received the same sources and produced two different outputs; every later step was identical, and the final result was graded higher for better than for worse. The pairs therefore show which property of this step's output the whole task depends on.
+
+Find the property that the guide requires of this step and that separates every better output from its worse one. State it as a relation between sources and output or as a property of the output's form: a required element is present, nothing outside the allowed change was altered, a count or ordering holds, a field has the required type. Prefer the property the guide names over an incidental difference between the examples.
+
+Write Python source that defines exactly one top-level function run(sources, output). sources is an object keyed by source name and output is the step's JSON output. Return a number from 0 to 1, higher when the property holds more fully; use graded values when the property can be partly met. The function must be pure and deterministic and must not raise for any JSON input: return 0 for an output of the wrong type. It may import only re, json, math, string, unicodedata, collections, itertools, functools, difflib, statistics, textwrap, decimal, fractions and operator. It has no files, network, clock, randomness, classes, with-blocks, generators, getattr, eval, exec, open or type, and no names or attributes that start with an underscore.
+
+The function is kept only if it prefers the better output in every pair shown and in further pairs that are not shown to you. A function that recognizes the literal strings of these pairs fails on those. Do not embed any value copied from the pairs.
+
+Return one JSON object {"reward":"Python source","property":"one sentence naming what is rewarded","reason":"how the guide and the pairs support it"}. If no general property of this step explains the pairs, return {"reward":null,"reason":"what is missing"}.

@@ -2,6 +2,7 @@
 import math
 
 from .model import step_parameters
+from .pipeline import llm_calls
 
 
 def validate_joint_search(config):
@@ -25,7 +26,7 @@ def effective_id(plan, default, digest):
 
 
 def llm_steps(plan):
-    return sum(step["op"] == "llm" for step in plan["steps"])
+    return sum(llm_calls(step) for step in plan["steps"])
 
 
 def profile_variants(parents, profiles, default, seen, limit, digest):

@@ -16,7 +16,48 @@ from .usage import cost_bounds, meter, reasoning_count, token_counts
 
 MODEL = "gpt-6.1-sol"
 PROMPT_DIR = Path(__file__).parent / "prompts"
-ROLES = frozenset(["TASK", "CONTROL", "R7_compose", "R9_reference", "DIAGNOSTIC_JUDGE", "PLAN_REVIEW"] + [f"R{i}" for i in range(1, 11)])
+ROLES = frozenset(["TASK", "CONTROL", "R7_compose", "R9_reference", "DIAGNOSTIC_JUDGE", "PLAN_REVIEW", "STEP_REWARD", "META"] + [f"R{i}" for i in range(1, 11)])
+
+
+# A run parameter decides whether the roles that plan and write pipeline prompts receive this one sentence.
+PROMPT_FORMS = ("free", "preserve")
+PROMPT_FORM_ROLES = ("R6", "R7")
+PRESERVE_PROMPT_FORM = ("Keep the form of every existing prompt as intact as possible: preserve its wording, order, "
+                        "structure and formatting, and change only the smallest span of text that the repair requires.")
+
+
+# The optimizer's own editable layer: notes adopted by the outer loop (rsi.meta) after a measured comparison.
+# Only the roles that diagnose, judge feasibility, route and design take notes; graders and audits never do.
+STRATEGY_ROLES = ("R3", "R5", "R6", "R7")
+STRATEGY_FILE = PROMPT_DIR.parent / "strategy.json"
+MAX_NOTES_PER_ROLE = 3
+MAX_NOTE_CHARS = 400
+STRATEGY_HEADER = ("Strategy notes adopted after measured comparisons on earlier optimization runs. Apply each one where "
+                   "its condition holds; every instruction above takes precedence when they conflict.")
+
+
+def check_strategy(data):
+    if (not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] < 0
+            or not isinstance(data.get("notes"), dict) or set(data["notes"]) - set(STRATEGY_ROLES)):
+        raise ValueError(f"strategy needs a version and notes for roles among: {', '.join(STRATEGY_ROLES)}")
+    seen = set()
+    for rows in data["notes"].values():
+        if not isinstance(rows, list) or len(rows) > MAX_NOTES_PER_ROLE:
+            raise ValueError(f"a role takes at most {MAX_NOTES_PER_ROLE} strategy notes")
+        for row in rows:
+            text = row.get("text") if isinstance(row, dict) else None
+            if (not isinstance(text, str) or not text.strip() or len(text) > MAX_NOTE_CHARS or "\n" in text
+                    or not isinstance(row.get("id"), str) or row["id"] in seen):
+                raise ValueError(f"a strategy note needs a unique id and one line of at most {MAX_NOTE_CHARS} characters")
+            seen.add(row["id"])
+    return data
+
+
+def load_strategy(path=None):
+    path = STRATEGY_FILE if path is None else Path(path)
+    if not path.is_file():
+        return {"version": 0, "notes": {}}
+    return check_strategy(json.loads(path.read_text(encoding="utf-8")))
 
 
 class BudgetExceeded(RuntimeError):
@@ -131,7 +172,7 @@ def step_parameters(values):
 class AzureModel:
     def __init__(self, *, env_file=None, concurrency=4, max_calls=1000, model=MODEL, timeout=180,
                  on_attempt=None, on_usage=None, role_parameters=None, on_metered_usage=None,
-                 on_profile_attempt=None, model_tariffs=None):
+                 on_profile_attempt=None, model_tariffs=None, prompt_form="free", strategy=None):
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
         if type(max_calls) is not int or max_calls < 0:
@@ -159,6 +200,17 @@ class AzureModel:
         # Freeze role prompts at run start so parallel calls share the same versions.
         self.prompts = {role: (PROMPT_DIR / f"{role}.md").read_text(encoding="utf-8")
                         for role in sorted(ROLES)}
+        self.strategy = load_strategy() if strategy is None else check_strategy(strategy)
+        for role, rows in self.strategy["notes"].items():
+            if rows:
+                notes = "\n".join("- " + row["text"].strip() for row in rows)
+                self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + STRATEGY_HEADER + "\n" + notes + "\n"
+        if prompt_form not in PROMPT_FORMS:
+            raise ValueError(f"prompt_form must be one of: {', '.join(PROMPT_FORMS)}")
+        self.prompt_form = prompt_form
+        if prompt_form == "preserve":
+            for role in PROMPT_FORM_ROLES:
+                self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + PRESERVE_PROMPT_FORM + "\n"
 
     @property
     def remaining(self):

@@ -7,7 +7,7 @@ from pathlib import Path
 from langsmith import tracing_context
 
 from .__main__ import optimizer_version
-from .model import AzureModel, MODEL
+from .model import AzureModel, MODEL, PROMPT_FORMS
 from .pipeline import execute, PipelineExecutionError
 from .reliability import same_output
 from .store import Store
@@ -118,7 +118,7 @@ def assess(scenario, checkpoint):
             "routes": [c["route"] for c in decisions], "rounds": len(checkpoint["rounds"])}
 
 
-async def run_scenario(row, config, directory, slots):
+async def run_scenario(row, config, directory, slots, env_file=None):
     m = row["manifest"]
     project = m["project"]
     identity = {"project": project, "title": row["title"], "kind": row["kind"]}
@@ -128,18 +128,38 @@ async def run_scenario(row, config, directory, slots):
             rid = rec["id"]
             try:
                 if rec["status"] == "running":
-                    model = AzureModel(max_calls=MAX_CALLS-store.attempts(rid), concurrency=2,
-                                       on_attempt=lambda role: store.reserve_attempt(rid, role, MAX_CALLS))
+                    limit = config["request_limit"]
+                    model = AzureModel(env_file=env_file, max_calls=max(0, limit - store.attempts(rid)), concurrency=2,
+                                       prompt_form=config.get("prompt_form", "free"), strategy=config.get("strategy"),
+                                       on_profile_attempt=lambda role, params: store.reserve_attempt(rid, role, limit, params),
+                                       on_metered_usage=lambda ticket, *counts: store.record_usage(rid, ticket, *counts))
                     graph = build_graph(model, m, store, rid, None, ROUNDS)
                     with tracing_context(enabled=False):
-                        await graph.ainvoke({"checkpoint": rec["checkpoint"]}, config={"recursion_limit": 65})
+                        await graph.ainvoke({"checkpoint": rec["checkpoint"]}, config={"recursion_limit": 110})
                 result = assess(row, store.get(rid)["checkpoint"])
             except Exception as exc:
                 result = {"passed": False, "error": f"{type(exc).__name__}: {exc}",
                           "phase": store.get(rid)["checkpoint"].get("phase")}
-            record = {**identity, **result, "run_id": rid, "requests": store.attempts(rid)}
+            usage = store.usage_report(store.get(rid))["total"]
+            record = {**identity, **result, "run_id": rid, "requests": store.attempts(rid),
+                      "requests_by_role": store.requests_by_role(rid),
+                      "input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"]}
             print(project, "PASS" if result["passed"] else "FAIL", result.get("error", ""), flush=True)
             return record
+
+
+async def run_suite(scenarios, config, directory, env_file=None, *, concurrency=6):
+    """Run the given scenarios under one configuration and write results.json beside their databases."""
+    directory.mkdir(parents=True, exist_ok=True)
+    slots = asyncio.Semaphore(concurrency)
+    rows = await asyncio.gather(*(run_scenario(s, config, directory, slots, env_file) for s in scenarios))
+    report = {"config": config, "catalog_digest": digest(scenarios), "scenarios": rows,
+              "passed": sum(r["passed"] for r in rows), "requests": sum(r["requests"] for r in rows)}
+    path = directory / "results.json"
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+    temp.replace(path)
+    return report
 
 
 async def main(args):
@@ -149,18 +169,11 @@ async def main(args):
     if args.check_only:
         print(f"{len(scenarios)} scenarios validated")
         return
-    args.output.mkdir(parents=True, exist_ok=True)
     config = {"optimizer_version": optimizer_version(), "model": MODEL, "rounds": ROUNDS,
-              "request_limit": MAX_CALLS}
-    slots = asyncio.Semaphore(6)
-    rows = await asyncio.gather(*(run_scenario(s, config, args.output, slots) for s in scenarios))
-    report = {"config": config, "catalog_digest": digest(scenarios), "scenarios": rows,
-              "passed": sum(r["passed"] for r in rows), "requests": sum(r["requests"] for r in rows)}
-    path = args.output / "results.json"
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
-    temp.replace(path)
-    print(f"{report['passed']}/{len(rows)} scenarios passed, {report['requests']} requests", flush=True)
+              "request_limit": args.max_calls,
+              **({"prompt_form": args.prompt_form} if args.prompt_form != "free" else {})}
+    report = await run_suite(scenarios, config, args.output, args.env_file)
+    print(f"{report['passed']}/{len(scenarios)} scenarios passed, {report['requests']} requests", flush=True)
 
 
 if __name__ == "__main__":
@@ -168,4 +181,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--output", type=Path, help="isolated benchmark results directory")
     group.add_argument("--check-only", action="store_true")
+    parser.add_argument("--max-calls", type=int, default=MAX_CALLS, help="request limit per scenario")
+    parser.add_argument("--env-file", type=Path, help="file with the Azure endpoint and key")
+    parser.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
+                        help="preserve adds the keep-the-prompt-form sentence to the repair roles")
     asyncio.run(main(parser.parse_args()))

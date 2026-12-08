@@ -10,7 +10,7 @@ from langsmith import tracing_context
 
 from .cases import repair_record
 from .frozen_pool import compare_frozen_pool, validate_frozen_pool
-from .model import AzureModel, MODEL, PROMPT_DIR
+from .model import AzureModel, MODEL, PROMPT_DIR, PROMPT_FORMS
 from .optimization_layers import layer_budget, layer_enabled, resolve_layers, validate_role_changes
 from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
@@ -19,6 +19,7 @@ from .role_search import minimum_trials, search_roles, validate_role_search
 from .pipeline import execute
 from .store import Store
 from .usage import price_rates
+from .session import decide, open_checkpointer, run_to_review
 from .workflow import build_graph, checkpoint_pool, digest, validate_manifest
 
 
@@ -97,6 +98,12 @@ def review(record, full=False, fact_labels=None):
             "held_scopes": r.get("held_scopes", []),
             "composition": {k: composition[k] for k in ("status", "action", "reason", "sources", "pipeline_id")
                             if k in composition},
+            **({"redesign": {k: r["redesign"][k] for k in ("status", "trigger", "reason", "changes", "pipeline_id", "outcome")
+                             if k in r["redesign"]}} if r.get("redesign") else {}),
+            **({"frontier": r["frontier"]} if r.get("frontier") else {}),
+            **({"few_shot": r["few_shot"]} if r.get("few_shot") else {}),
+            **({"step_rewards": r["step_rewards"]} if (r.get("step_rewards") or {}).get("steps") else {}),
+            **({"step_search": r["step_search"]} if (r.get("step_search") or {}).get("status") not in (None, "skipped", "disabled") else {}),
             "comparisons": {k: v["comparison"] for k, v in r["candidates"].items()},
             "rubric_version": r.get("rubric_version", 1), "rubric_audit": r.get("rubric_audit"),
             "selected": r["selected"]})
@@ -117,7 +124,10 @@ def optimizer_version():
     files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / f for f in
               ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "replanning.py", "preservation.py", "model.py",
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
-               "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py"))]
+               "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
+               "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
+               "session.py"))]
+    files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({p.name: p.read_text() for p in files})
 
@@ -265,6 +275,10 @@ async def run(args, store):
         raise ValueError("Astra pricing requires --cache-write-usd-per-million")
     cfg = {"model": deployment, "rounds": args.rounds, "max_calls": args.max_calls,
            "concurrency": args.concurrency, "optimizer_version": optimizer_version()}
+    prompt_form = getattr(args, "prompt_form", "free")
+    if prompt_form != "free":
+        # Recorded only when set, so earlier runs keep the configuration identity they were started with.
+        cfg["prompt_form"] = prompt_form
     if rates is not None:
         cfg["usd_per_million_tokens"] = rates
     if threshold is not None:
@@ -292,7 +306,7 @@ async def run(args, store):
         if rates is not None:
             runtime_tariffs[deployment] = {"rates": rates, "long_context_above_input_tokens": threshold}
         model = AzureModel(env_file=args.env_file, model=deployment, concurrency=args.concurrency, max_calls=max(0, left),
-                           model_tariffs=runtime_tariffs,
+                           model_tariffs=runtime_tariffs, prompt_form=prompt_form,
                            on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
                            on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts),
                            role_parameters=settings)
@@ -301,8 +315,11 @@ async def run(args, store):
             if role_search is not None:
                 cp = await configure_run_roles(model, manifest, store, record, role_search)
             if cp.get("phase") != "rsi_model_search":
-                graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds)
-                await graph.ainvoke({"checkpoint": cp})
+                # The graph pauses at its approval interrupt; `decide` resumes the same thread later.
+                async with open_checkpointer(store.path) as saver:
+                    graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds,
+                                        checkpointer=saver)
+                    await run_to_review(graph, run_id, cp, persistent=saver is not None)
         record = store.get(run_id)
     return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
             "requests_by_role": store.requests_by_role(record["id"])}
@@ -319,6 +336,8 @@ def main():
     run_cmd.add_argument("--concurrency", type=int, default=4)
     run_cmd.add_argument("--env-file", type=Path)
     run_cmd.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
+    run_cmd.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
+                         help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
     run_cmd.add_argument("--parameters", action="append", type=Path, default=[],
                          help="배포별 단가, 역할별 모델 설정 또는 calibrate-parameters 결과 JSON")
     tune = sub.add_parser("calibrate-parameters", help="같은 개발 예제에서 품질 기준을 충족하는 최저 추정비용 설정 선택")
@@ -384,7 +403,7 @@ def main():
                 data = {**review(record, args.full, labels), "usage": store.usage_report(record), "requests": store.attempts(args.run_id),
                         "requests_by_role": store.requests_by_role(args.run_id)}
             elif args.command == "decide":
-                data = review(store.decide(args.run_id, args.decision))
+                data = review(asyncio.run(decide(store, store.path, args.run_id, args.decision)))
             else:
                 version = store.approved_version(args.project)
                 if version is None:

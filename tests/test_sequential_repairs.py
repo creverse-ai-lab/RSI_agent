@@ -192,10 +192,14 @@ class SequentialRepairTest(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("private per-case reviewer note", serialized)
                     self.assertNotIn('"expected":', serialized)
                     self.assertNotIn('"baseline_grade":', serialized)
-                patches = [p for role, p in model.calls if role == "R7"]
+                patches = [p for role, p in model.calls if role == "R7" and p.get("mode") == "patch"]
+                redesigns = [p for role, p in model.calls if role == "R7" and p.get("mode") == "redesign"]
                 if trial == "possible":
                     self.assertEqual([p["authorized_item"]["id"] for p in patches], ["i1", "i2"])
                     self.assert_steps(row, ["i1", "i2"], ["verified", "verified"])
                 else:
                     self.assertFalse(patches)
                     self.assertIsNone(row["candidate"])
+                    # A blocked item repair leaves one whole-pipeline redesign request for the round.
+                    self.assertEqual([p["trigger"] for p in redesigns], ["stagnation"])
+                    self.assertNotIn('"expected":', json.dumps(redesigns))

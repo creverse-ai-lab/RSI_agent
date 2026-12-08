@@ -2,12 +2,17 @@
 import asyncio
 import hashlib
 import json
-from typing import TypedDict
+from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send, interrupt
 
-from .cases import diagnose_frozen_hold, evaluator_audit, explore, extract_case_facts, extract_required_facts, review_repair
+from .case_graph import build_case_graph
+from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, extract_required_facts, new_case_result,
+                    review_repair)
 from .composition import compose_candidate
+from .fewshot import few_shot_candidate, few_shot_config
+from .memory import memory_config, recall, remember, select_lessons
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
@@ -16,6 +21,9 @@ from .optimization_layers import layer_enabled, resolve_layers
 from .profile_guard import guard_task_profiles
 from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
+from .redesign import redesign_candidate, redesign_config, update_frontier
+from .sandbox import verify_new_code
+from .step_reward import learn_step_rewards, score_trace, step_reward_config, step_search_candidate
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
@@ -59,6 +67,10 @@ def validate_manifest(data):
         raise ValueError("provide a text guide and an exact or semantic metric")
     validate_full_score_exception(data)
     validate_diagnostic(data)
+    redesign_config(data)
+    few_shot_config(data)
+    memory_config(data)
+    step_reward_config(data)
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
@@ -115,8 +127,8 @@ def metrics(runs):
     completed = [r for r in runs.values() if r.get("grade", {}).get("score") is not None]
     return {"graded": len(completed), "total": len(runs),
             "mean_score": sum(r["grade"]["score"] for r in completed) / len(completed) if completed else None,
-            "task_calls": sum(step["op"] == "llm" and not step.get("reused", False)
-                              for r in completed for step in r.get("trace", [])),
+            "task_calls": sum(step.get("calls", 1) for r in completed for step in r.get("trace", [])
+                              if step["op"] == "llm" and not step.get("reused", False)),
             "task_attempts": sum(r["usage"]["calls"] for r in completed),
             "input_tokens": sum(r["usage"]["input_tokens"] for r in completed),
             "output_tokens": sum(r["usage"]["output_tokens"] for r in completed),
@@ -233,12 +245,29 @@ def checkpoint_pool(dev, cp):
     return freeze_development_pool(dev, arms)
 
 
-class GraphState(TypedDict):
+def _collect_cases(current, update):
+    """Case results accumulate within a round; writing None starts the next round empty."""
+    return [] if update is None else [*(current or []), *update]
+
+
+class GraphState(TypedDict, total=False):
     checkpoint: dict
+    # One entry per case subgraph that finished in the current round's fan-out.
+    case_results: Annotated[list, _collect_cases]
+    # What every case of the round shares: recalled lessons and the fitted step rewards.
+    round_context: dict
+    # The reviewer's latest answer to the approval interrupt, and why it was refused if it was.
+    decision: str | None
+    decision_error: str | None
 
 
-def build_graph(call, manifest, store, run_id, approved, max_rounds):
-    """Each completed node commits its entire boundary before scheduling the next."""
+def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None):
+    """Each completed node commits its entire boundary before scheduling the next.
+
+    With a checkpointer the graph ends in an approval node that pauses for a person's decision
+    (interrupt) and is resumed with Command(resume="approve" | "hold" | "reject") on the same thread.
+    Without one it stops at review and the decision is recorded through the store alone.
+    """
     manifest = resolve_layers(manifest)
     if type(max_rounds) is not int or not 1 <= max_rounds <= 3:
         raise ValueError("max_rounds must be between 1 and 3")
@@ -248,6 +277,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
     if joint is not None:
         validate_joint_search(joint)
     call = guard_task_profiles(call, manifest, approved)
+    lesson_limit = (memory_config(manifest) or {"limit": 0})["limit"]
 
     def compare_outputs(base, runs):
         result = comparison(base, runs)
@@ -308,10 +338,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
             except ValueError as error:
                 spec["evalgen_error"] = str(error)
         pipeline = approved or manifest.get("pipeline")
-        if pipeline is None:
+        designed = pipeline is None
+        if designed:
             proposal = await call("R7", {"mode": "initial", "spec": spec, "examples": examples})
             pipeline = proposal["pipeline"]
         validate_pipeline(pipeline)
+        await verify_new_code(None, pipeline, require_tests=designed)
         return commit(state["checkpoint"], "baseline", spec=spec, initial=pipeline, pipeline=pipeline, rounds=[],
                       case_required_facts=case_facts, case_fact_errors=fact_errors)
 
@@ -324,12 +356,30 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
             raise ValueError(f"baseline incomplete: {failures}")
         return commit(cp, "swarm", runs=runs, initial_dev=runs)
 
-    async def swarm(state):
-        cp = state["checkpoint"]
-        async def run_pipeline(pipeline, case_input, **options):
-            return await execute(call, pipeline, case_input, **options)
+    async def run_pipeline(pipeline, case_input, **options):
+        return await execute(call, pipeline, case_input, **options)
 
-        async def worker(case):
+    case_graph = build_case_graph(call, run_pipeline, lesson_limit)
+
+    def round_queue(cp):
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        return exploration_queue(active, cp, manifest.get("case_slots_per_round", len(dev)))
+
+    async def swarm(state):
+        """Prepare what the round's cases share. The cases themselves run as parallel subgraphs."""
+        cp = state["checkpoint"]
+        # Fit local step rewards to the trials measured so far (none exist in the first round).
+        rewards, reward_report = await learn_step_rewards(call, cp, manifest)
+        scores = {case["id"]: await score_trace(rewards, cp["runs"][case["id"]]) for case in round_queue(cp)}
+        return {"case_results": None,
+                "round_context": {"experience": recall(store, run_id, manifest), "rewards": rewards,
+                                  "reward_report": reward_report, "step_scores": scores}}
+
+    def fan_out(state):
+        """One Send per scheduled case; a round with no scheduled case goes straight to collection."""
+        cp, context = state["checkpoint"], state["round_context"]
+        sends = []
+        for case in round_queue(cp):
             key = case["id"]
             history = []
             for previous in cp["rounds"]:
@@ -341,15 +391,27 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
                             counterexamples.append({"case_id": case_id, **pair})
                 history.append({"round": previous["round"], "own": own, "counterexamples": counterexamples,
                                 "selected": previous["selected"], "rubric_version": previous.get("rubric_version", 1)})
-            return await explore(call, cp["spec"], case, cp["pipeline"], cp["runs"][key],
-                                 history, call.remaining, run_pipeline,
-                                 case_facts=cp.get("case_required_facts", {}).get(key),
-                                 fact_extraction_error=cp.get("case_fact_errors", {}).get(key))
+            sends.append(Send("case", {
+                "spec": cp["spec"], "case": case, "base": cp["pipeline"], "baseline_run": cp["runs"][key],
+                "history": history, "remaining": call.remaining,
+                "case_facts": cp.get("case_required_facts", {}).get(key),
+                "fact_extraction_error": cp.get("case_fact_errors", {}).get(key),
+                "experience": context["experience"], "step_rewards": context["step_scores"].get(key),
+                "result": new_case_result(case)}))
+        return sends or "collect"
 
-        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
-        queue = exploration_queue(active, cp, manifest.get("case_slots_per_round", len(dev)))
-        tasks = await asyncio.gather(*(worker(c) for c in queue), return_exceptions=True)
-        by_id = dict(zip((c["id"] for c in queue), tasks))
+    async def case(payload):
+        """Run one case's experiment subgraph. A crash becomes an error result, not a lost round."""
+        try:
+            result = (await case_graph.ainvoke(payload))["result"]
+        except Exception as error:  # noqa: BLE001 - the other cases of the round still count.
+            result = {"case_id": payload["case"]["id"], "candidate": None, "items": [], "route": "error",
+                      "repair_attempted": False, "reason": str(error)}
+        return {"case_results": [result]}
+
+    async def collect(state):
+        cp, context = state["checkpoint"], state["round_context"]
+        by_id = {result["case_id"]: result for result in state.get("case_results") or []}
         outcomes = []
         for case in dev:
             result = by_id.get(case["id"], {"case_id": case["id"], "candidate": None, "items": [],
@@ -357,9 +419,6 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
                                "reason": "이번 회차의 케이스 탐색 슬롯을 다른 사례에 배정했습니다."})
             if case.get("scope") in cp.get("held_scopes", []):
                 result = {**result, "route": "scope_hold", "reason": "이 범위의 채점 기준은 사람의 판단을 기다립니다."}
-            if isinstance(result, Exception):
-                result = {"case_id": case["id"], "candidate": None, "items": [], "route": "error", "repair_attempted": False,
-                          "reason": str(result)}
             if cp["spec"].get("frozen_diagnostic") and result.get("items"):
                 result["diagnostic_output_digest"] = digest(cp["runs"][case["id"]]["output"])
             if result.get("candidate") is not None:
@@ -367,7 +426,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
                                            "candidate_id": digest(result["candidate"]),
                                            "rubric_version": cp["spec"].get("rubric_version", 1)}
             outcomes.append(result)
-        return commit(cp, "compare", cases=outcomes)
+        return {**commit(cp, "compare", cases=outcomes, step_rewards=context["rewards"],
+                         step_reward_report=context["reward_report"]), "case_results": None}
 
     async def compare(state):
         cp = state["checkpoint"]
@@ -443,9 +503,34 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
     async def compose(state):
         cp = state["checkpoint"]
         if cp.get("held_scopes"):
-            return commit(cp, "audit_rubric", composition={"status": "skipped", "reason": "Shared rubric on hold"})
+            return commit(cp, "redesign", composition={"status": "skipped", "reason": "Shared rubric on hold"})
         report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, compare_outputs)
-        return commit(cp, "audit_rubric", composition=report, candidates={**cp["candidates"], **extra})
+        return commit(cp, "redesign", composition=report, candidates={**cp["candidates"], **extra})
+
+    async def redesign(state):
+        """Propose one whole-pipeline candidate when item repairs cannot express the needed change."""
+        cp = state["checkpoint"]
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        lessons = select_lessons(recall(store, run_id, manifest), (), lesson_limit, kinds=("redesign", "few_shot"))
+        report, extra = await redesign_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs,
+                                                 experience=lessons)
+        return commit(cp, "few_shot", redesign=report, candidates={**cp["candidates"], **extra})
+
+    async def few_shot(state):
+        """Try the current pipeline with worked examples taken from the design split."""
+        cp = state["checkpoint"]
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        report, extra, design_runs = await few_shot_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs)
+        return commit(cp, "step_search", few_shot=report, design_runs=design_runs,
+                      candidates={**cp["candidates"], **extra})
+
+    async def step_search(state):
+        """Screen instruction variants of one step with its local reward; run only the best end to end."""
+        cp = state["checkpoint"]
+        active = [case for case in dev if case.get("scope") not in cp.get("held_scopes", [])]
+        report, extra, rewards = await step_search_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs)
+        return commit(cp, "audit_rubric", step_search=report, step_rewards=rewards,
+                      candidates={**cp["candidates"], **extra})
 
     async def audit_rubric(state):
         cp = state["checkpoint"]
@@ -577,7 +662,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
                                                     -results[k]["comparison"]["task_calls"], k), default=None)
         chosen = cp if withheld else results.get(selected, base)
         number = len(cp["rounds"]) + 1
-        rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"), "baseline": digest(base["pipeline"]),
+        rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"),
+                                  "redesign": cp.get("redesign"), "few_shot": cp.get("few_shot"),
+                                  "step_rewards": cp.get("step_reward_report"), "step_search": cp.get("step_search"),
+                                  "baseline": digest(base["pipeline"]),
                                   "exploration_baseline": digest(cp["pipeline"]), "candidates": results,
                                   "evaluator_checks": cp.get("evaluator_checks", {}), "evaluator_issues": judge_issues,
                                   "selected": None if withheld else digest(chosen["pipeline"]),
@@ -610,13 +698,20 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
-        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
+        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
+        # Candidates that win a case but cannot be selected stay available to the next redesign.
+        frontier = cp.get("frontier", []) if withheld else update_frontier(
+            cp.get("frontier"), chosen["runs"], results, selected=rounds[-1]["selected"], round_number=number,
+            rubric_version=cp["spec"].get("rubric_version", 1))
+        rounds[-1]["frontier"] = [{k: row[k] for k in ("id", "round", "wins", "losses")} for row in frontier]
+        # What this round tried and measured becomes a prior for later runs and other projects.
+        remember(store, run_id, manifest, rounds[-1], cp["spec"]["metric"], cp["pipeline"])
         phase = "finalize" if stop else "swarm"
         if pending and number < max_rounds and call.remaining >= 1 + diagnostic_min_calls(probe):
             phase = "held_diagnostics"
             clean.update(diagnostic_source_round=number, pending_held_diagnostics=pending)
         return commit(clean, phase, pipeline=chosen["pipeline"], runs=chosen["runs"],
-                      rounds=rounds, cases=[], held_scopes=held_scopes,
+                      rounds=rounds, cases=[], held_scopes=held_scopes, frontier=frontier,
                       evidence_blocked=report["status"] == "evidence_unavailable",
                       rubric_blocked=unresolved and report["status"] != "evidence_unavailable",
                       evaluator_issues=judge_issues)
@@ -764,22 +859,47 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
         store.pending(run_id, complete)
         return {"checkpoint": complete}
 
+    async def approval(state):
+        """Wait for the reviewer. Nothing is released until a person answers this interrupt."""
+        cp = state["checkpoint"]
+        final = cp.get("final", {})
+        decision = interrupt({
+            "run_id": run_id, "project": manifest["project"], "choices": ["approve", "hold", "reject"],
+            "release_blocked": bool(cp.get("rubric_blocked") or cp.get("release_blocked")),
+            "release_reasons": final.get("release_reasons", []), "pipeline": cp["pipeline"],
+            "error": state.get("decision_error")})
+        # The store validates the decision (a blocked run cannot be approved) and keeps the audit record.
+        # A refused answer must not fail the node: the thread would replay that same answer on every
+        # later resume. It is reported and the graph waits again.
+        try:
+            store.decide(run_id, decision)
+        except ValueError as error:
+            return {"decision": None, "decision_error": str(error)}
+        return {"decision": decision, "decision_error": None}
+
     graph = StateGraph(GraphState)
     stages = {"specify": specify, "baseline": baseline, "swarm": swarm, "compare": compare,
-              "compose": compose, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
+              "compose": compose, "redesign": redesign, "few_shot": few_shot, "step_search": step_search, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
               "generate_controls": generate_controls, "score_controls": score_controls,
               "audit_rubric": audit_rubric, "rescore": rescore, "verify_evaluator": verify_evaluator,
               "select": select, "held_diagnostics": held_diagnostics, "finalize": finalize}
     for name, fn in stages.items():
         graph.add_node(name, fn)
+    graph.add_node("case", case)
+    graph.add_node("collect", collect)
     def next_stage(state):
         return state["checkpoint"].get("phase", "specify")
     graph.add_conditional_edges(START, next_stage, {k: k for k in stages})
     graph.add_edge("specify", "baseline")
     graph.add_edge("baseline", "swarm")
-    graph.add_edge("swarm", "compare")
+    graph.add_conditional_edges("swarm", fan_out, ["case", "collect"])
+    graph.add_edge("case", "collect")
+    graph.add_edge("collect", "compare")
     graph.add_edge("compare", "compose")
-    graph.add_edge("compose", "audit_rubric")
+    graph.add_edge("compose", "redesign")
+    graph.add_edge("redesign", "few_shot")
+    graph.add_edge("few_shot", "step_search")
+    graph.add_edge("step_search", "audit_rubric")
     graph.add_conditional_edges("audit_rubric", next_stage, {k: k for k in ("rescore", "verify_evaluator")})
     graph.add_edge("rescore", "verify_evaluator")
     graph.add_edge("verify_evaluator", "select")
@@ -790,5 +910,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds):
     graph.add_conditional_edges("pool_select", next_stage, {k: k for k in ("generate_controls", "pool_audit")})
     graph.add_edge("generate_controls", "score_controls")
     graph.add_edge("score_controls", "pool_audit")
-    graph.add_edge("pool_audit", END)
-    return graph.compile().with_config(recursion_limit=40)
+    if checkpointer is None:
+        graph.add_edge("pool_audit", END)
+    else:
+        graph.add_node("approval", approval)
+        graph.add_edge("pool_audit", "approval")
+        # A hold or a refused answer keeps the run open: the graph waits again for the final decision.
+        graph.add_conditional_edges("approval", lambda state: END if state.get("decision") in ("approve", "reject")
+                                    else "approval", ["approval", END])
+    return graph.compile(checkpointer=checkpointer).with_config(recursion_limit=100)

@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 from .cases import verify_diagnostic_candidate
-from .pipeline import validate_pipeline
+from .pipeline import dependencies, validate_pipeline
 from .reliability import same_output
 
 
@@ -49,7 +49,7 @@ def merge_repairs(current, sources):
     reachable = {steps[-1]["id"]}
     for step in reversed(steps):
         if step["id"] in reachable:
-            reachable.update(step["sources"])
+            reachable.update(dependencies(step))
     if required_steps - reachable:
         raise ValueError("A composed repair would no longer contribute to the output")
     return merged

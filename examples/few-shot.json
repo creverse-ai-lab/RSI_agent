@@ -1,0 +1,80 @@
+{
+  "project": "name-format",
+  "guide": "입력 name은 '성 이름' 순서로 적은 로마자 인명이다. '이름 성' 순서로 바꾼다. 성은 모두 대문자로, 이름은 첫 글자만 대문자로 쓴다. 이름 안의 하이픈과 공백은 제거해 한 단어로 붙인다. 결과를 문자열 하나로 반환한다.",
+  "metric": "exact",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "format",
+        "op": "llm",
+        "sources": [
+          "input"
+        ],
+        "arg": "name 값을 보기 좋은 표기로 정리해 문자열로 반환하라."
+      }
+    ]
+  },
+  "design": [
+    {
+      "id": "d1",
+      "input": {
+        "name": "kim min-jun"
+      },
+      "expected": "Minjun KIM"
+    },
+    {
+      "id": "d2",
+      "input": {
+        "name": "PARK seo yeon"
+      },
+      "expected": "Seoyeon PARK"
+    },
+    {
+      "id": "d3",
+      "input": {
+        "name": "lee Ha-eun"
+      },
+      "expected": "Haeun LEE"
+    }
+  ],
+  "dev": [
+    {
+      "id": "v1",
+      "input": {
+        "name": "choi ji-woo"
+      },
+      "expected": "Jiwoo CHOI"
+    },
+    {
+      "id": "v2",
+      "input": {
+        "name": "JUNG do yun"
+      },
+      "expected": "Doyun JUNG"
+    },
+    {
+      "id": "v3",
+      "input": {
+        "name": "kang Su-bin"
+      },
+      "expected": "Subin KANG"
+    }
+  ],
+  "case_slots_per_round": 3,
+  "final": [
+    {
+      "id": "f1",
+      "input": {
+        "name": "yoon seo-jun"
+      },
+      "expected": "Seojun YOON"
+    },
+    {
+      "id": "f2",
+      "input": {
+        "name": "LIM ye rin"
+      },
+      "expected": "Yerin LIM"
+    }
+  ]
+}

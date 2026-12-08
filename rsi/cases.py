@@ -7,9 +7,12 @@ from collections import deque
 from copy import deepcopy
 
 from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, run_frozen_diagnostic
+from .memory import select_lessons
+from .redesign import restructure_request
 from .replanning import alternative_route, check_replanned_patch
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, validate_pipeline
+from .sandbox import CodeStepError, verify_new_code
 from .preservation import merge_preservation
 from .reliability import grade_error, grade_output, readiness, repeat_status, same_output, semantic_spec
 
@@ -470,7 +473,7 @@ def splice_pipeline(pipeline, edits):
 
 def single_experiment(route, items):
     if not isinstance(route, dict) or route.get("route") not in {
-        "change", "diagnostic", "observe", "evaluator", "rubric_gap", "defer", "keep"
+        "change", "diagnostic", "observe", "evaluator", "rubric_gap", "defer", "keep", "restructure"
     }:
         raise ValueError("Unknown experiment route")
     for key in ("reason", "hypothesis", "falsifier"):
@@ -487,6 +490,10 @@ def single_experiment(route, items):
         raise ValueError("Change requires a confirmed and feasible item for every selected ID")
     if route["route"] == "rubric_gap":
         required_text(route, "rubric_question")
+    if route["route"] == "restructure":
+        if not selected or any(row["validity"]["status"] != "confirmed" for row in selected):
+            raise ValueError("Restructure requires confirmed items")
+        restructure_request(route)
     return selected
 
 
@@ -670,7 +677,8 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
             "preservation_checks": checks}
 
 
-async def item_proposal(call, spec, case, plan, run, route, item, contract, previous, verified_items, rejection=None):
+async def item_proposal(call, spec, case, plan, run, route, item, contract, previous, verified_items, rejection=None,
+                        experience=()):
     tools = route.get("existing_tools", {})
     if item["id"] in tools:
         request = tools[item["id"]]
@@ -685,6 +693,8 @@ async def item_proposal(call, spec, case, plan, run, route, item, contract, prev
         "experiment": {**route, "ids": [item["id"]]},
         "authorized_item": {k: v for k, v in item.items() if k != "required_fact"},
         "pipeline": plan, "intervention": contract, "prior_repairs": previous, "verified_items": verified_items,
+        **({"experience": lessons} if (lessons := select_lessons(experience, {item.get("need")}, 3,
+                                                                 kinds=("item_repair",))) else {}),
     })
 
 
@@ -727,7 +737,7 @@ def verified_prefix(plan, candidate, run):
 
 
 async def change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history,
-                           *, item_routes=None, verify_step=None):
+                           *, item_routes=None, verify_step=None, experience=()):
     """Advance the working plan only after the individual patch passes its independent checks."""
     current_plan, current_run = base, baseline_run
     contracts = {}
@@ -782,7 +792,8 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
             for attempt in range(2):
                 stage = "proposal"
                 proposal = await item_proposal(call, spec, case, current_plan, current_run,
-                                               item_route, item, trial["intervention"], previous, list(verified_items), rejection)
+                                               item_route, item, trial["intervention"], previous, list(verified_items), rejection,
+                                               experience=experience)
                 item["repair_attempted"] = True
                 if not isinstance(proposal, dict):
                     raise ValueError("A repair proposal must be an object")
@@ -792,14 +803,18 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                 if proposal.get("edits") == []:
                     break
                 stage = "assembly" if verified else "baseline_validation"
-                plan = splice_pipeline(current_plan, proposal.get("edits"))
-                stage = "authorization"
                 try:
+                    plan = splice_pipeline(current_plan, proposal.get("edits"))
+                    stage = "authorization"
                     check_edit_authorization(contract, proposal["edits"])
                     if item_route.get("reviewed_plan", {}).get("wiring"):
                         check_replanned_patch(current_plan, plan, item_route["reviewed_plan"])
+                    # Generated code runs its own examples before it sees a project case.
+                    await verify_new_code(current_plan, plan)
                     break
                 except ValueError as error:
+                    if stage != "authorization" and not isinstance(error, CodeStepError):
+                        raise
                     remaining = getattr(call, "remaining", None)
                     if (attempt or key in tools
                             or isinstance(remaining, int) and remaining < 2 * (len(selected) - index)):
@@ -1092,13 +1107,21 @@ async def focused_repair_plan(call, case, base, baseline_run, item):
     return plan
 
 
-async def route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable):
+async def stage_plan(call, spec, case, base, baseline_run, result):
+    """Draft one repair plan per confirmed finding and have each reviewed. Returns the executable item IDs."""
     items = result["items"]
     await plan_confirmed_items(call, spec, case, base, baseline_run, items)
-    aligned = {item["id"] for item in items if item.get("plan_review", {}).get("status") == "aligned"
-               and not item["repair_plan"].get("duplicate_of")}
+    aligned = [item["id"] for item in items if item.get("plan_review", {}).get("status") == "aligned"
+               and not item["repair_plan"].get("duplicate_of")]
     if any(i.get("plan_review", {}).get("status") == "unavailable" for i in items):
         result["incomplete"] = True
+    return aligned
+
+
+async def stage_route(call, spec, case, base, baseline_run, run_pipeline, routing, result, actionable, aligned):
+    """Choose the case's experiment. Returns ({item id: reviewed route}, {item id: diagnostic guard}) to repair."""
+    items = result["items"]
+    aligned = set(aligned)
     decision = await call("R6", routing)
     if decision.get("route") == "change":
         selected = single_experiment(decision, items)
@@ -1128,10 +1151,10 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
         remember(first, result)
     # Preserve explicit controls and non-repair experiments.
     initial_kind = decision["route"]
-    if initial_kind in ("observe", "rubric_gap", "evaluator") and not first:
-        return
+    if initial_kind in ("observe", "rubric_gap", "evaluator", "restructure") and not first:
+        return {}, {}
     if initial_kind == "keep" and spec.get("frozen_diagnostic"):
-        return
+        return {}, {}
     considered = set(decision.get("ids", [])) if initial_kind == "diagnostic" else set()
     if initial_kind == "change" and not first and not result.get("diagnostic_match"):
         # Without a match decision the project guard still covers all selected items on its step.
@@ -1193,8 +1216,13 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
     if not plans:
         if initial_kind == "keep" and any(i["validity"]["status"] == "confirmed" for i in items):
             result["route"] = "defer"
-        return
+        return {}, {}
+    return plans, guards
 
+
+async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, history, result, plans, guards, experience=()):
+    """Apply the queued repairs one item at a time; each must pass its probe and audit to stay."""
+    items = result["items"]
     by_id = {item["id"]: item for item in items}
     ordered = [by_id[key] for key in plans]
     first_route = next(iter(plans.values()))
@@ -1216,7 +1244,18 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
             result["diagnostic_guards"].append({"item_id": item["id"], "config": guards[item["id"]]})
 
     await change_candidate(call, spec, case, base, baseline_run, first_route, ordered, result, run_pipeline, history,
-                           item_routes=plans, verify_step=verify_step if guards else None)
+                           item_routes=plans, verify_step=verify_step if guards else None,
+                           **({"experience": experience} if experience else {}))
+
+
+async def route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable,
+                     experience=()):
+    """Plan, route and repair in sequence. The case graph runs the same three stages as separate nodes."""
+    aligned = await stage_plan(call, spec, case, base, baseline_run, result)
+    plans, guards = await stage_route(call, spec, case, base, baseline_run, run_pipeline, routing, result,
+                                      actionable, aligned)
+    if plans:
+        await stage_repair(call, spec, case, base, baseline_run, run_pipeline, history, result, plans, guards, experience)
 
 
 async def prepare_route(call, spec, case, base, baseline_run, run_pipeline, route, result, actionable):
@@ -1299,6 +1338,9 @@ async def prepare_route(call, spec, case, base, baseline_run, run_pipeline, rout
         if spec["metric"] == "exact":
             raise ValueError("A fixed exact-match metric has no model-defined rubric to amend")
         result["rubric_question"] = route["rubric_question"]
+    elif route["route"] == "restructure":
+        # The whole-pipeline candidate is designed once per round from every case's request.
+        result["restructure_request"] = restructure_request(route)
 
 
 async def diagnose_frozen_hold(call, spec, case, base, baseline_run, previous_case, *, config=None, match=None):
@@ -1420,69 +1462,92 @@ def finish_repair_record(result, actionable):
     result["repair_outcome"] = outcome
 
 
-async def explore(call, spec, case, base, baseline_run, history, remaining, run_pipeline, *,
-                  case_facts=None, fact_extraction_error=None):
-    """Return a case result, retaining all known dispositions even if a later call fails."""
-    result = {"case_id": case["id"], "candidate": None, "items": [], "route": "incomplete", "reason": ""}
-    actionable = []
-    try:
-        features = spec.get("research_features", {})
-        coverage = []
-        items, gaps = await diagnose(call, spec, case, base, baseline_run, history, coverage=coverage,
-                                     case_facts=case_facts)
-        if features.get("finesure") and fact_extraction_error:
-            gaps.append({"lens": "required fact coverage", "reason": fact_extraction_error})
-        result.update(items=items, diagnostic_gaps=gaps)
-        if features.get("finesure"):
-            result["fact_coverage"] = coverage
-        visible_literals = json.dumps([case["input"], baseline_run["output"], baseline_run["trace"]],
-                                      ensure_ascii=False)
-        await asyncio.gather(*(verify_item(call, spec, case, base, baseline_run, item, visible_literals)
-                               for item in items))
-        actionable = [i for i in items if i["validity"]["status"] == "confirmed"
-                      and i["feasibility"]["status"] == "possible"]
-        routing = {
-            "checklist": items, "diagnostic_gaps": gaps, "history": history,
-            "remaining_calls": getattr(call, "remaining", remaining),
-            "spec": spec, "pipeline": base, "baseline_grade": baseline_run.get("grade"),
-            "case_id": case["id"], "baseline_output": baseline_run["output"],
-        }
-        if features.get("textgrad"):
-            confirmed = [item for item in items if item["validity"]["status"] == "confirmed"]
-            feedback = []
-            try:
-                feedback = await upstream_feedback(call, base, baseline_run, confirmed, remaining)
-            except Exception as error:  # noqa: BLE001 - optional model feedback must not stop routing.
-                gaps.append({"lens": "upstream diagnosis", "reason": str(error)})
-            result["upstream_feedback"] = routing["upstream_feedback"] = feedback
-            routing["remaining_calls"] = getattr(call, "remaining", remaining)
-        project_probe = spec.get("frozen_diagnostic")
-        if project_probe:
-            routing["available_diagnostic"] = {k: project_probe[k] for k in ("id", "description", "repair_step")}
-        steps = {s["id"] for s in base["steps"]}
-        if project_probe:
-            steps.discard(project_probe["repair_step"])
-        if (spec.get("metric") == "semantic" and spec.get("guide")
-                and any(i["validity"]["status"] == "confirmed" and i["step"] in steps for i in items)):
-            criteria = [r["id"] for r in diagnostic_rules(spec)]
-            if criteria or not spec.get("scoring_sheet"):
-                review = {"kind": "evidence_review", "criteria": criteria}
-                if project_probe:
-                    routing["available_diagnostic"]["other_steps"] = review
-                else:
-                    routing["available_diagnostic"] = review
-        await route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable)
-        if gaps or any(item[field].get("incomplete") for item in items for field in ("validity", "feasibility")):
-            result["incomplete"] = True
-    except Exception as error:
-        result.update(candidate=None, incomplete=True, reason=f"Case experiment incomplete: {error}")
-        if result.get("repair_stage") == "probe":
-            result["probe_error"] = {"type": type(error).__name__, "reason": str(error)}
-            if isinstance(error, PipelineExecutionError):
-                result["probe_error"].update(step=error.step_id, trace=error.trace)
-        for item in result["items"]:
-            item.setdefault("status", "deferred")
-            item.setdefault("reason", result["reason"])
+def new_case_result(case):
+    return {"case_id": case["id"], "candidate": None, "items": [], "route": "incomplete", "reason": ""}
+
+
+def actionable_items(result, ids):
+    return [item for item in result["items"] if item["id"] in set(ids)]
+
+
+async def stage_diagnose(call, spec, case, base, baseline_run, history, remaining, result, *,
+                         case_facts=None, fact_extraction_error=None, experience=(), experience_limit=6,
+                         step_rewards=None):
+    """Find and verify this case's defects. Returns (router payload, IDs that are confirmed and feasible)."""
+    features = spec.get("research_features", {})
+    coverage = []
+    items, gaps = await diagnose(call, spec, case, base, baseline_run, history, coverage=coverage,
+                                 case_facts=case_facts)
+    if features.get("finesure") and fact_extraction_error:
+        gaps.append({"lens": "required fact coverage", "reason": fact_extraction_error})
+    result.update(items=items, diagnostic_gaps=gaps)
+    if features.get("finesure"):
+        result["fact_coverage"] = coverage
+    visible_literals = json.dumps([case["input"], baseline_run["output"], baseline_run["trace"]],
+                                  ensure_ascii=False)
+    await asyncio.gather(*(verify_item(call, spec, case, base, baseline_run, item, visible_literals)
+                           for item in items))
+    actionable = [i for i in items if i["validity"]["status"] == "confirmed"
+                  and i["feasibility"]["status"] == "possible"]
+    routing = {
+        "checklist": items, "diagnostic_gaps": gaps, "history": history,
+        "remaining_calls": getattr(call, "remaining", remaining),
+        "spec": spec, "pipeline": base, "baseline_grade": baseline_run.get("grade"),
+        "case_id": case["id"], "baseline_output": baseline_run["output"],
+    }
+    if features.get("textgrad"):
+        confirmed = [item for item in items if item["validity"]["status"] == "confirmed"]
+        feedback = []
+        try:
+            feedback = await upstream_feedback(call, base, baseline_run, confirmed, remaining)
+        except Exception as error:  # noqa: BLE001 - optional model feedback must not stop routing.
+            gaps.append({"lens": "upstream diagnosis", "reason": str(error)})
+        result["upstream_feedback"] = routing["upstream_feedback"] = feedback
+        routing["remaining_calls"] = getattr(call, "remaining", remaining)
+    project_probe = spec.get("frozen_diagnostic")
+    if project_probe:
+        routing["available_diagnostic"] = {k: project_probe[k] for k in ("id", "description", "repair_step")}
+    steps = {s["id"] for s in base["steps"]}
+    if project_probe:
+        steps.discard(project_probe["repair_step"])
+    if (spec.get("metric") == "semantic" and spec.get("guide")
+            and any(i["validity"]["status"] == "confirmed" and i["step"] in steps for i in items)):
+        criteria = [r["id"] for r in diagnostic_rules(spec)]
+        if criteria or not spec.get("scoring_sheet"):
+            review = {"kind": "evidence_review", "criteria": criteria}
+            if project_probe:
+                routing["available_diagnostic"]["other_steps"] = review
+            else:
+                routing["available_diagnostic"] = review
+    if step_rewards:
+        routing["step_rewards"] = step_rewards
+    lessons = select_lessons(experience, {item.get("need") for item in items}, experience_limit)
+    if lessons:
+        routing["experience"] = lessons
+    return routing, [item["id"] for item in actionable]
+
+
+def note_gaps(result):
+    """A diagnosis with open gaps or unfinished verdicts leaves the case incomplete even if a repair passed."""
+    items = result["items"]
+    if result.get("diagnostic_gaps") or any(item[field].get("incomplete") for item in items
+                                           for field in ("validity", "feasibility")):
+        result["incomplete"] = True
+
+
+def case_failure(result, error):
+    """Keep every disposition already recorded when a later call fails."""
+    result.update(candidate=None, incomplete=True, reason=f"Case experiment incomplete: {error}")
+    if result.get("repair_stage") == "probe":
+        result["probe_error"] = {"type": type(error).__name__, "reason": str(error)}
+        if isinstance(error, PipelineExecutionError):
+            result["probe_error"].update(step=error.step_id, trace=error.trace)
+    for item in result["items"]:
+        item.setdefault("status", "deferred")
+        item.setdefault("reason", result["reason"])
+
+
+async def stage_finish(call, spec, case, baseline_run, result, actionable, *, case_facts=None, remaining=None):
     for item in result["items"]:
         review = item.get("plan_review", {})
         if review and not item["repair_attempted"]:
@@ -1496,3 +1561,15 @@ async def explore(call, spec, case, base, baseline_run, history, remaining, run_
             baseline_run["output"], result.get("probe", {}), remaining)
     finish_repair_record(result, actionable)
     return result
+
+
+async def explore(call, spec, case, base, baseline_run, history, remaining, run_pipeline, *,
+                  case_facts=None, fact_extraction_error=None, experience=(), experience_limit=6, step_rewards=None):
+    """Return a case result, retaining all known dispositions even if a later call fails."""
+    from .case_graph import build_case_graph
+    graph = build_case_graph(call, run_pipeline, experience_limit)
+    state = await graph.ainvoke({
+        "spec": spec, "case": case, "base": base, "baseline_run": baseline_run, "history": history,
+        "remaining": remaining, "case_facts": case_facts, "fact_extraction_error": fact_extraction_error,
+        "experience": list(experience), "step_rewards": step_rewards, "result": new_case_result(case)})
+    return state["result"]

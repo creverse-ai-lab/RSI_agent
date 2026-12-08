@@ -84,6 +84,14 @@ class Store:
                 count INTEGER NOT NULL,
                 PRIMARY KEY(run_id, role)
             );
+            CREATE TABLE IF NOT EXISTS lessons (
+                run_id TEXT NOT NULL REFERENCES runs(id),
+                round INTEGER NOT NULL,
+                position INTEGER NOT NULL,
+                project TEXT NOT NULL,
+                record TEXT NOT NULL,
+                PRIMARY KEY(run_id, round, position)
+            );
         """)
         if not {"reasoning_tokens", "parameters"} <= self._usage_columns():
             with self._write():
@@ -310,6 +318,23 @@ class Store:
                 **{key: scoped(key) for key in ("rsi_model_search", "role_validation") if key in scopes},
                 "setup": scoped("setup"), "rounds": [{"round": n, "usage": scoped(f"round:{n}")} for n in sorted(rounds)],
                 "final": scoped("final"), "unattributed": scoped("unattributed")}
+
+    def remember(self, run_id: str, round_number: int, project: str, lessons: list):
+        """Replace this round's lessons, so a resumed round is written once."""
+        with self._write():
+            self.db.execute("DELETE FROM lessons WHERE run_id = ? AND round = ?", (run_id, round_number))
+            self.db.executemany("INSERT INTO lessons(run_id, round, position, project, record) VALUES (?, ?, ?, ?, ?)",
+                                [(run_id, round_number, index, project, _encode(lesson))
+                                 for index, lesson in enumerate(lessons)])
+
+    def recall(self, run_id: str, limit: int, project: str | None = None) -> list:
+        """Lessons recorded by other runs, newest first; only one project's when it is named."""
+        try:
+            rows = self.db.execute("""SELECT record FROM lessons WHERE run_id != ? AND (? IS NULL OR project = ?)
+                                      ORDER BY rowid DESC LIMIT ?""", (run_id, project, project, limit)).fetchall()
+        except sqlite3.OperationalError:  # A read-only database created before lessons existed.
+            return []
+        return [json.loads(row["record"]) for row in rows]
 
     def pending(self, run_id: str, checkpoint: dict):
         if not isinstance(checkpoint.get("pipeline"), dict):

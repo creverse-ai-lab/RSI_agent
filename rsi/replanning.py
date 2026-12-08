@@ -1,7 +1,7 @@
 """Try one independently reviewed alternative when a confirmed repair is blocked."""
 from copy import deepcopy
 
-from .pipeline import OPS
+from .pipeline import OPS, dependencies
 from .preservation import merge_preservation, reviewed_preservation
 
 
@@ -27,7 +27,7 @@ def checked_wiring(pipeline, wiring, *, allow_same=False):
         ancestors = {ids[-1]}
         for step in reversed(steps[index + 1:]):
             if step["id"] in ancestors:
-                ancestors.update(step["sources"])
+                ancestors.update(dependencies(step))
         if name not in ancestors:
             raise ValueError("The proposed consumer cannot affect the pipeline output")
     return index

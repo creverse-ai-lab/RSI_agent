@@ -115,7 +115,7 @@ def review(record, full=False, fact_labels=None):
 
 def optimizer_version():
     files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / f for f in
-              ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "model.py",
+              ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "replanning.py", "preservation.py", "model.py",
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py"))]
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))

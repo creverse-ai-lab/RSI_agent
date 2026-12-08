@@ -43,11 +43,13 @@ class PlanReviewTest(unittest.IsolatedAsyncioTestCase):
         self.reviews[0]["status"] = "out_of_scope"
         decision = {"route": "change", "ids": ["i1"], "hypothesis": "Try a repair", "falsifier": "Still fails",
                     "reason": "Confirmed and possible", "component_roles": {"draft": "Edit it"}, "preserve": []}
-        call = AsyncMock(side_effect=[{"repair_plans": self.plans}, {"items": self.reviews}, decision])
+        call = AsyncMock(side_effect=[{"repair_plans": self.plans}, {"items": self.reviews}, decision,
+                                      {"decision": "defer", "reason": "No runtime source for the other item"}])
         result = {"items": self.items, "candidate": None}
         await route_case(call, self.spec, self.case, self.base, self.run, [], AsyncMock(),
                          {"checklist": self.items}, result, self.items[:1])
-        self.assertEqual(call.await_count, 3)
+        self.assertEqual(call.await_count, 4)
+        self.assertEqual(call.await_args_list[-1].args[1]["id"], "i2")
         self.assertIsNone(result["candidate"])
         self.assertEqual(result["route"], "defer")
         self.assertFalse(self.items[0]["repair_attempted"])

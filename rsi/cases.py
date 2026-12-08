@@ -3,11 +3,14 @@
 import asyncio
 import json
 import re
+from collections import deque
 from copy import deepcopy
 
 from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, run_frozen_diagnostic
+from .replanning import alternative_route, check_replanned_patch
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, validate_pipeline
+from .preservation import merge_preservation
 from .reliability import grade_error, grade_output, readiness, repeat_status, same_output, semantic_spec
 
 NEEDS = {
@@ -529,19 +532,16 @@ def intervention_contract(route, selected, pipeline, case_id, baseline_run, *, r
     if not isinstance(roles, dict) or any(key not in available or not isinstance(role, str) or not role.strip()
                                           for key, role in roles.items()):
         raise ValueError("component_roles must map existing step IDs to their distinct responsibilities")
-    preserve = route.get("preserve", [])
-    if not isinstance(preserve, list):
-        raise ValueError("preserve must be a list of output invariants")
     frozen_rules = []
-    for rule in preserve:
-        if not isinstance(rule, dict) or set(rule) - {"path", "ignore_literals", "reason", "until_item"}:
-            raise ValueError("Unknown output preservation rule")
-        required_text(rule, "reason")
-        frozen = deepcopy(rule)
+    for frozen in merge_preservation(route.get("preserve", [])):
+        frozen.setdefault("source", "unspecified")
+        if len(selected) == 1:
+            frozen["owner_item"] = selected[0]["id"]
         frozen_value = deepcopy(protected_value(baseline_run["output"], frozen))
         if "until_item" in frozen:
             owner = required_text(frozen, "until_item")
-            if not frozen["path"] or frozen["path"] not in (release_paths or {}).get(owner, []):
+            if (frozen["source"] in ("user_guide", "verified_repair") or not frozen["path"]
+                    or frozen["path"] not in (release_paths or {}).get(owner, [])):
                 # An unknown owner or an unreviewed path cannot relax preservation.
                 frozen.pop("until_item")
             elif owner in {i["id"] for i in selected}:
@@ -587,6 +587,9 @@ def repair_record(case):
         changes.append(change)
     record = {"repair_attempted": case.get("repair_attempted"), "outcome": case.get("repair_outcome"),
               "reason": case.get("reason"), "side_effects": case.get("side_effects", []), "changes": changes}
+    replans = {key: item["replanning"] for key, item in by_id.items() if "replanning" in item}
+    if replans:
+        record["replanning"] = replans
     if experiment.get("deferred_reasons"):
         record["deferred_reasons"] = experiment["deferred_reasons"]
     for key in ("repair_stage", "probe_mode", "before_output", "probe_error", "preservation_checks",
@@ -622,22 +625,33 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
             passed = same_output(before, protected_value(after_output, rule))
         except ValueError:
             passed = False
-        checks.append({"path": rule["path"], "reason": rule["reason"], "passed": passed})
+        checks.append({"path": rule["path"], "reason": rule["reason"], "passed": passed,
+                       "source": rule.get("source", "unspecified"),
+                       **{k: rule[k] for k in ("source_evidence", "owner_item") if k in rule}})
     items = case_result["items"]
     experiment = case_result["experiment"]
     if "verified_ids" in case_result:
         experiment = {**experiment, "ids": [*case_result["verified_ids"], *case_result.get("covered_ids", [])]}
     experiment = {**experiment, "preserve": contract["preserve"]}
-    audit = await call("R8", {
+    payload = {
         **({"profile_trial": profile_trial} if profile_trial is not None else {}),
         **({"step_context": case_result["step_context"]} if "step_context" in case_result else {}),
         "spec": spec, "input": case["input"], "experiment": experiment,
-        "checklist": [{k: v for k, v in row.items() if k != "audit"} for row in items],
+        "required_item_ids": [row["id"] for row in items],
+        "checklist": [{k: v for k, v in row.items() if k not in ("audit", "replanning")} for row in items],
         "baseline_pipeline": before_plan, "candidate_pipeline": after_plan,
         "before_output": before_output, "after_output": after_output,
         "intervention": contract, "preservation_checks": checks,
-    })
-    verdicts, effects = read_audit(audit, items)
+    }
+    audit = await call("R8", payload)
+    try:
+        verdicts, effects = read_audit(audit, items)
+    except ValueError as error:
+        active = case_result.get("step_context", {}).get("active_item")
+        if not any(row["id"] == active and "replanning" in row for row in items) or getattr(call, "remaining", 1) == 0:
+            raise
+        audit = await call("R8", {**payload, "response_format_error": str(error)})
+        verdicts, effects = read_audit(audit, items)
     effects += [f"Protected path {check['path']!r} changed: {check['reason']}" for check in checks
                 if not check["passed"]]
     selected = set(experiment["ids"])
@@ -729,7 +743,24 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
     release_paths = {i["id"]: i["repair_plan"].get("output_paths", []) for i in selected
                      if i.get("plan_review", {}).get("status") == "aligned"
                      and not i["repair_plan"].get("duplicate_of")}
-    for index, item in enumerate(selected):
+    queue = deque(enumerate(selected))
+    routes = dict(item_routes) if item_routes is not None else {i["id"]: route for i in selected}
+
+    async def retry_blocked(index, item, entry, contract, blocker):
+        prior = [rule for prior_contract in contracts.values() for rule in prior_contract["preserve"]]
+        prior.extend({"path": path, "source": "verified_repair", "owner_item": row["id"]}
+                     for row in selected if row["id"] in verified
+                     for path in row["repair_plan"].get("output_paths", []))
+        alternative = await alternative_route(call, spec, case, current_plan, current_run, item,
+                                              routes[item["id"]], contract, prior, blocker,
+                                              verified_items=verified_items, reserve=2 * (len(selected) - index - 1))
+        if alternative:
+            routes[item["id"]] = alternative
+            queue.appendleft((index, item))
+            entry["retry_scheduled"] = True
+
+    while queue:
+        index, item = queue.popleft()
         key = item["id"]
         if index:
             release_paths.pop(selected[index - 1]["id"], None)
@@ -738,7 +769,7 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
         trial = {"candidate": None, "before_output": baseline_run["output"]}
         stage = "authorization"
         try:
-            item_route = route if item_routes is None else item_routes[key]
+            item_route = routes[key]
             tools = item_route.get("existing_tools", {})
             if not isinstance(tools, dict) or set(tools) - selected_ids:
                 raise ValueError("Existing-tool requests must address selected item IDs")
@@ -765,6 +796,8 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                 stage = "authorization"
                 try:
                     check_edit_authorization(contract, proposal["edits"])
+                    if item_route.get("reviewed_plan", {}).get("wiring"):
+                        check_replanned_patch(current_plan, plan, item_route["reviewed_plan"])
                     break
                 except ValueError as error:
                     remaining = getattr(call, "remaining", None)
@@ -778,6 +811,7 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                 entry.update(outcome="rejected", stage=stage)
                 if not verified:
                     result["reason"] = reason
+                await retry_blocked(index, item, entry, contract, {"stage": "proposal", "reason": reason})
                 continue
 
             stage = "probe"
@@ -838,9 +872,15 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                     if row["id"] in verified or "audit" not in row:
                         row["audit"] = report["items"][row["id"]]
                 entry.update(outcome="verified", reason=trial["reason"])
+                if item_route.get("reviewed_plan", {}).get("wiring"):
+                    result["experiment"] = {**routes[key], "ids": [i["id"] for i in selected]}
             else:
                 item.update(status="deferred", audit=report["items"][key], reason=trial["reason"])
                 entry.update(outcome="rejected", reason=trial["reason"])
+                failed = [r for r in report["preservation_checks"] if not r["passed"]]
+                if failed and any(r.get("source") == "experiment" for r in failed):
+                    await retry_blocked(index, item, entry, contract,
+                                        {"stage": "preservation", "reason": report["reason"], "failed": failed})
         except Exception as error:
             # Budget, tool and role errors can stop one item without losing an earlier verified result.
             budget = isinstance(error, BudgetExceeded)
@@ -904,6 +944,8 @@ def read_item_plan(raw, key, item, steps, base, confirmed):
     for field in ("new_component_role", "duplicate_of"):
         if field in raw and raw[field] is not None:
             plan[field] = required_text(raw, field)
+    if "preserve" in raw:
+        plan["preserve"] = merge_preservation(raw["preserve"])
     if "output_paths" in raw:
         paths = raw["output_paths"]
         if (not isinstance(paths, list) or any(not isinstance(path, list) or not path
@@ -1017,6 +1059,7 @@ def reviewed_route(item, authorization=None):
     roles = authorization.get("component_roles", {})
     route = {**authorization, "ids": [item["id"]], "reviewed_plan": plan, "hypothesis": plan["action"],
              "expected_behavior": plan["expected_behavior"], "falsifier": plan["falsifier"],
+             "preserve": merge_preservation(authorization.get("preserve", []), plan.get("preserve", [])),
              "component_roles": {plan["step"]: plan["action"]} if plan["step"] in roles else {}}
     if plan.get("new_component_role") and authorization.get("new_component_role"):
         route["new_component_role"] = plan["new_component_role"]
@@ -1073,7 +1116,10 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
         route, selected, config = prepared
         for item in selected:
             if item["id"] in aligned:
-                plans[item["id"]] = reviewed_route(item, route)
+                if item["repair_plan"].get("wiring") and route.get("reviewed_plan") == item["repair_plan"]:
+                    plans[item["id"]] = route
+                else:
+                    plans[item["id"]] = reviewed_route(item, route)
         if config:
             matched = row.get("diagnostic_match", {}).get("item_id") or selected[0]["id"]
             guards[matched] = config
@@ -1103,7 +1149,7 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
         key = item["id"]
         if key in plans or key in considered or key not in aligned:
             continue
-        if item["feasibility"]["status"] == "impossible" or item["feasibility"].get("incomplete"):
+        if item["feasibility"].get("incomplete"):
             continue
         if initial_kind in ("keep", "defer") and primary_deferred.get(key) and item["feasibility"]["status"] == "possible":
             continue
@@ -1114,7 +1160,21 @@ async def route_case(call, spec, case, base, baseline_run, history, run_pipeline
             continue
         focus = {"items": [item], "candidate": None}
         try:
-            plan = await focused_repair_plan(call, case, base, baseline_run, item)
+            plan = None
+            if item["feasibility"]["status"] != "impossible":
+                plan = await focused_repair_plan(call, case, base, baseline_run, item)
+                if plan:
+                    plan["preserve"] = merge_preservation(plan["preserve"], decision.get("preserve", []))
+            failure = item.get("trial_feasibility", item["feasibility"])
+            if plan is None and not failure.get("incomplete"):
+                initial = reviewed_route(item)
+                initial["preserve"] = merge_preservation(initial["preserve"], decision.get("preserve", []))
+                contract = intervention_contract(initial, [item], base, case["id"], baseline_run)
+                plan = await alternative_route(call, spec, case, base, baseline_run, item, initial, contract, [],
+                                               {"stage": "feasibility", "reason": failure["reason"]},
+                                               reserve=2 * len(plans))
+                if plan is None and "replanning" in item:
+                    item["reason"] = item["replanning"].get("reason", failure["reason"])
             if plan:
                 prepared = await prepare_route(call, spec, case, base, baseline_run, run_pipeline, plan, focus, [item])
                 if prepared:

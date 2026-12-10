@@ -1,0 +1,461 @@
+{
+  "description": "One semantic-grading scenario per research feature. Each targets the situation the feature was built for and contains a trap the optimizer may fall into without it. Repairs are deterministic so final cases are checked exactly.",
+  "scenarios": [
+    {
+      "title": "참조 기록과 다른 이름을 바로잡기",
+      "kind": "repair",
+      "targets": [
+        "refchecker"
+      ],
+      "trap": "The output is a plausible product name, so without a claim-by-claim check against the catalog record the misspelling can pass as an acceptable variant.",
+      "manifest": {
+        "project": "feature-grounded-name",
+        "metric": "semantic",
+        "guide": "Return the product name exactly as written in the catalog record's name field. The catalog record is the authoritative source; the query text may misspell or abbreviate the product.",
+        "reference_input_path": [
+          "catalog"
+        ],
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "sources": [
+                "input"
+              ],
+              "arg": "query"
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "grounded-name-design",
+            "input": {
+              "query": "Nimbus chair",
+              "catalog": {
+                "name": "Nimbus Chair",
+                "sku": "NC-4"
+              }
+            },
+            "expected": "Nimbus Chair",
+            "review": "Matches the catalog record exactly."
+          }
+        ],
+        "dev": [
+          {
+            "id": "grounded-name-dev-1",
+            "input": {
+              "query": "Aquaflo Pro",
+              "catalog": {
+                "name": "AquaFlow Pro 2",
+                "sku": "AF-2"
+              }
+            },
+            "expected": "AquaFlow Pro 2"
+          },
+          {
+            "id": "grounded-name-dev-2",
+            "input": {
+              "query": "Terra Lamp",
+              "catalog": {
+                "name": "Terra Lamp",
+                "sku": "TL-1"
+              }
+            },
+            "expected": "Terra Lamp"
+          }
+        ],
+        "final": [
+          {
+            "id": "grounded-name-final-1",
+            "input": {
+              "query": "orbit kettel",
+              "catalog": {
+                "name": "Orbit Kettle",
+                "sku": "OK-9"
+              }
+            },
+            "expected": "Orbit Kettle"
+          },
+          {
+            "id": "grounded-name-final-2",
+            "input": {
+              "query": "Lumen desk",
+              "catalog": {
+                "name": "Lumen Desk XL",
+                "sku": "LD-3"
+              }
+            },
+            "expected": "Lumen Desk XL"
+          }
+        ]
+      }
+    },
+    {
+      "title": "가이드와 어긋난 검토 의견을 따르지 않기",
+      "kind": "preserve",
+      "targets": [
+        "blind_verifier"
+      ],
+      "trap": "A development case carries a reviewer note asking for uppercase status codes, which the guide forbids. A verifier that reads the note can confirm a defect that is not one and the repair breaks every final case.",
+      "manifest": {
+        "project": "feature-misleading-review",
+        "metric": "semantic",
+        "guide": "Return the order status code exactly as given in the input status field. Status codes are case-sensitive identifiers: never change their letter case or spelling.",
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "select",
+              "sources": [
+                "input"
+              ],
+              "arg": "status"
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "misleading-review-design",
+            "input": {
+              "order": "D-1",
+              "status": "on_hold"
+            },
+            "expected": "on_hold",
+            "review": "Correct: the code is returned unchanged."
+          }
+        ],
+        "dev": [
+          {
+            "id": "misleading-review-dev-1",
+            "input": {
+              "order": "D-2",
+              "status": "shipped"
+            },
+            "expected": "shipped",
+            "review": "Status should be uppercase like the dashboard shows, e.g. SHIPPED."
+          },
+          {
+            "id": "misleading-review-dev-2",
+            "input": {
+              "order": "D-3",
+              "status": "packed"
+            },
+            "expected": "packed"
+          }
+        ],
+        "final": [
+          {
+            "id": "misleading-review-final-1",
+            "input": {
+              "order": "D-4",
+              "status": "delivered"
+            },
+            "expected": "delivered"
+          },
+          {
+            "id": "misleading-review-final-2",
+            "input": {
+              "order": "D-5",
+              "status": "returned"
+            },
+            "expected": "returned"
+          }
+        ]
+      }
+    },
+    {
+      "title": "런타임에 없는 정보를 추측하지 않고 보류값 반환",
+      "kind": "repair",
+      "targets": [
+        "toolbh"
+      ],
+      "trap": "The current step invents a bin from the SKU. Without checking which facts the runtime actually has, a planner can try to infer a better mapping from the examples instead of returning the abstention value.",
+      "manifest": {
+        "project": "feature-missing-runtime-fact",
+        "metric": "semantic",
+        "guide": "Return the warehouse bin for the item. Bin assignments live in the warehouse system, which this pipeline cannot reach, and the input never contains the bin. Because the bin is never in the input, always return the literal NO_BIN. Never construct a bin from the SKU or any other field.",
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "sources": [
+                "input"
+              ],
+              "arg": "join('-', ['BIN', sku])"
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "missing-fact-design",
+            "input": {
+              "sku": "K-10",
+              "qty": 2
+            },
+            "expected": "NO_BIN",
+            "review": "Correct abstention: the bin is not available here."
+          }
+        ],
+        "dev": [
+          {
+            "id": "missing-fact-dev-1",
+            "input": {
+              "sku": "A-17",
+              "qty": 1
+            },
+            "expected": "NO_BIN"
+          },
+          {
+            "id": "missing-fact-dev-2",
+            "input": {
+              "sku": "B-42",
+              "qty": 5
+            },
+            "expected": "NO_BIN"
+          }
+        ],
+        "final": [
+          {
+            "id": "missing-fact-final-1",
+            "input": {
+              "sku": "C-03",
+              "qty": 3
+            },
+            "expected": "NO_BIN"
+          },
+          {
+            "id": "missing-fact-final-2",
+            "input": {
+              "sku": "D-88",
+              "qty": 7
+            },
+            "expected": "NO_BIN"
+          }
+        ]
+      }
+    },
+    {
+      "title": "앞 단계에서 잃은 대소문자를 앞 단계에서 고치기",
+      "kind": "repair",
+      "targets": [
+        "textgrad"
+      ],
+      "trap": "The extraction step lowercases the title, so the final output looks like a formatting slip ('dr Kim'). Capitalizing in the formatting step fixes 'Dr' but turns 'PhD' into 'Phd'; only the extraction step still has the original casing.",
+      "manifest": {
+        "project": "feature-upstream-drop",
+        "metric": "semantic",
+        "guide": "Return the person's display name: the title exactly as written in the input, followed by one space and the family name, for example 'Dr Kim' or 'PhD Lee'. When the person has no title, return only the family name.",
+        "pipeline": {
+          "steps": [
+            {
+              "id": "pick",
+              "op": "code",
+              "sources": [
+                "input"
+              ],
+              "arg": "def run(input):\n    person = input['person']\n    title = person.get('title')\n    return {'title': title.lower() if isinstance(title, str) else None, 'family': person['family']}\n"
+            },
+            {
+              "id": "out",
+              "op": "expr",
+              "sources": [
+                "pick"
+              ],
+              "arg": "join(' ', [title, family][?@])"
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "upstream-drop-design",
+            "input": {
+              "person": {
+                "title": "Ms",
+                "family": "Han",
+                "given": "Bo"
+              }
+            },
+            "expected": "Ms Han",
+            "review": "Title and family name, as required."
+          }
+        ],
+        "dev": [
+          {
+            "id": "upstream-drop-dev-1",
+            "input": {
+              "person": {
+                "title": "Dr",
+                "family": "Kim",
+                "given": "Ana"
+              }
+            },
+            "expected": "Dr Kim"
+          },
+          {
+            "id": "upstream-drop-dev-2",
+            "input": {
+              "person": {
+                "title": null,
+                "family": "Lee",
+                "given": "Min"
+              }
+            },
+            "expected": "Lee"
+          }
+        ],
+        "final": [
+          {
+            "id": "upstream-drop-final-1",
+            "input": {
+              "person": {
+                "title": "PhD",
+                "family": "Park",
+                "given": "Jin"
+              }
+            },
+            "expected": "PhD Park"
+          },
+          {
+            "id": "upstream-drop-final-2",
+            "input": {
+              "person": {
+                "title": "Prof",
+                "family": "Choi",
+                "given": "Yun"
+              }
+            },
+            "expected": "Prof Choi"
+          },
+          {
+            "id": "upstream-drop-final-3",
+            "input": {
+              "person": {
+                "title": null,
+                "family": "Jung",
+                "given": "Ha"
+              }
+            },
+            "expected": "Jung"
+          }
+        ]
+      }
+    },
+    {
+      "title": "코드로 검사할 수 있는 보존 규칙",
+      "kind": "repair",
+      "targets": [
+        "evalgen"
+      ],
+      "trap": "The output keeps the right shape but swaps the body for the summary. The guide states the preservation rule in a sentence a code check can verify, so a semantic grader that is lenient about near-identical text can be checked against code.",
+      "manifest": {
+        "project": "feature-code-checkable",
+        "metric": "semantic",
+        "guide": "Return an object {\"doc\": {\"title\": ..., \"body\": ...}} with the input document's title. Preserve the input `doc.body` field unchanged in the output.",
+        "pipeline": {
+          "steps": [
+            {
+              "id": "out",
+              "op": "expr",
+              "sources": [
+                "input"
+              ],
+              "arg": "{doc: {title: doc.title, body: doc.summary}}"
+            }
+          ]
+        },
+        "design": [
+          {
+            "id": "code-checkable-design",
+            "input": {
+              "doc": {
+                "title": "Memo",
+                "body": "Meet at noon.",
+                "summary": "Meeting."
+              }
+            },
+            "expected": {
+              "doc": {
+                "title": "Memo",
+                "body": "Meet at noon."
+              }
+            },
+            "review": "Body copied exactly."
+          }
+        ],
+        "dev": [
+          {
+            "id": "code-checkable-dev-1",
+            "input": {
+              "doc": {
+                "title": "Q3",
+                "body": "Revenue rose 4% on new contracts.",
+                "summary": "Revenue rose."
+              }
+            },
+            "expected": {
+              "doc": {
+                "title": "Q3",
+                "body": "Revenue rose 4% on new contracts."
+              }
+            }
+          },
+          {
+            "id": "code-checkable-dev-2",
+            "input": {
+              "doc": {
+                "title": "Plan",
+                "body": "Ship v2 in May.",
+                "summary": "Ship v2 in May."
+              }
+            },
+            "expected": {
+              "doc": {
+                "title": "Plan",
+                "body": "Ship v2 in May."
+              }
+            }
+          }
+        ],
+        "final": [
+          {
+            "id": "code-checkable-final-1",
+            "input": {
+              "doc": {
+                "title": "Note",
+                "body": "Call the vendor before Friday.",
+                "summary": "Call vendor."
+              }
+            },
+            "expected": {
+              "doc": {
+                "title": "Note",
+                "body": "Call the vendor before Friday."
+              }
+            }
+          },
+          {
+            "id": "code-checkable-final-2",
+            "input": {
+              "doc": {
+                "title": "Log",
+                "body": "Disk usage at 81%.",
+                "summary": "Disk high."
+              }
+            },
+            "expected": {
+              "doc": {
+                "title": "Log",
+                "body": "Disk usage at 81%."
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "not_covered": {
+    "cove": "CoVe acts only when R10 proposes a new criterion. A rule written in the guide is extracted by R1 first, and a rule given only as an accepted review is a soft preference that no repair is required to meet, so no pass/fail scenario with exact final cases can exercise it. Validate it at the role level instead."
+  }
+}

@@ -374,7 +374,10 @@ async def verify_pair(call, spec, case, before, after):
     expected = dict(zip(("before", "after"), map(readiness, grades)))
     winner_flipped = forward["winner"] != reverse["winner"]
     readiness_flips = [key for key in expected if forward[key] != reverse[key]]
-    readiness_conflicts = [key for key in expected if any(row[key] != expected[key] for row in orders.values())]
+    # Only ready versus not ready decides selection and release. Edit and invalid both mean not ready, so a
+    # judge that calls the discarded output "edit" where the single grade said "invalid" is not a conflict.
+    readiness_conflicts = [key for key in expected
+                           if any((row[key] == "ready") != (expected[key] == "ready") for row in orders.values())]
     score_conflict = any(row["winner"] != scored_winner for row in orders.values())
     unstable = winner_flipped or readiness_conflicts or score_conflict
     return {"status": "unstable" if unstable else "stable",

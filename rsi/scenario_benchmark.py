@@ -19,12 +19,13 @@ MAX_CALLS = 56
 ROUNDS = 2
 
 
-def read_catalog():
-    data = json.loads(CATALOG.read_text())
+def read_catalog(path=CATALOG):
+    path = Path(path)
+    data = json.loads(path.read_text())
     scenarios = []
     for row in data["scenarios"]:
         if "manifest_file" in row:
-            manifest = json.loads((CATALOG.parent / row["manifest_file"]).read_text())
+            manifest = json.loads((path.parent / row["manifest_file"]).read_text())
             row = {**row, "manifest": manifest}
         validate_manifest(row["manifest"])
         scenarios.append(row)
@@ -166,7 +167,7 @@ async def run_suite(scenarios, config, directory, env_file=None, *, concurrency=
 
 
 async def main(args):
-    scenarios = read_catalog()
+    scenarios = read_catalog(args.catalog)
     for scenario in scenarios:
         await check_initial(scenario)
     if args.check_only:
@@ -185,6 +186,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--output", type=Path, help="isolated benchmark results directory")
     group.add_argument("--check-only", action="store_true")
+    parser.add_argument("--catalog", type=Path, default=CATALOG, help="scenario catalog to run")
     parser.add_argument("--max-calls", type=int, default=MAX_CALLS, help="request limit per scenario")
     parser.add_argument("--env-file", type=Path, help="file with the Azure endpoint and key")
     parser.add_argument("--research-features", choices=("baseline",),

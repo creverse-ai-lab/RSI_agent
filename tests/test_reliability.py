@@ -108,3 +108,33 @@ class ReliabilityTest(unittest.IsolatedAsyncioTestCase):
         first = {**old, "score": 0.5, "readiness": "edit", "violations": ["G1", "G2"]}
         self.assertEqual(repeat_status(first, {**first, "reason": "rephrased", "violations": ["G2", "G1"]}), "stable")
         self.assertEqual(repeat_status(first, {**first, "readiness": "invalid"}), "unstable")
+
+
+class StabilityLevelTest(unittest.IsolatedAsyncioTestCase):
+    """Found by the feature scenarios: label differences that change no decision blocked correct repairs."""
+
+    async def test_edit_versus_invalid_on_the_discarded_output_is_not_instability(self):
+        from rsi.reliability import verify_pair
+        spec = {"metric": "semantic", "guide": "Return the catalog name."}
+        before = {"output": "Aquaflo Pro", "grade": {"score": 0, "readiness": "invalid", "violations": ["G1"], "reason": "r"}}
+        after = {"output": "AquaFlow Pro 2", "grade": {"score": 1, "readiness": "ready", "violations": [], "reason": "r"}}
+
+        def judge(label_for_old):
+            async def call(role, payload):
+                old_is_a = payload["A"] == "Aquaflo Pro"
+                return {"winner": "B" if old_is_a else "A", "reason": "the catalog name wins",
+                        "A": label_for_old if old_is_a else "ready", "B": "ready" if old_is_a else label_for_old}
+            return call
+        result = await verify_pair(judge("edit"), spec, {"input": {}}, before, after)
+        self.assertEqual(result["status"], "stable")
+        # Calling the discarded output ready would change the decision, so that still counts.
+        result = await verify_pair(judge("ready"), spec, {"input": {}}, before, after)
+        self.assertEqual(result["status"], "unstable")
+
+    def test_compact_json_excerpt_is_found_in_a_structured_value(self):
+        from rsi.cases import evidence_at
+        row = {"id": "pick", "output": {"family": "Kim"}}
+        self.assertEqual(evidence_at(row, {"path": ["output"], "excerpt": '{"family":"Kim"}'})["excerpt"], '{"family":"Kim"}')
+        self.assertEqual(evidence_at(row, {"path": ["output"], "excerpt": '"family": "Kim"'})["path"], ["output"])
+        with self.assertRaises(ValueError):
+            evidence_at(row, {"path": ["output"], "excerpt": '{"family":"Lee"}'})

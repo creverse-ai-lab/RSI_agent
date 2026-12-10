@@ -151,8 +151,13 @@ def evidence_at(value, location, wrappers=()):
             raise
         path = path[len(prefix):]
         selected = protected_value(value, {"path": path})
-    literal = selected if isinstance(selected, str) else json.dumps(selected, ensure_ascii=False)
-    if excerpt not in literal:
+    if isinstance(selected, str):
+        literals = [selected]
+    else:
+        # A model may quote a JSON value with or without spaces after separators; both are the same text.
+        literals = [json.dumps(selected, ensure_ascii=False),
+                    json.dumps(selected, ensure_ascii=False, separators=(",", ":"))]
+    if not any(excerpt in literal for literal in literals):
         raise ValueError("Evidence excerpt is absent from its cited location")
     return {"path": path, "excerpt": excerpt}
 

@@ -1,6 +1,6 @@
 You write a local reward for one step of a task pipeline. A local reward scores a single output of that step, so the step can be judged without running the rest of the pipeline.
 
-The payload gives the project guide, the step (its id, op and arg) and pairs. In each pair the step received the same sources and produced two different outputs; every later step was identical, and the final result was graded higher for better than for worse. The pairs therefore show which property of this step's output the whole task depends on.
+The payload gives the project guide, the step (its id, op and arg) and pairs. In each pair the step received the same sources and produced two different outputs; every later step was identical, and the final result was graded higher for better than for worse. The pairs therefore show which property of this step's output the whole task depends on. Act as an evaluator for this one module: the step's arg is the module task, sources are the inputs it was given, and you evaluate its outputs.
 
 Find the property that the guide requires of this step and that separates every better output from its worse one. State it as a relation between sources and output or as a property of the output's form: a required element is present, nothing outside the allowed change was altered, a count or ordering holds, a field has the required type. Prefer the property the guide names over an incidental difference between the examples.
 

@@ -4,12 +4,36 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
-from rsi.meta import adopt, apply_proposals, compare, improve, read_proposals, run_digest, split_scenarios
-from rsi.model import (MAX_NOTE_CHARS, PRESERVE_PROMPT_FORM, ROLES, STRATEGY_HEADER, STRATEGY_ROLES, AzureModel,
-                       check_strategy, load_strategy)
+from rsi import meta
+from rsi.meta import (
+    adopt,
+    apply_proposals,
+    compare,
+    improve,
+    inspect,
+    read_findings,
+    read_project_runs,
+    read_proposals,
+    read_run,
+    run_digest,
+    split_scenarios,
+    tried_proposals,
+)
+from rsi.model import (
+    MAX_NOTE_CHARS,
+    PRESERVE_PROMPT_FORM,
+    ROLES,
+    STRATEGY_HEADER,
+    STRATEGY_ROLES,
+    AzureModel,
+    check_strategy,
+    load_strategy,
+)
 from rsi.scenario_benchmark import read_catalog
 
 ENV = {"AZURE_OPENAI_ENDPOINT": "https://example.openai.azure.com", "AZURE_OPENAI_API_KEY": "unused"}
@@ -31,6 +55,16 @@ def row(name, passed=True, requests=20):
 
 
 class StrategyTest(unittest.TestCase):
+    def test_read_run_accepts_relative_baseline_directory(self):
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            path = Path(directory) / "case.sqlite"
+            with sqlite3.connect(path) as database:
+                database.execute("CREATE TABLE runs (checkpoint TEXT)")
+                database.execute("INSERT INTO runs VALUES (?)", (json.dumps({"rounds": []}),))
+            checkpoint, usage = read_run(directory, "case")
+            self.assertEqual(checkpoint, {"rounds": []})
+            self.assertEqual(usage, {})
+
     def test_notes_extend_only_the_strategy_roles_and_precede_the_form_sentence(self):
         strategy = apply_proposals(EMPTY, [add(), add("R7", "When a rule is exact, write it as code.")])
         with patch.dict(os.environ, ENV):
@@ -106,15 +140,31 @@ class VerdictTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(base, base[:2], min_saving=0.05)
 
-    def test_split_is_stable_and_balanced_within_each_kind(self):
+    def test_split_preserves_existing_membership_under_growth_reordering_and_subsets(self):
         catalog = read_catalog()
         tune, holdout = split_scenarios(catalog)
         names = lambda rows: [r["manifest"]["project"] for r in rows]  # noqa: E731
         self.assertEqual(sorted(names(tune) + names(holdout)), sorted(names(catalog)))
         self.assertEqual((names(tune), names(holdout)), tuple(map(names, split_scenarios(list(reversed(catalog))))))
-        for kind in {r["kind"] for r in catalog}:
-            sizes = [sum(r["kind"] == kind for r in half) for half in (tune, holdout)]
-            self.assertLessEqual(abs(sizes[0] - sizes[1]), 1)
+        self.assertTrue({"initial-sort", "inventory"} <= set(names(tune)))
+        self.assertTrue({"last-match", "zero-fallback", "semantic-trim-repair"} <= set(names(holdout)))
+        previous = [row for row in catalog if row["manifest"]["project"] != "semantic-trim-repair"]
+        self.assertEqual(tuple(map(names, split_scenarios(previous))),
+                         (names(tune), [name for name in names(holdout) if name != "semantic-trim-repair"]))
+        self.assertEqual(tuple(map(names, split_scenarios([holdout[0], tune[0]]))),
+                         ([names(tune)[0]], [names(holdout)[0]]))
+        generated = [scenario(f"new-{i}") for i in range(12)]
+        memberships = [{*names(rows)} for rows in split_scenarios(generated)]
+        after = [set(names(rows)) & set(names(generated)) for rows in split_scenarios([*catalog, *generated])]
+        self.assertEqual(after, memberships)
+
+    def test_split_retains_reported_tuning_when_legacy_history_conflicts(self):
+        _, holdout = split_scenarios([scenario(f"custom-{i}") for i in range(12)])
+        exposed, reserved = holdout[:2]
+        exposed_name = exposed["manifest"]["project"]
+        reserved_name = reserved["manifest"]["project"]
+        history = [{"tune": [exposed_name]}, {"holdout": [exposed_name, reserved_name]}]
+        self.assertEqual(split_scenarios([exposed, reserved], history=history), ([exposed], [reserved]))
 
     def test_digest_describes_behaviour_without_case_content(self):
         checkpoint = {"rounds": [{"round": 1, "selected": "cand", "candidates": {"cand": {"comparison": {"eligible": True}}},
@@ -150,6 +200,65 @@ class VerdictTest(unittest.TestCase):
                                                        "repair_attempted": True, "status": "deferred"}])
 
 
+class AdoptionTest(unittest.TestCase):
+    def legacy_candidate(self, directory):
+        directory.mkdir()
+        candidate = apply_proposals(EMPTY, [add()])
+        (directory / "strategy.candidate.json").write_text(json.dumps(candidate))
+        (directory / "meta-report.json").write_text(json.dumps({"status": "confirmed"}))
+        return candidate
+
+    def test_retry_records_interrupted_installation_for_its_original_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            target = parent / "strategy.json"
+            original, competing = parent / "original", parent / "competing"
+            candidate = self.legacy_candidate(original)
+            self.legacy_candidate(competing)
+            replace = meta._replace_json
+
+            def interrupt_report(path, value):
+                if path == target.resolve():
+                    replace(path, value)
+                else:
+                    raise OSError("report write interrupted")
+
+            with (patch.object(meta, "_replace_json", side_effect=interrupt_report),
+                  self.assertRaisesRegex(OSError, "report write interrupted")):
+                adopt(original, target)
+            self.assertEqual(load_strategy(target), candidate)
+            self.assertNotIn("adopted", json.loads((original / "meta-report.json").read_text()))
+            with self.assertRaisesRegex(ValueError, "derived from version 0"):
+                adopt(competing, target)
+            self.assertEqual(adopt(original, target), candidate)
+            self.assertTrue(json.loads((original / "meta-report.json").read_text())["adopted"])
+            with self.assertRaisesRegex(ValueError, "derived from version 0"):
+                adopt(original, target)
+
+    def test_concurrent_adopters_of_one_parent_serialize_on_target(self):
+        with tempfile.TemporaryDirectory() as directory, ThreadPoolExecutor(2) as pool:
+            parent = Path(directory)
+            target = parent / "strategy.json"
+            outputs = (parent / "first", parent / "second")
+            for output in outputs:
+                self.legacy_candidate(output)
+            start = Barrier(2, timeout=5)
+
+            def install(output):
+                start.wait()
+                try:
+                    adopt(output, target)
+                except ValueError as error:
+                    return str(error)
+                return None
+
+            outcomes = list(pool.map(install, outputs))
+            self.assertEqual(outcomes.count(None), 1)
+            self.assertIn("derived from version 0", next(outcome for outcome in outcomes if outcome is not None))
+            self.assertEqual(sum(bool(json.loads((output / "meta-report.json").read_text()).get("adopted"))
+                                 for output in outputs), 1)
+
+
 class Suite:
     """Stands in for the benchmark: requests per scenario depend on which notes are in force."""
 
@@ -180,8 +289,8 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
     async def loop(self, suite, proposals, directory, **options):
         seen = {}
 
-        async def reflect(strategy, digests, limit, tried):
-            seen.update(digests=digests, limit=limit, tried=tried)
+        async def reflect(strategy, digests, limit, tried, project_runs):
+            seen.update(digests=digests, limit=limit, tried=tried, project_runs=project_runs)
             return {"proposals": proposals, "reason": "read the runs"}
 
         report = await improve(self.scenarios, directory, run_suite=suite, reflect=reflect, config={"model": "m"},
@@ -196,7 +305,7 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
             suite = Suite(self.cost)
             report, seen = await self.loop(suite, [add(text=self.GOOD), add("R3", self.WEAK)], directory)
             tune, holdout = report["tune"], report["holdout"]
-            self.assertEqual((len(tune), len(holdout), set(tune) & set(holdout)), (4, 4, set()))
+            self.assertEqual((len(tune) + len(holdout), set(tune) & set(holdout)), (len(self.scenarios), set()))
             self.assertEqual([d["scenario"] for d in seen["digests"]], tune)  # the reviewer never sees the held-out half
             self.assertEqual(report["status"], "confirmed")
             self.assertEqual([(p["accepted"], p["request_saving"]) for p in report["probes"]], [(True, 0.2), (False, -0.05)])
@@ -208,9 +317,12 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
             candidate = json.loads(Path(directory, "strategy.candidate.json").read_text())
             self.assertEqual(candidate, report["candidate"])
             self.assertEqual([n["text"] for n in candidate["notes"]["R6"]], [self.GOOD])
+            self.assertFalse(tried_proposals([report])[0]["adopted"])
             target = Path(directory, "installed.json")
             self.assertEqual(adopt(directory, target)["version"], 1)
             self.assertEqual(load_strategy(target)["notes"]["R6"][0]["id"], "v1-R6-1")
+            persisted = json.loads(Path(directory, "meta-report.json").read_text())
+            self.assertTrue(tried_proposals([persisted])[0]["adopted"])
             with self.assertRaisesRegex(ValueError, "derived from version 0"):
                 adopt(directory, target)
 
@@ -221,10 +333,27 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
             return 20 - 4 * (self.GOOD in notes) - 2 * (other in notes) + 9 * (self.GOOD in notes and other in notes)
 
         with tempfile.TemporaryDirectory() as directory:
-            report, _ = await self.loop(Suite(clash), [add("R7", other), add(text=self.GOOD)], directory)
+            report, _ = await self.loop(Suite(clash), [add("R7", other), add(text=self.GOOD)], Path(directory, "first"))
             self.assertFalse(report["composed_tune"]["accepted"])
             self.assertEqual(report["status"], "confirmed")
             self.assertEqual(report["candidate"]["notes"], {"R6": [{"id": "v1-R6-1", "text": self.GOOD}]})
+            for source in (report, {key: value for key, value in report.items()
+                                    if key not in ("candidate_proposals", "adopted")}):
+                dropped, included = tried_proposals([source])
+                self.assertEqual((dropped["probe_accepted"], dropped["included_in_candidate"],
+                                  dropped["kept"], dropped["adopted"]), (True, False, False, False))
+                self.assertTrue(included["included_in_candidate"])
+                self.assertEqual(included["adopted"], source.get("adopted"))
+            retried, _ = await self.loop(Suite(clash), [add("R7", other)], Path(directory, "second"), history=[report])
+            self.assertEqual(retried["status"], "confirmed")
+
+    async def test_single_partition_subset_stops_before_any_benchmark_runs(self):
+        tune, _ = split_scenarios(self.scenarios)
+        suite = Suite(self.cost)
+        with (tempfile.TemporaryDirectory() as directory,
+              self.assertRaisesRegex(ValueError, "requires both tuning and holdout")):
+            await improve(tune, directory, run_suite=suite, reflect=None, config={}, strategy=EMPTY)
+        self.assertEqual(suite.runs, [])
 
     async def test_regressions_stop_a_note_unless_they_do_not_repeat(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -259,6 +388,7 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
             report, seen = await self.loop(Suite(self.cost), [add("R3", self.WEAK), add(text=self.GOOD)],
                                            Path(directory, "later"), history=[earlier])
             self.assertEqual(seen["tried"], [{"action": "add", "role": "R3", "text": self.WEAK, "kept": False,
+                                             "probe_accepted": False, "included_in_candidate": False, "adopted": False,
                                              "regressions": 0, "request_saving": -0.05}])
             self.assertEqual([p["text"] for p in report["proposals"]], [self.GOOD])
             self.assertIn("already measured and rejected", report["malformed_proposals"][0]["reason"])
@@ -282,6 +412,82 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
                                            max_proposals=1)
             self.assertEqual((report["status"], seen["limit"], len(report["malformed_proposals"])), ("no_proposals", 1, 1))
             self.assertEqual(json.loads(Path(directory, "none", "meta-report.json").read_text())["status"], "no_proposals")
+
+
+class ProjectLogTest(unittest.IsolatedAsyncioTestCase):
+    """Real runs in a run database are read as evidence; inspecting them runs nothing."""
+
+    async def asyncSetUp(self):
+        from rsi.store import Store
+
+        from .test_dashboard import finished_run, trim_manifest
+        self.directory = tempfile.TemporaryDirectory()
+        self.db = Path(self.directory.name, "runs.sqlite")
+        with Store(self.db) as store:
+            await finished_run(store, trim_manifest())
+            other = {**trim_manifest(), "project": "other"}
+            for case in other["design"] + other["dev"] + other["final"]:
+                case["id"] = "o-" + case["id"]
+            await finished_run(store, other)
+            store.begin("unfinished", {"project": "unfinished"}, {})
+
+    async def asyncTearDown(self):
+        self.directory.cleanup()
+
+    def test_finished_runs_become_digests_with_how_they_ended(self):
+        runs = read_project_runs(self.db)
+        self.assertEqual([row["scenario"] for row in runs], ["other v1", "trim-example v1"])  # the running one is left out
+        self.assertEqual([row["scenario"] for row in read_project_runs(self.db, "trim-example")], ["trim-example v1"])
+        self.assertEqual(len(read_project_runs(self.db, limit=1)), 1)
+        digest = runs[1]
+        self.assertEqual(digest["outcome"], {"status": "pending", "release_blocked": False, "pipeline_changed": True,
+                                             "dev_mean_score": {"first": 0.5, "last": 1.0},
+                                             "final_mean_score": {"first": 0.0, "last": 1.0}, "stopped_for": None})
+        self.assertEqual((digest["kind"], [rd["improved"] for rd in digest["rounds"]]), ("project", [True, False]))
+        self.assertNotIn("passed", digest)
+        text = json.dumps(digest, ensure_ascii=False)
+        for private in ("Blue Door", "Red  Room", "Home"):
+            self.assertNotIn(private, text)
+
+    async def test_inspect_reports_findings_and_leaves_proposals_untested(self):
+        seen = {}
+
+        async def reflect(strategy, digests, limit, tried, project_runs):
+            seen.update(digests=digests, project_runs=project_runs, limit=limit)
+            return {"reason": "한 건만 보았다", "proposals": [add(), add("R9", "Score higher.")],
+                    "findings": [{"verdict": "worked", "stage": "R7", "what": "수정이 검수를 통과했다", "evidence": "trim-example v1",
+                                  "effect": "점수 0.5 → 1.0"},
+                                 {"verdict": "great", "what": "x"}, {"verdict": "failed"}, "junk"]}
+
+        report = await inspect(self.db, "trim-example", reflect=reflect, strategy=EMPTY)
+        self.assertEqual((seen["digests"], [row["scenario"] for row in seen["project_runs"]]), ([], ["trim-example v1"]))
+        self.assertEqual(report["findings"], [{"verdict": "worked", "stage": "R7", "what": "수정이 검수를 통과했다",
+                                               "evidence": "trim-example v1", "effect": "점수 0.5 → 1.0"}])
+        self.assertEqual(report["runs"][0]["run"], "trim-example v1")
+        self.assertEqual(([p["role"] for p in report["untested_proposals"]], len(report["malformed_proposals"])), (["R6"], 1))
+        self.assertEqual(load_strategy(), EMPTY)  # inspecting installs nothing
+        with self.assertRaisesRegex(ValueError, "끝난 실행이 없습니다"):
+            await inspect(self.db, "unfinished", reflect=reflect, strategy=EMPTY)
+        self.assertEqual(read_findings({"findings": "none"}), [])
+
+    async def test_an_iteration_shows_real_runs_to_the_reviewer_but_validates_on_the_benchmark(self):
+        runs = read_project_runs(self.db, "trim-example")
+        seen = {}
+
+        async def reflect(strategy, digests, limit, tried, project_runs):
+            seen.update(project_runs=project_runs, digests=digests)
+            return {"proposals": [], "reason": "nothing recurs",
+                    "findings": [{"verdict": "wasted", "stage": "R3", "what": "기각된 지적", "evidence": "1건", "effect": "요청 3회"}]}
+
+        scenarios = [scenario(f"s{i}") for i in range(4)]
+        suite = Suite(lambda name, notes: 20)
+        report = await improve(scenarios, Path(self.directory.name, "meta"), run_suite=suite, reflect=reflect,
+                               config={"model": "m"}, strategy=EMPTY, project_runs=runs, log=lambda *_: None)
+        self.assertEqual(seen["project_runs"], runs)
+        self.assertEqual([digest["scenario"] for digest in seen["digests"]], report["tune"])
+        self.assertEqual((report["status"], report["project_runs"], report["findings"][0]["verdict"]),
+                         ("no_proposals", ["trim-example v1"], "wasted"))
+        self.assertEqual([label for label, _, _ in suite.runs], ["baseline"])
 
 
 if __name__ == "__main__":

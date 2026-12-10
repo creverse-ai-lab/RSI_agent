@@ -26,6 +26,7 @@ class CaseState(TypedDict, total=False):
     case_facts: dict | None
     fact_extraction_error: str | None
     experience: list
+    regression_checks: list
     step_rewards: dict | None
     # Working state.
     result: dict
@@ -54,7 +55,8 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
             call, state["spec"], state["case"], state["base"], state["baseline_run"], state["history"],
             state.get("remaining"), result, case_facts=state.get("case_facts"),
             fact_extraction_error=state.get("fact_extraction_error"), experience=state.get("experience") or (),
-            experience_limit=experience_limit, step_rewards=state.get("step_rewards"))
+            experience_limit=experience_limit, step_rewards=state.get("step_rewards"),
+            regression_checks=state.get("regression_checks") or ())
         return {"result": result, "routing": routing, "actionable_ids": ids}
 
     async def plan(state):
@@ -74,7 +76,8 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
     async def repair(state):
         result = state["result"]
         await stage_repair(call, state["spec"], state["case"], state["base"], state["baseline_run"], run_pipeline,
-                           state["history"], result, state["plans"], state["guards"], state.get("experience") or ())
+                           state["history"], result, state["plans"], state["guards"], state.get("experience") or (),
+                           regression_checks=state.get("regression_checks") or ())
         return {"result": result}
 
     async def finish(state):

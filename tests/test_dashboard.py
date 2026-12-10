@@ -145,13 +145,20 @@ def fake_command(db, manifest_path, options, env_file):
     return [sys.executable, "-c", script]
 
 
+async def fake_reader(role, payload):
+    if "nothing" in payload["files"][0]["text"]:
+        return {"pipeline": None, "reason": "No model call."}
+    return {"pipeline": {"steps": [{"id": "answer", "op": "llm", "sources": ["input"], "arg": "Answer {q}"}]},
+            "reason": "Answers a question.", "notes": ["one call"], "input_fields": [], "unsupported": []}
+
+
 class ServerTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.db = Path(self.directory.name, "runs.sqlite")
         with Store(self.db) as store:
             self.run_id = await finished_run(store, trim_manifest())
-        self.server, self.token = serve(self.db, port=0, command=fake_command)
+        self.server, self.token = serve(self.db, port=0, command=fake_command, importer=lambda: fake_reader)
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -186,7 +193,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         for field in ('id="project"', 'id="guide"', 'id="metric"', 'id="steps"', 'id="cases"', 'id="no-pipeline"'):
             self.assertIn(field, page)
         self.assertNotIn('id="manifest"', page)  # the single JSON box was replaced by separate inputs
-        self.assertEqual(examples["defaults"]["rounds"], 2)
+        self.assertEqual((examples["defaults"]["rounds"], examples["defaults"]["patience"]), (3, 2))
         self.assertEqual(json.loads(self.call("/api/examples/trim.json")[1])["project"], "trim-example")
         index = json.loads(self.call("/api/runs")[1])
         runs = index["runs"]
@@ -236,7 +243,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
     def test_a_started_run_is_validated_launched_and_tracked(self):
         bad = self.call("/api/run", {"manifest": {"project": "x"}}, token=self.token)
         self.assertEqual(bad[0], 400)
-        for options in ({"rounds": 4}, {"max_calls": 0}, {"model": "--help"}, {"prompt_form": "strict"}):
+        for options in ({"rounds": 11}, {"patience": 0}, {"max_calls": 0}, {"model": "--help"}, {"prompt_form": "strict"}):
             with self.subTest(options=options):
                 self.assertEqual(self.call("/api/run", {"manifest": trim_manifest(), "options": options}, token=self.token)[0], 400)
         status, body, _ = self.call("/api/run", {"manifest": trim_manifest(), "options": {"rounds": 1, "max_calls": 30}},
@@ -293,8 +300,19 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("구역 열이 없습니다", body)
         self.assertEqual(self.call("/api/cases/parse", {"name": "x.csv", "data": "@@"}, token=self.token)[0], 400)
 
+    def test_a_pipeline_is_read_from_uploaded_source(self):
+        files = {"files": [{"name": "graph.py", "text": "llm.invoke('Answer {q}')"}]}
+        self.assertEqual(self.call("/api/pipeline/import", files)[0], 403)
+        status, body, _ = self.call("/api/pipeline/import", files, token=self.token)
+        result = json.loads(body)
+        self.assertEqual((status, result["pipeline"]["steps"][0]["id"], result["notes"]), (200, "answer", ["one call"]))
+        empty = {"files": [{"name": "a.py", "text": "nothing here"}]}
+        self.assertIsNone(json.loads(self.call("/api/pipeline/import", empty, token=self.token)[1])["pipeline"])
+        self.assertEqual(self.call("/api/pipeline/import", {"files": []}, token=self.token)[0], 400)
+
     def test_run_options_have_safe_defaults(self):
-        self.assertEqual(read_options({}), {"rounds": 2, "max_calls": 100, "model": "gpt-6.1-sol", "prompt_form": "free"})
+        self.assertEqual(read_options({}), {"rounds": 3, "max_calls": 100, "model": "gpt-6.1-sol", "prompt_form": "free",
+                                            "patience": 2})
 
 
 if __name__ == "__main__":

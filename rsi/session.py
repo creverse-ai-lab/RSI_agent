@@ -10,7 +10,7 @@ from pathlib import Path
 
 from langgraph.types import Command
 
-from .workflow import build_graph
+from .workflow import DEFAULT_PATIENCE, build_graph
 
 
 def graph_db(run_db):
@@ -53,7 +53,7 @@ async def decide(store, run_db, run_id, decision):
     async with open_checkpointer(run_db) as saver:
         if saver is not None and await saver.aget_tuple(thread(run_id)) is not None:
             graph = build_graph(None, record["manifest"], store, run_id, None, record["config"].get("rounds", 3),
-                                checkpointer=saver)
+                                checkpointer=saver, patience=record["config"].get("patience", DEFAULT_PATIENCE))
             state = await graph.aget_state(thread(run_id))
             if "approval" in state.next:
                 await graph.ainvoke(Command(resume=decision), config=thread(run_id), durability="exit")

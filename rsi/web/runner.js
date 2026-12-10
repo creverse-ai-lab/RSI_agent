@@ -110,6 +110,40 @@
     return {...step, ...(kept.get(node) || {})};
   }
 
+  // ---- read an existing pipeline from its source code
+  const code = $("code-file");
+  $("code-upload").addEventListener("click", () => code.click());
+  code.addEventListener("change", async () => {
+    const chosen = [...code.files];
+    const [busy, result, problemBox] = [$("code-busy"), $("code-result"), $("code-error")];
+    problemBox.textContent = "";
+    result.replaceChildren();
+    if (!chosen.length) return;
+    $("code-upload").disabled = true;
+    busy.textContent = "읽는 중입니다. 길면 1분쯤 걸립니다.";
+    try {
+      const files = await Promise.all(chosen.map(async (file) => ({name: file.name, text: await file.text()})));
+      const data = await api("/api/pipeline/import", {files});
+      if (!data.pipeline) throw new Error("파이프라인을 찾지 못했습니다. " + data.reason);
+      $("steps").replaceChildren();
+      $("no-pipeline").checked = false;
+      for (const step of data.pipeline.steps) addStep(step);
+      togglePipeline();
+      const list = (title, rows) => rows.length ? [el("strong", {text: title}), el("ul", {}, rows.map((row) => el("li", {text: row})))] : [];
+      result.replaceChildren(
+        el("p", {}, el("strong", {text: `단계 ${data.pipeline.steps.length}개를 읽어 왔습니다. `}), data.reason),
+        ...list("입력으로 넣어야 하는 값", data.input_fields.map((row) => `${row.name}: ${row.description}`)),
+        ...list("옮기지 못한 부분 (원래 동작과 달라집니다)", data.unsupported.map((row) => `${row.what} (${row.where}) → ${row.effect}`)),
+        ...list("확인할 점", data.notes));
+      $("preview").open = false;
+    } catch (problem) {
+      problemBox.textContent = problem.message;
+    }
+    busy.textContent = "";
+    $("code-upload").disabled = false;
+    code.value = "";
+  });
+
   // ---- evaluation cases
   for (const [split, title, description] of SPLITS) {
     const list = el("div", {class: "list", "data-split": split});
@@ -227,6 +261,8 @@
   const {examples, defaults} = await api("/api/examples");
   $("model").value = defaults.model;
   $("max_calls").value = defaults.max_calls;
+  $("rounds").value = defaults.rounds;
+  $("patience").value = defaults.patience;
   for (const name of examples) $("example").append(el("option", {value: name, text: name}));
   $("example").addEventListener("change", async () => {
     if ($("example").value) fill(await api("/api/examples/" + encodeURIComponent($("example").value)));
@@ -293,7 +329,7 @@
     error.textContent = "";
     let manifest;
     try { manifest = collect(); } catch (problem) { return showError(problem); }
-    const options = {rounds: Number($("rounds").value), max_calls: Number($("max_calls").value),
+    const options = {rounds: Number($("rounds").value), patience: Number($("patience").value), max_calls: Number($("max_calls").value),
       model: $("model").value.trim(), prompt_form: $("prompt_form").value};
     start.disabled = true;
     try {

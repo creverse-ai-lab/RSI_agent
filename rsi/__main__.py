@@ -19,8 +19,9 @@ from .role_search import minimum_trials, search_roles, validate_role_search
 from .pipeline import execute
 from .store import Store
 from .usage import price_rates
+from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
-from .workflow import build_graph, checkpoint_pool, digest, validate_manifest
+from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, build_graph, checkpoint_pool, digest, validate_manifest
 
 
 def load(path):
@@ -39,6 +40,12 @@ def review(record, full=False, fact_labels=None):
         summary["role_parameters"] = parameters
     if "rsi_model_search" in cp and not full:
         summary["rsi_model_search"] = cp["rsi_model_search"]
+    if cp.get("human_attention"):
+        summary["human_attention"] = cp["human_attention"]
+    if "regression_checks" in cp:
+        summary["regression_checks"] = cp["regression_checks"]
+    if cp.get("final", {}).get("exposure"):
+        summary["final_exposure"] = cp["final"]["exposure"]
     if full:
         return {**summary, "checkpoint": cp}
     final = cp.get("final", {})
@@ -120,13 +127,19 @@ def review(record, full=False, fact_labels=None):
             "final_status": final.get("status", "complete") if final else None, "final": final.get("comparison")}
 
 
+def import_model(env_file, deployment=MODEL):
+    """A model client for one import: at most one retry, with room for long prompts in the answer."""
+    return AzureModel(env_file=env_file, model=deployment, max_calls=2,
+                      role_parameters={"IMPORT": {"max_output_tokens": OUTPUT_TOKENS}})
+
+
 def optimizer_version():
     files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / f for f in
               ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "replanning.py", "preservation.py", "model.py",
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
                "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
-               "session.py", "trial.py"))]
+               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({p.name: p.read_text() for p in files})
@@ -260,6 +273,13 @@ async def configure_run_roles(model, manifest, store, record, config):
 
 async def run(args, store):
     manifest = resolve_layers(load(args.manifest))
+    # Recorded in the stored manifest, so a resumed run keeps the criteria choices it was started with.
+    if getattr(args, "spec_from", None):
+        manifest["spec_from"] = args.spec_from
+    if getattr(args, "axis_review", False):
+        manifest["axis_review"] = True
+    if getattr(args, "focus_axis", None):
+        manifest["focus_axis"] = args.focus_axis
     validate_manifest(manifest)
     deployment = getattr(args, "model", MODEL)
     rates = price_rates(getattr(args, "usd_per_million", None), getattr(args, "cache_write_usd_per_million", None))
@@ -275,10 +295,15 @@ async def run(args, store):
         raise ValueError("Astra pricing requires --cache-write-usd-per-million")
     cfg = {"model": deployment, "rounds": args.rounds, "max_calls": args.max_calls,
            "concurrency": args.concurrency, "optimizer_version": optimizer_version()}
+    patience = getattr(args, "patience", DEFAULT_PATIENCE)
+    if patience < 1:
+        raise ValueError("--patience must be at least 1")
     prompt_form = getattr(args, "prompt_form", "free")
     if prompt_form != "free":
         # Recorded only when set, so earlier runs keep the configuration identity they were started with.
         cfg["prompt_form"] = prompt_form
+    if patience != DEFAULT_PATIENCE:
+        cfg["patience"] = patience
     if rates is not None:
         cfg["usd_per_million_tokens"] = rates
     if threshold is not None:
@@ -318,7 +343,7 @@ async def run(args, store):
                 # The graph pauses at its approval interrupt; `decide` resumes the same thread later.
                 async with open_checkpointer(store.path) as saver:
                     graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds,
-                                        checkpointer=saver)
+                                        checkpointer=saver, patience=patience)
                     await run_to_review(graph, run_id, cp, persistent=saver is not None)
         record = store.get(run_id)
     return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
@@ -331,8 +356,14 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     run_cmd = sub.add_parser("run")
     run_cmd.add_argument("manifest", type=Path)
-    run_cmd.add_argument("--rounds", type=int, choices=(1, 2, 3), default=3)
+    run_cmd.add_argument("--rounds", type=int, choices=range(1, MAX_ROUNDS + 1), default=3, metavar=f"1..{MAX_ROUNDS}",
+                         help="회차 수의 상한")
+    run_cmd.add_argument("--patience", type=int, default=DEFAULT_PATIENCE, metavar="N",
+                         help="지표가 N회차 연속 개선되지 않으면 멈추고 사람의 확인을 요청 (기본 2)")
     run_cmd.add_argument("--max-calls", type=int, default=300)
+    run_cmd.add_argument("--spec-from", metavar="RUN_ID", help="이전 실행의 평가 기준을 그대로 사용 (같은 가이드·지표만 허용)")
+    run_cmd.add_argument("--axis-review", action="store_true", help="채점표 자체의 품질을 한 번 검수해 보고 (채점표는 바꾸지 않음)")
+    run_cmd.add_argument("--focus-axis", metavar="auto|ID", help="회차마다 이 기준을 위반한 사례를 먼저 수정 (auto는 위반이 가장 많은 필수 기준)")
     run_cmd.add_argument("--concurrency", type=int, default=4)
     run_cmd.add_argument("--env-file", type=Path)
     run_cmd.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
@@ -361,6 +392,10 @@ def main():
     pool_check.add_argument("--parameters", action="append", type=Path, default=[])
     pool_check.add_argument("--max-calls", type=int, default=300)
     pool_check.add_argument("--case-id", help="지정한 개발 사례만 비교")
+    reader = sub.add_parser("import-pipeline", help="기존 파이프라인의 소스 코드를 읽어 이 도구의 단계 형식으로 변환")
+    reader.add_argument("files", nargs="+", type=Path, help="파이프라인 소스 파일 (최대 12개)")
+    reader.add_argument("--env-file", type=Path)
+    reader.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
     show = sub.add_parser("review")
     show.add_argument("run_id")
     detail = show.add_mutually_exclusive_group()
@@ -383,6 +418,13 @@ def main():
             print(json.dumps(data, ensure_ascii=False, indent=2))
             if not data["role_parameters"]:
                 parser.exit(2, "품질·비용 기준을 충족한 설정이 없습니다.\n")
+            return
+        if args.command == "import-pipeline":
+            files = [{"name": path.name, "text": path.read_text(encoding="utf-8")} for path in args.files]
+            data = asyncio.run(import_pipeline(import_model(args.env_file, args.model), files))
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            if data["pipeline"] is None:
+                parser.exit(2, "변환할 파이프라인을 찾지 못했습니다.\n")
             return
         if args.command == "pool-check":
             data = asyncio.run(check_pool(args))

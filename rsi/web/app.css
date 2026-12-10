@@ -83,6 +83,8 @@ label.check input { width: auto; }
 .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .filebox { border: 1px solid var(--grid); border-radius: 8px; padding: 12px 14px; margin: 8px 0 12px; background: var(--wash); }
 .filebox p { margin: 4px 0 10px; }
+.filebox ul { margin: 2px 0 8px; padding-left: 18px; }
+.filebox #code-result p { margin: 8px 0 6px; }
 .filebox .note, .filebox .error { margin: 8px 0 0; }
 .filebox .error:empty, .filebox .note:empty { display: none; }
 button.remove { align-self: end; color: var(--ink-2); padding: 6px 10px; }

@@ -269,6 +269,9 @@
       notices.push(el("div", {class: "notice critical"}, el("strong", {text: "배포 보류 사유"}),
         el("ul", {}, report.release.reasons.map((reason) => el("li", {text: reason})))));
     }
+    if (report.release.attention) {
+      notices.push(el("div", {class: "notice"}, el("strong", {text: "사람의 확인 요청 "}), report.release.attention.reason));
+    }
     if (report.run.status === "running") {
       notices.push(el("div", {class: "notice", text: `아직 실행 중입니다 (${PHASES[report.run.phase] || report.run.phase || "시작"}). 끝난 구간까지만 표시합니다.`}));
     }

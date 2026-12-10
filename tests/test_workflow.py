@@ -6,6 +6,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
+from rsi.__main__ import review
 from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 
@@ -146,7 +147,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         m = self.manifest
         with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
             record = store.begin("test", m, {})
-            app = build_graph(call, m, store, record["id"], None, 3)
+            app = build_graph(call, m, store, record["id"], None, 3, patience=3)
             # Simulate a process stopping just after the baseline checkpoint.
             async for _ in app.astream({"checkpoint": {}}):
                 if store.get(record["id"])["checkpoint"].get("phase") == "swarm":
@@ -158,6 +159,42 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["round"] for r in final["rounds"]], [1, 2, 3])
             self.assertEqual(sum(role == "R1" for role, _ in call.calls), 1)
             self.assertTrue(all("observation" in c for r in final["rounds"] for c in r["cases"]))
+
+    async def test_rounds_without_improvement_stop_and_ask_for_a_person(self):
+        class Observer(RoleFixture):
+            async def __call__(self, role, payload):
+                if role == "R6" and not payload.get("mode"):
+                    return {"route": "observe", "ids": [], "reason": "repeat probe",
+                            "hypothesis": "intermittent issue", "falsifier": "stable output"}
+                return await super().__call__(role, payload)
+
+        async def run(call, manifest, rounds, **options):
+            with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+                record = store.begin("test", manifest, {})
+                await build_graph(call, manifest, store, record["id"], None, rounds, **options).ainvoke({"checkpoint": {}})
+                return store.get(record["id"])
+
+        # Default patience: two rounds in a row without a better score end the run before the round limit.
+        record = await run(Observer(), self.manifest, 6)
+        cp = record["checkpoint"]
+        self.assertEqual([(r["round"], r["improved"]) for r in cp["rounds"]], [(1, False), (2, False)])
+        attention = cp["human_attention"]
+        self.assertEqual((attention["kind"], attention["rounds_without_improvement"], attention["patience"], attention["round"]),
+                         ("no_improvement", 2, 2, 2))
+        self.assertIn("2회차 연속 개선되지 않아", attention["reason"])
+        self.assertEqual(review(record)["human_attention"], attention)
+        self.assertEqual(record["status"], "pending")  # it still goes to a person's review
+        self.assertEqual(len((await run(Observer(), self.manifest, 6, patience=1))["checkpoint"]["rounds"]), 1)
+        self.assertEqual(len((await run(Observer(), self.manifest, 6, patience=4))["checkpoint"]["rounds"]), 4)
+        # An improving round resets the count, and a pipeline with nothing left to fix is not a stall.
+        cp = (await run(RoleFixture(), self.manifest, 6, patience=1))["checkpoint"]
+        self.assertEqual([r["improved"] for r in cp["rounds"]], [True, False])
+        self.assertNotIn("human_attention", cp)
+        for bad in (0, "2", -1):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "patience"):
+                build_graph(RoleFixture(), self.manifest, None, "r", None, 3, patience=bad)
+        with self.assertRaisesRegex(ValueError, "between 1 and 10"):
+            build_graph(RoleFixture(), self.manifest, None, "r", None, 11)
 
     async def test_missing_audit_cannot_promote_a_candidate(self):
         class MissingAudit(RoleFixture):

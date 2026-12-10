@@ -7,6 +7,7 @@ from typing import Annotated, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Send, interrupt
 
+from .axes import axis_regressions, axis_scores, fails_axis, frozen_criteria, pick_focus, review_axes
 from .case_graph import build_case_graph
 from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, extract_required_facts, new_case_result,
                     review_repair)
@@ -19,12 +20,14 @@ from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_c
 from .joint_search import apply_cost_objective, effective_id, hierarchical_variants, joint_rank, llm_steps, profile_variants, validate_joint_search
 from .optimization_layers import layer_enabled, resolve_layers
 from .profile_guard import guard_task_profiles
+from .regression_checks import learn_regression_checks, regression_failures
+from .trial import case_cost, final_reserve, left
 from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config, step_search_candidate
-from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, readiness,
+from .reliability import (async_verify_checks, is_ready, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import independent_frozen_diagnostic, scoped_hold
@@ -65,12 +68,21 @@ def validate_manifest(data):
             raise ValueError("reference_input_path must be a list of input object keys")
     if not isinstance(data.get("guide", ""), str) or data.get("metric", "semantic") not in ("exact", "semantic"):
         raise ValueError("provide a text guide and an exact or semantic metric")
+    if type(data.get("regression_checks", False)) is not bool:
+        raise ValueError("regression_checks must be true or false")
+    if data.get("regression_checks") and data.get("metric") != "exact":
+        raise ValueError("regression_checks requires an exact metric and labeled cases")
     validate_full_score_exception(data)
     validate_diagnostic(data)
     redesign_config(data)
     few_shot_config(data)
     memory_config(data)
     step_reward_config(data)
+    for name in ("spec_from", "focus_axis"):
+        if name in data and (not isinstance(data[name], str) or not data[name].strip()):
+            raise ValueError(f"{name} must be a nonempty string")
+    if type(data.get("axis_review", False)) is not bool:
+        raise ValueError("axis_review must be true or false")
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
@@ -196,8 +208,11 @@ async def rescore_outputs(call, spec, dev, arms):
     return updated
 
 
-def exploration_queue(dev, cp, limit):
-    """Give previously unscheduled cases a turn before repeating a case."""
+def exploration_queue(dev, cp, limit, focus=None):
+    """Give previously unscheduled cases a turn before repeating a case.
+
+    Among cases that have waited equally long, those failing the focus criterion go first.
+    """
     prior = {case["id"]: [] for case in dev}
     for previous in cp["rounds"]:
         for row in previous["cases"]:
@@ -207,7 +222,8 @@ def exploration_queue(dev, cp, limit):
     def priority(case):
         key = case["id"]
         rows = prior[key]
-        return (len(rows), readiness(cp["runs"][key]["grade"]) == "ready",
+        return (len(rows), focus is not None and not fails_axis(cp["runs"][key], focus),
+                readiness(cp["runs"][key]["grade"]) == "ready",
                 sum(bool(row.get("repair_attempted")) for row in rows))
 
     return sorted(dev, key=priority)[:limit]
@@ -261,7 +277,11 @@ class GraphState(TypedDict, total=False):
     decision_error: str | None
 
 
-def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None):
+MAX_ROUNDS = 10
+DEFAULT_PATIENCE = 2
+
+
+def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None, patience=DEFAULT_PATIENCE):
     """Each completed node commits its entire boundary before scheduling the next.
 
     With a checkpointer the graph ends in an approval node that pauses for a person's decision
@@ -269,8 +289,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     Without one it stops at review and the decision is recorded through the store alone.
     """
     manifest = resolve_layers(manifest)
-    if type(max_rounds) is not int or not 1 <= max_rounds <= 3:
-        raise ValueError("max_rounds must be between 1 and 3")
+    if type(max_rounds) is not int or not 1 <= max_rounds <= MAX_ROUNDS:
+        raise ValueError(f"max_rounds must be between 1 and {MAX_ROUNDS}")
+    if type(patience) is not int or patience < 1:
+        raise ValueError("patience must be a positive number of rounds")
     dev = manifest["dev"]
 
     joint = manifest.get("joint_search")
@@ -302,19 +324,28 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         r1_input = {"guide": guide}
         if features["evalgen"]:
             r1_input["research_features"] = {"evalgen": True}
-        r1, r2 = await asyncio.gather(call("R1", r1_input), call("R2", {"examples": examples}))
+        metric = manifest.get("metric", "semantic")
+        frozen = None
+        if "spec_from" in manifest:
+            # Runs that are to be compared must be graded by the same criteria, so R1/R2 are not asked again.
+            frozen = frozen_criteria(store.get(manifest["spec_from"]), guide, metric, examples)
+            r1, r2 = frozen, frozen
+        else:
+            r1, r2 = await asyncio.gather(call("R1", r1_input), call("R2", {"examples": examples}))
         if not isinstance(r1.get("requirements"), list) or not isinstance(r2.get("preferences"), list):
             raise ValueError("R1/R2 returned invalid lists")
         spec = {"guide": guide, "requirements": r1["requirements"], "preferences": r2["preferences"],
-                "metric": manifest.get("metric", "semantic"), "rubric_version": 1,
-                "research_features": features}
+                "metric": metric, "rubric_version": 1, "research_features": features}
+        if frozen is not None:
+            spec.update({k: v for k, v in frozen.items() if k not in ("requirements", "preferences")})
+            spec["frozen_from"] = {"run_id": manifest["spec_from"], "rubric_version": spec["rubric_version"]}
         if "full_score_exception" in manifest:
             spec["full_score_exception"] = manifest["full_score_exception"]
         if "reference_input_path" in manifest:
             spec["reference_input_path"] = manifest["reference_input_path"]
         if "frozen_diagnostic" in manifest:
             spec.update(frozen_diagnostic=manifest["frozen_diagnostic"], diagnostic_criteria=manifest["diagnostic_criteria"])
-        if features["evalgen"]:
+        if features["evalgen"] and "evalgen_verifications" not in spec:
             spec = await async_verify_checks(call, spec)
         case_facts, fact_errors = {}, {}
         if features["finesure"]:
@@ -337,6 +368,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 spec["scoring_sheet"] = build_scoring_sheet(spec)
             except ValueError as error:
                 spec["evalgen_error"] = str(error)
+        if manifest.get("axis_review") and metric == "semantic" and "axis_review" not in spec:
+            spec["axis_review"] = await review_axes(call, spec, examples)
+        if "focus_axis" in manifest:
+            pick_focus(axis_scores(spec, {}), manifest["focus_axis"])
         pipeline = approved or manifest.get("pipeline")
         designed = pipeline is None
         if designed:
@@ -354,7 +389,15 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if failures:
             save_rejections(cp, {"baseline": runs})
             raise ValueError(f"baseline incomplete: {failures}")
-        return commit(cp, "swarm", runs=runs, initial_dev=runs)
+        additions = {}
+        if manifest.get("regression_checks"):
+            reserve = final_reserve(manifest, case_cost(cp["spec"], cp["pipeline"]))
+            if left(call, reserve + 1) <= reserve:
+                report = {"status": "unavailable", "checks": [], "reason": "final evaluation reserve"}
+            else:
+                report = await learn_regression_checks(call, cp["spec"]["guide"], manifest.get("design", []), dev, runs)
+            additions["regression_checks"] = {**report, "baseline_failures": regression_failures(report["checks"], dev, runs)}
+        return commit(cp, "swarm", runs=runs, initial_dev=runs, **additions)
 
     async def run_pipeline(pipeline, case_input, **options):
         return await execute(call, pipeline, case_input, **options)
@@ -366,8 +409,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         held = cp.get("held_scopes", [])
         return [case for case in dev if case.get("scope") not in held] if held else dev
 
+    def round_focus(cp):
+        return pick_focus(axis_scores(cp["spec"], cp["runs"]), manifest.get("focus_axis"))
+
     def round_queue(cp):
-        return exploration_queue(active_cases(cp), cp, manifest.get("case_slots_per_round", len(dev)))
+        return exploration_queue(active_cases(cp), cp, manifest.get("case_slots_per_round", len(dev)),
+                                 round_focus(cp))
 
     async def swarm(state):
         """Prepare what the round's cases share. The cases themselves run as parallel subgraphs."""
@@ -404,6 +451,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 "case_facts": cp.get("case_required_facts", {}).get(key),
                 "fact_extraction_error": cp.get("case_fact_errors", {}).get(key),
                 "experience": context["experience"], "step_rewards": context["step_scores"].get(key),
+                "regression_checks": cp.get("regression_checks", {}).get("checks", []),
                 "result": new_case_result(case)}))
         return sends or "collect"
 
@@ -495,7 +543,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                         audit = await review_repair(call, cp["spec"], by_case[case_id], cp["pipeline"], plan,
                                                     base[case_id]["output"], run["output"], case,
                                                     profile_trial={"step_id": origin["step_id"],
-                                                                   "parameters": origin["parameters"]})
+                                                                   "parameters": origin["parameters"]},
+                                                    regression_checks=cp.get("regression_checks", {}).get("checks", ()))
                     except (ValueError, RuntimeError, KeyError, TypeError, OSError) as err:
                         audit = {"passed": False, "reason": str(err)}
                     audits[case_id] = audit
@@ -511,7 +560,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         cp = state["checkpoint"]
         if cp.get("held_scopes"):
             return commit(cp, "redesign", composition={"status": "skipped", "reason": "Shared rubric on hold"})
-        report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, compare_outputs)
+        report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, compare_outputs,
+                                                regression_checks=cp.get("regression_checks", {}).get("checks", ()))
         return commit(cp, "redesign", composition=report, candidates={**cp["candidates"], **extra})
 
     async def redesign(state):
@@ -630,6 +680,11 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         revised = report["status"] == "revised"
         base = {"pipeline": cp["initial"], "runs": cp["initial_dev"]} if revised else cp
         results = cp["candidates"]
+        if cp.get("regression_checks", {}).get("checks"):
+            rules = cp["regression_checks"]["checks"]
+            results = {key: {**arm, "comparison": {**arm["comparison"],
+                            "regression_check_failures": regression_failures(rules, dev, arm["runs"])}}
+                       for key, arm in results.items()}
         unresolved = report["status"] in {"unresolved", "evidence_unavailable", "error"}
         ungraded = [{"case_id": key, "questions": run["grade"].get("rubric_gaps", []),
                      "evidence_gaps": run["grade"].get("evidence_gaps", [])}
@@ -683,6 +738,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             rounds[-1]["joint_search"] = {**cp.get("joint_round", {}), "selected": rounds[-1]["selected"],
                                           "selection_basis": winner.get("selection_basis", "hold" if withheld else "incumbent"),
                                           "inference_cost_usd": winner.get("inference_cost_usd")}
+        before, after = axis_scores(cp["spec"], cp["runs"]), axis_scores(cp["spec"], chosen["runs"])
+        rounds[-1].update(axis_scores=after, focus_axis=round_focus(cp), axis_regressions=axis_regressions(before, after))
         held_scopes = scoped_hold(report, dev) if unresolved else []
         held_ids = {c["id"] for c in dev if c.get("scope") in held_scopes}
         if any(row["case_id"] not in held_ids for row in ungraded):
@@ -702,7 +759,14 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                         and any(item.get("step") == probe["repair_step"] and item.get("validity", {}).get("status") == "confirmed"
                                 for item in row["items"])):
                     pending.append(key)
-        stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or
+        # The project's metric improved this round only if the selected candidate raised the mean score.
+        rounds[-1]["improved"] = (not withheld and selected is not None
+                                  and (results[selected]["comparison"].get("mean_gain") or 0) > 0)
+        streak = next((count for count, rd in enumerate(reversed(rounds)) if rd.get("improved")), len(rounds))
+        # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
+        stalled = (not withheld and streak >= patience
+                   and any(not is_ready(run) for run in chosen["runs"].values()))
+        stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or stalled or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
         clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
@@ -713,8 +777,13 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         rounds[-1]["frontier"] = [{k: row[k] for k in ("id", "round", "wins", "losses")} for row in frontier]
         # What this round tried and measured becomes a prior for later runs and other projects.
         remember(store, run_id, manifest, rounds[-1], cp["spec"]["metric"], cp["pipeline"])
+        if stalled:
+            clean["human_attention"] = {
+                "kind": "no_improvement", "rounds_without_improvement": streak, "patience": patience, "round": number,
+                "reason": f"지표({cp['spec']['metric']} 점수)가 {streak}회차 연속 개선되지 않아 {number}회차에서 멈췄습니다. "
+                          "사람의 확인이 필요합니다."}
         phase = "finalize" if stop else "swarm"
-        if pending and number < max_rounds and call.remaining >= 1 + diagnostic_min_calls(probe):
+        if pending and not stalled and number < max_rounds and call.remaining >= 1 + diagnostic_min_calls(probe):
             phase = "held_diagnostics"
             clean.update(diagnostic_source_round=number, pending_held_diagnostics=pending)
         return commit(clean, phase, pipeline=chosen["pipeline"], runs=chosen["runs"],
@@ -781,6 +850,9 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             save_rejections(cp, {"baseline": initial} if final is initial else {"baseline": initial, "working": final})
             raise ValueError(f"final evaluation incomplete: {missing}")
         # Final cases may expose a limitation, but never define a criterion in this run.
+        if cp.get("regression_checks", {}).get("checks"):
+            rules = cp["regression_checks"]["checks"]
+            review["regression_check_failures"] = regression_failures(rules, manifest["final"], final)
         final_gap = any(row.get("rubric_gaps") for row in review["pairs"].values())
         evidence_gap = any(row.get("evidence_gaps") for row in review["pairs"].values())
         reasons = quality_failures("dev", cp["runs"]) + quality_failures("final", final)
@@ -808,6 +880,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 status = "evaluator_unverified"
         complete = {**cp, "phase": "review", "rubric_blocked": final_gap, "release_blocked": bool(reasons),
                     "final": {"baseline": initial, "working": final, "comparison": review,
+                              **({"exposure": store.final_exposure(run_id, manifest["final"])}
+                                 if hasattr(store, "final_exposure") else {}),
                               "release_reasons": reasons, "evaluator_checks": checks,
                               "status": status}}
         return commit(complete, "freeze_pool")
@@ -874,7 +948,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             "run_id": run_id, "project": manifest["project"], "choices": ["approve", "hold", "reject"],
             "release_blocked": bool(cp.get("rubric_blocked") or cp.get("release_blocked")),
             "release_reasons": final.get("release_reasons", []), "pipeline": cp["pipeline"],
-            "error": state.get("decision_error")})
+            "human_attention": cp.get("human_attention"), "error": state.get("decision_error")})
         # The store validates the decision (a blocked run cannot be approved) and keeps the audit record.
         # A refused answer must not fail the node: the thread would replay that same answer on every
         # later resume. It is reported and the graph waits again.
@@ -925,4 +999,4 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         # A hold or a refused answer keeps the run open: the graph waits again for the final decision.
         graph.add_conditional_edges("approval", lambda state: END if state.get("decision") in ("approve", "reject")
                                     else "approval", ["approval", END])
-    return graph.compile(checkpointer=checkpointer).with_config(recursion_limit=100)
+    return graph.compile(checkpointer=checkpointer).with_config(recursion_limit=max(100, 40 + 16 * max_rounds))

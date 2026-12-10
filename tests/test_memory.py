@@ -5,11 +5,12 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from rsi.memory import lessons_from_round, mechanism, memory_config, select_lessons
+from rsi.memory import lessons_from_round, mechanism, memory_config, repair_template, reused_proposal, select_lessons
 from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 from .test_redesign import DRAFT, Redesigner, code_step, proposal
 from .test_sequential_repairs import PunctuationRoles
+from .test_workflow import RoleFixture
 
 
 def manifest(project, **options):
@@ -25,7 +26,7 @@ def manifest(project, **options):
 class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
     async def run_in(self, store, model, data, rounds=1):
         validate_manifest(data)
-        run = store.begin(data["project"], data, {})
+        run = store.begin(data["project"], data, {"test_invocation": len(store.recall("new", 200))})
         await build_graph(model, data, store, run["id"], None, rounds).ainvoke({"checkpoint": {}})
         return run["id"], store.get(run["id"])["checkpoint"]
 
@@ -87,8 +88,110 @@ class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 memory_config({"memory": bad})
 
+    async def test_verified_repairs_are_recalled_and_rechecked_with_r7_fallback(self):
+        class FieldRoles(RoleFixture):
+            def __init__(self, reject_reuse=False, step="draft", arg="right"):
+                super().__init__()
+                self.reject_reuse = reject_reuse
+                self.step = step
+                self.arg = arg
+
+            async def __call__(self, role, payload):
+                if role == "R7" and payload["mode"] == "patch":
+                    self.calls.append((role, deepcopy(payload)))
+                    before, = payload["pipeline"]["steps"]
+                    return {"edits": [{"index": 0, "before": before, "after": {**before, "arg": self.arg}}],
+                            "check": "returns the desired field", "reason": "select the intended field"}
+                if role == "R8" and self.reject_reuse and not self.patches():
+                    self.calls.append((role, deepcopy(payload)))
+                    return {"items": [{"id": i["id"], "status": "regressed", "reason": "fresh review rejected"}
+                                      for i in payload["checklist"]], "side_effects": []}
+                reply = await super().__call__(role, payload)
+                if role == "R3":
+                    for item in reply.get("items", []):
+                        item["step"] = self.step
+                return reply
+
+            def patches(self):
+                return [p for role, p in self.calls if role == "R7" and p.get("mode") == "patch"]
+
+        for op, before_arg, after_arg, dev in (
+            ("select", "wrong", "right",
+             [{"id": "different", "input": {"wrong": "c", "right": "d"}, "expected": "d"},
+              {"id": "same", "input": {"wrong": "e", "right": "e"}, "expected": "e"}]),
+            ("expr", "{id: id, data: caption}", "{id: id, data: label}",
+             [{"id": "different", "input": {"id": 1, "caption": "c", "label": "d"},
+               "expected": {"id": 1, "data": "d"}},
+              {"id": "same", "input": {"id": 2, "caption": "e", "label": "e"},
+               "expected": {"id": 2, "data": "e"}}]),
+        ):
+            with self.subTest(op=op), tempfile.TemporaryDirectory() as directory, Store(Path(directory, "db")) as store:
+                data = manifest(
+                    "fields", memory={"reuse_repairs": True}, guide="Return the right field.",
+                    pipeline={"steps": [{"id": "draft", "op": op, "sources": ["input"], "arg": before_arg}]},
+                    design=[{**dev[0], "id": "example", "input": {**dev[0]["input"], "example": True}}], dev=dev,
+                    final=[{**dev[0], "id": "held", "input": {**dev[0]["input"], "held": True}}])
+                first = FieldRoles(arg=after_arg)
+                _, baseline = await self.run_in(store, first, data)
+                self.assertEqual(len(first.patches()), 1)
+                self.assertEqual(baseline["pipeline"]["steps"][-1]["arg"], after_arg)
+                self.assertEqual(len([row for row in store.recall("new", 50) if "repair_template" in row]), 1)
+
+                reuse = FieldRoles()
+                _, reused = await self.run_in(store, reuse, data)
+                self.assertEqual(reuse.patches(), [])
+                self.assertTrue(any(role == "R8" for role, _ in reuse.calls))
+                self.assertEqual(reused["pipeline"], baseline["pipeline"])
+                self.assertEqual(reused["rounds"][0]["cases"][0]["repair_steps"][0]["memory_reuse"]["outcome"],
+                                 "verified")
+
+                fallback = FieldRoles(reject_reuse=True, arg=after_arg)
+                _, rejected = await self.run_in(store, fallback, data)
+                self.assertEqual(len(fallback.patches()), 1)
+                self.assertEqual(rejected["pipeline"], baseline["pipeline"])
+                attempts = rejected["rounds"][0]["cases"][0]["repair_steps"]
+                self.assertEqual(attempts[0]["memory_reuse"]["stage"], "audit")
+                self.assertEqual(attempts[0]["outcome"], "verified")
+
+                for changed in ({"memory": True}, {"project": "other"}):
+                    model = FieldRoles(arg=after_arg)
+                    await self.run_in(store, model, {**data, **changed})
+                    self.assertEqual(len(model.patches()), 1)
+
+                other = FieldRoles(step="renamed", arg=after_arg)
+                renamed = {**data["pipeline"]["steps"][0], "id": "renamed"}
+                await self.run_in(store, other, {**data, "project": "cross-project", "pipeline": {"steps": [renamed]},
+                                                 "memory": {"scope": "all", "reuse_repairs": True}})
+                self.assertEqual(other.patches(), [])
+
 
 class LessonTest(unittest.TestCase):
+    def test_templates_require_one_safe_authorized_match(self):
+        before = {"id": "current", "op": "expr", "arg": "old", "sources": ["input"]}
+        item = {"id": "i", "step": "current", "need": "select_input"}
+        contract = {"component_roles": {"current": "select output"}, "expected_behavior": "select intended value"}
+        case = {"scope": "fields"}
+        plan = {"steps": [before]}
+
+        def template(arg, **changes):
+            return repair_template([{"index": 0, "before": before, "after": {**before, "arg": arg, **changes}}],
+                                   item, case["scope"], contract)
+
+        def lesson(arg):
+            return {"kind": "item_repair", "need": "select_input", "local_outcome": "verified",
+                    "cross_case": "selected", "repair_template": template(arg)}
+
+        for arg in ("'embedded text'", "length(@)", ""):
+            self.assertIsNone(template(arg))
+        self.assertIsNone(template("new", each="input"))
+        self.assertIsNone(template("new", sources=["other"]))
+        self.assertIsNone(reused_proposal([lesson("new"), lesson("alternative")], plan, item, case, contract))
+        self.assertIsNone(reused_proposal([lesson("new")], plan, item, {"scope": "other"}, contract))
+        self.assertIsNone(reused_proposal([lesson("new")], plan, item, case, {"component_roles": {}}))
+        self.assertIsNone(reused_proposal([lesson("new")], plan, {**item, "need": "format"}, case, contract))
+        result = reused_proposal([lesson("new"), lesson("new")], plan, item, case, contract)
+        self.assertEqual(result["edits"], [{"index": 0, "before": before, "after": {**before, "arg": "new"}}])
+
     def test_mechanism_names_operations_without_project_text(self):
         llm = {"id": "a", "op": "llm", "arg": "secret instruction", "sources": ["input"]}
         edits = [{"index": 0, "before": llm, "after": {**llm, "arg": "other"}},

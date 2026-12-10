@@ -6,8 +6,11 @@ that to every project in the database. Each lesson records the kind of problem, 
 and what was measured: the local audit and the cross-case comparison. It never stores case inputs,
 outputs or reference answers. A later run reads lessons from other runs as a prior on which mechanism
 to try; the current case's own verification still decides what may be edited.
+Opt-in repair reuse also retains structural arguments from eligible deterministic repairs.
 """
-from .pipeline import step_shape
+import re
+
+from .pipeline import _expression, step_shape
 
 TEXT_LIMIT = 300
 RECALL_WINDOW = 200
@@ -21,10 +24,87 @@ def memory_config(manifest):
     if raw is True:
         raw = {}
     limit = raw.get("limit", 6) if isinstance(raw, dict) else None
-    if (not isinstance(raw, dict) or set(raw) - {"limit", "scope"} or type(limit) is not int or not 1 <= limit <= 20
+    if (not isinstance(raw, dict) or set(raw) - {"limit", "scope", "reuse_repairs"}
+            or type(raw.get("reuse_repairs", False)) is not bool or type(limit) is not int or not 1 <= limit <= 20
             or raw.get("scope", "project") not in ("project", "all")):
-        raise ValueError("memory must be a boolean or {\"limit\": 1..20, \"scope\": \"project\"|\"all\"}")
-    return {"limit": limit, "scope": raw.get("scope", "project")}
+        raise ValueError('memory must be a boolean or an object with limit (1..20), scope ("project" or "all"),'
+                         ' and reuse_repairs (boolean)')
+    return {"limit": limit, "scope": raw.get("scope", "project"),
+            **({"reuse_repairs": True} if raw.get("reuse_repairs") else {})}
+
+
+def _identifier(value):
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", value) is not None
+
+
+def _structural_expr(arg):
+    if not isinstance(arg, str):
+        return False
+    try:
+        nodes = [_expression(arg).parsed]
+    except ValueError:
+        return False
+    while nodes:
+        node = nodes.pop()
+        kind = node["type"]
+        if kind in {"field", "key_val_pair"}:
+            if not _identifier(node["value"]):
+                return False
+        elif kind == "index":
+            if type(node["value"]) is not int:
+                return False
+        elif kind not in {"identity", "current", "subexpression", "index_expression", "projection",
+                          "value_projection", "flatten", "multi_select_dict", "multi_select_list", "pipe"}:
+            return False
+        nodes.extend(node["children"])
+    return True
+
+
+def _safe_repair(before, after):
+    if not isinstance(after, dict) or set(after) != {"id", "op", "arg", "sources"}:
+        return False
+    if not isinstance(before, dict) or before == after or before != {**after, "arg": before.get("arg")}:
+        return False
+    op = after["op"]
+    if op == "select":
+        return _identifier(before["arg"]) and _identifier(after["arg"])
+    return op == "expr" and _structural_expr(before["arg"]) and _structural_expr(after["arg"])
+
+
+def repair_template(edits, item, scope, contract):
+    """Keep only the structural arguments of one verified, authorized argument change."""
+    if not isinstance(edits, list) or len(edits) != 1:
+        return None
+    edit, = edits
+    before, after = edit["before"], edit["after"]
+    if not _safe_repair(before, after) or not item.get("need") or item["need"] == "unknown":
+        return None
+    if before["id"] != item.get("step") or before["id"] not in contract.get("component_roles", {}):
+        return None
+    return {"version": 1, "scope": scope, "op": after["op"], "before_arg": before["arg"], "after_arg": after["arg"]}
+
+
+def reused_proposal(experience, plan, item, case, contract):
+    target = next(((index, step) for index, step in enumerate(plan["steps"]) if step["id"] == item.get("step")), None)
+    if target is None:
+        return None
+    index, before = target
+    matches = []
+    for lesson in experience:
+        template = lesson.get("repair_template")
+        if (not isinstance(template, dict) or lesson.get("need") != item.get("need")
+                or template.get("before_arg") != before["arg"] or template.get("op") != before["op"]
+                or lesson.get("local_outcome") != "verified"
+                or lesson.get("cross_case") not in ("selected", "eligible_not_selected")):
+            continue
+        after = {**before, "arg": template.get("after_arg")}
+        edits = [{"index": index, "before": before, "after": after}]
+        if repair_template(edits, item, case.get("scope"), contract) == template and edits not in matches:
+            matches.append(edits)
+    if len(matches) == 1:
+        return {"edits": matches[0], "check": contract["expected_behavior"],
+                "reason": "A verified repair matched this step, finding and authorization."}
+    return None
 
 
 def _clip(text):
@@ -77,12 +157,13 @@ def _cross_case(rd, candidate_id, withheld):
     return "no_measured_gain"
 
 
-def lessons_from_round(rd, project, metric, parent):
+def lessons_from_round(rd, project, metric, parent, *, repair_scopes=None):
     """Turn one finished round into lessons. `parent` is the pipeline the round started from."""
     base = {"project": project, "metric": metric, "round": rd["round"]}
     withheld = rd.get("selected") is None
     lessons = []
     for case in rd["cases"]:
+        case_id = case.get("case_id")
         items = {item["id"]: item for item in case.get("items", [])}
         candidate_id = (case.get("repair_origin") or {}).get("candidate_id")
         for step in case.get("repair_steps", []):
@@ -91,13 +172,20 @@ def lessons_from_round(rd, project, metric, parent):
             plan = item.get("repair_plan") or {}
             if step["outcome"] == "unattempted":
                 continue
-            lessons.append({**base, "kind": "item_repair", "need": item.get("need"), "problem": _clip(item.get("claim")),
+            lesson = {**base, "kind": "item_repair", "need": item.get("need"), "problem": _clip(item.get("claim")),
                             "mechanism": mechanism(proposal.get("edits")), "action": _clip(plan.get("action")),
                             "rationale": _clip(proposal.get("reason")),
                             "predicted": _clip(proposal.get("check") or plan.get("expected_behavior")),
                             "local_outcome": step["outcome"], "local_reason": _clip(step.get("reason")),
                             "cross_case": _cross_case(rd, candidate_id, withheld) if step["outcome"] == "verified"
-                                          else "not_compared"})
+                                          else "not_compared"}
+            if repair_scopes is not None and case_id in repair_scopes and step["outcome"] == "verified":
+                contract = case.get("intervention", {})
+                contract = contract.get("per_item", {}).get(step["id"], contract)
+                if lesson["cross_case"] in ("selected", "eligible_not_selected") and (template := repair_template(
+                        proposal.get("edits"), item, repair_scopes[case_id], contract)):
+                    lesson["repair_template"] = template
+            lessons.append(lesson)
     report = rd.get("redesign") or {}
     for trial in report.get("trials", []):
         outcome = trial["outcome"]
@@ -129,7 +217,8 @@ def select_lessons(lessons, needs, limit, *, kinds=("item_repair", "redesign", "
             continue
         seen.add(key)
         measured = lesson["cross_case"] not in ("not_compared", "withheld")
-        ranked.append(((lesson.get("need") not in needs, not measured, position), lesson))
+        ranked.append(((lesson.get("need") not in needs, not measured, position),
+                       {key: value for key, value in lesson.items() if key != "repair_template"}))
     ranked.sort(key=lambda row: row[0])
     return [lesson for _, lesson in ranked[:limit]]
 
@@ -139,10 +228,16 @@ def recall(store, run_id, manifest):
     config = memory_config(manifest)
     if config is None or not hasattr(store, "recall"):
         return []
-    return store.recall(run_id, RECALL_WINDOW, project=manifest["project"] if config["scope"] == "project" else None)
+    project = manifest["project"]
+    lessons = store.recall(run_id, RECALL_WINDOW, project=project if config["scope"] == "project" else None)
+    return [lesson if (config.get("reuse_repairs") and lesson.get("metric") == manifest.get("metric", "semantic"))
+            else {key: value for key, value in lesson.items() if key != "repair_template"} for lesson in lessons]
 
 
 def remember(store, run_id, manifest, rd, metric, parent):
-    if memory_config(manifest) is None or not hasattr(store, "remember"):
+    config = memory_config(manifest)
+    if config is None or not hasattr(store, "remember"):
         return
-    store.remember(run_id, rd["round"], manifest["project"], lessons_from_round(rd, manifest["project"], metric, parent))
+    scopes = {case["id"]: case.get("scope") for case in manifest["dev"]} if config.get("reuse_repairs") else None
+    store.remember(run_id, rd["round"], manifest["project"],
+                   lessons_from_round(rd, manifest["project"], metric, parent, repair_scopes=scopes))

@@ -24,11 +24,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .casefile import parse_case_file, template_csv, template_xlsx
+from .importer import import_pipeline
 from .model import MODEL, PROMPT_FORMS
 from .report import arm_metrics, build_report
 from .session import decide
 from .store import Store
-from .workflow import validate_manifest
+from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, validate_manifest
 
 WEB = Path(__file__).parent / "web"
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,16 +44,20 @@ TEMPLATES = {"rsi-cases.csv": (template_csv, "text/csv; charset=utf-8"),
 def cli_command(db, manifest_path, options, env_file):
     command = [sys.executable, "-m", "rsi", "--db", str(db), "run", str(manifest_path),
                "--rounds", str(options["rounds"]), "--max-calls", str(options["max_calls"]),
-               "--model", options["model"], "--prompt-form", options["prompt_form"]]
+               "--model", options["model"], "--prompt-form", options["prompt_form"],
+               "--patience", str(options["patience"])]
     return command + (["--env-file", str(env_file)] if env_file else [])
 
 
 def read_options(data):
     """Validate the run options a browser may set. The environment file is fixed when the server starts."""
-    options = {"rounds": data.get("rounds", 2), "max_calls": data.get("max_calls", 100),
-               "model": data.get("model") or MODEL, "prompt_form": data.get("prompt_form", "free")}
-    if type(options["rounds"]) is not int or not 1 <= options["rounds"] <= 3:
-        raise ValueError("회차 수는 1~3이어야 합니다.")
+    options = {"rounds": data.get("rounds", 3), "max_calls": data.get("max_calls", 100),
+               "model": data.get("model") or MODEL, "prompt_form": data.get("prompt_form", "free"),
+               "patience": data.get("patience", DEFAULT_PATIENCE)}
+    if type(options["rounds"]) is not int or not 1 <= options["rounds"] <= MAX_ROUNDS:
+        raise ValueError(f"회차 수는 1~{MAX_ROUNDS}이어야 합니다.")
+    if type(options["patience"]) is not int or not 1 <= options["patience"] <= MAX_ROUNDS:
+        raise ValueError(f"개선 없이 허용할 회차 수는 1~{MAX_ROUNDS}이어야 합니다.")
     if type(options["max_calls"]) is not int or not 1 <= options["max_calls"] <= 2000:
         raise ValueError("요청 한도는 1~2000이어야 합니다.")
     if not isinstance(options["model"], str) or not options["model"].strip() or len(options["model"]) > 100 \
@@ -165,7 +170,7 @@ def run_report(db, run_id):
                             versions=store.runs(record["project"])[::-1], decisions=store.decisions(run_id))
 
 
-def make_handler(db, jobs, token):
+def make_handler(db, jobs, token, importer):
     db = Path(db)
     summaries = {}
 
@@ -255,6 +260,8 @@ def make_handler(db, jobs, token):
                     if not isinstance(data.get("manifest"), dict):
                         raise ValueError("manifest는 JSON 객체여야 합니다.")
                     return self.reply(200, {"job_id": jobs.start(data["manifest"], data.get("options") or {})})
+                if path == "/api/pipeline/import":
+                    return self.reply(200, asyncio.run(import_pipeline(importer(), data.get("files"))))
                 if path == "/api/cases/parse":
                     if not isinstance(data.get("name"), str) or not isinstance(data.get("data"), str):
                         raise ValueError("파일 이름과 내용이 필요합니다.")
@@ -275,11 +282,15 @@ def make_handler(db, jobs, token):
     return Handler
 
 
-def serve(db, *, env_file=None, port=8765, command=cli_command):
+def serve(db, *, env_file=None, port=8765, command=cli_command, importer=None):
     """Return (server, token). The caller runs server.serve_forever()."""
     token = secrets.token_urlsafe(24)
     jobs = Jobs(db, env_file, command)
-    return ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, jobs, token)), token
+    if importer is None:
+        def importer():
+            from .__main__ import import_model
+            return import_model(env_file)
+    return ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, jobs, token, importer)), token
 
 
 def main():

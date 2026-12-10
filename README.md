@@ -1,6 +1,185 @@
-# RSI Pipeline v1.2.2
+# RSI Pipeline v1.2.3
 
 사용자 가이드와 예시를 바탕으로 LLM 파이프라인의 오류를 진단하고 수정 후보를 비교하는 도구다. 개발 사례로 후보를 선택하고, 별도로 보관한 최종 사례를 통과한 후보를 사람이 검토하고 승인한다. v1에는 30개 시나리오에서 사용한 역할 지침을 포함한다. R6는 같은 결함의 중복 보고를 묶고, 별도 수정이 필요한 항목에는 각각 수정 범위와 검수 기준을 정한다.
+
+## 파이프라인 구조와 루프
+
+한 번의 `rsi run`은 **과제 파이프라인 하나**를 개선한다. 설계 사례로 기준을 정하고, 개발 사례로 수정 후보를 선택하며, 최종 사례로 선택 결과를 확인한다. **수정기 자체의 전략**은 별도 명령인 `rsi.meta`에서 검증하고 사람이 채택한다. 아래 그림은 v1.2.3과 현재 미배포 변경을 함께 보여 준다.
+
+```mermaid
+flowchart TD
+    inputs["가이드·설계 사례와 초기 파이프라인"]
+    src["선택 · IMPORT로 기존 소스 변환"]
+    src -. 검토한 변환안 .-> inputs
+    inputs --> spec["기준 설정 · R1 요구 사항과 R2 선호 기준"]
+    base["개발 사례에서 초기 파이프라인 실행"]
+    cases["사례별 진단·수정·검수 · R3~R8"]
+    search["회차별 후보 비교·합성·재설계·예시 부착·단계 탐색"]
+    audit["기준 감사 · R10 보완과 재채점, 평가기 검증"]
+    select{"개발 사례에서 후보 선택"}
+    final["최종 사례 확인 → 고정 후보로 평가기 점검"]
+    human["사람이 과제 파이프라인 승인·보류·거절"]
+    meta["별도 META 실행 · 전략 메모를 조정용에서 시험한 뒤 확인용에서 검증"]
+    adopt["사람이 전략 채택 → 이후 실행의 R3·R5·R6·R7에 적용"]
+
+    spec --> base --> cases --> search --> audit --> select
+    select -->|다음 회차| cases
+    select -->|탐색 종료| final --> human
+    human -. 종료된 실행 기록을 선택적으로 참고 .-> meta
+    meta --> adopt
+```
+
+### 레이어별 역할과 참고 논문
+
+| 레이어 | 어떤 입력으로 무엇을 결정하는가 | 구현과 연구 근거 |
+| --- | --- | --- |
+| **입력·실행** | 기존 소스가 있으면 `IMPORT`로 단계 명세를 변환해 검토한다. 실행은 승인본이나 매니페스트의 파이프라인에서 시작하며, 둘 다 없으면 R7이 초기안을 만든다. 모델을 쓰는 단계는 `TASK`가 수행한다. | [변환기](rsi/importer.py) · [실행기](rsi/pipeline.py). IMPORT의 원본 대조 실험은 아래 실측에 있다. |
+| **기준 설정·보완** | R1은 가이드의 요구를, R2는 설계 사례의 선호를 뽑는다. `--spec-from`으로 이전 기준을 고정하거나 의미 채점에서 `AXIS_REVIEW`로 축을 검수할 수 있다. 회차 중 R10이 기준을 보완하면 이전 출력도 다시 채점한다. | [기준 감사](rsi/rubric.py) · [축 검수](rsi/axes.py). 평가 질문은 LLMBar [22], 기준 변경과 재채점은 EvalGen [10], 축 검수는 iRULER [11]와 EvalLM [12], 출처 재확인은 CoVe [4]를 참고했다. |
+| **사례 진단·수정·검수** | 개발 사례 하나의 실행 기록에서 결함을 찾아 수정 범위를 정한다. 승인된 변경을 재실행하고 R8이 목표 반영과 기존 동작 보존을 확인한다. 산출물은 회차에서 비교할 후보와 항목별 검수 기록이다. | [사례 그래프](rsi/case_graph.py) · [수정·검수](rsi/cases.py). 단계별 원인 추적은 TextGrad [3]·RuHarness [17], 근거 대조는 FineSurE [5]·RefChecker [6], 실행 전제는 ToolBeHonest [7], 국소 수정은 GEPA [1]를 참고했다. |
+| **회차별 후보 탐색·선택** | 사례별 후보를 같은 개발 세트에서 비교한다. 조건에 따라 후보 합성(`R7_compose`), 재설계, 예시 부착, 단계별 대안 탐색을 수행한다. 기준 감사와 평가기 검증 후 기존안 유지 또는 후보 교체를 결정한다. | [회차 그래프](rsi/workflow.py). 부분 승자 보존은 GEPA [1], 구조 재설계는 MASS [2], 예산 배분은 Cognify [8], 단계 보상은 Optimas [9], 후보 조합은 Harness² [16]을 참고했다. |
+| **최종 검증·사람 승인** | 선택이 끝난 뒤 최종 사례에서 초기안과 선택안을 대조한다. 개발 출력에서 고정한 후보와 설정된 대조군으로 평가기도 점검한다. 의미 채점은 R9, 정확 일치는 코드가 담당한다. 최종 회귀나 판정 문제가 있으면 승인 차단 사유를 남긴다. | [채점](rsi/reliability.py) · [평가기 점검](rsi/frozen_pool.py). 기준별 판정은 Autorubric [20], 순서를 바꾼 비교는 MT-Bench [21], 합성 대조쌍은 Self-Taught Evaluators [25]를 참고했다. |
+| **META 전략 개선** | META가 조정용 실행 요약을 읽고 전략 메모를 제안한다. 단독 시험과 합성 시험을 거친 후보를 별도 확인용 세트에서 검증한다. 확인 통과와 실제 채택을 각각 기록한다. | [상위 루프](rsi/meta.py). 하네스 개선은 Harness² [16], 과거 실험 활용은 SIM [18], 후보 포함과 채택을 구분한 이력은 RRSI [34]를 참고했다. |
+
+### 사례 하나가 수정 후보가 되는 과정
+
+```mermaid
+flowchart TD
+    trace["개발 사례의 입력·출력·단계 실행 기록"]
+    diag["R3 원인 진단 → R4 근거 확인 → R5 실행 가능성 확인"]
+    plan["R6 항목별 수정 계획 → PLAN_REVIEW 범위 검토"]
+    route{"R6 경로 선택"}
+    repair["R7 수정 작성 또는 검증된 구조 수정 재사용"]
+    replay["허용된 변경을 적용하고 같은 사례에서 재실행"]
+    check["R8 항목별 반영·회귀 검수"]
+    result["사례 결과를 회차로 전달"]
+    trace --> diag --> plan --> route
+    route -->|수정| repair --> replay --> check --> result
+    route -->|유지·관찰·보류 또는 별도 점검 요청| result
+```
+
+두 가지 선택 기능이 이 경로에 연결된다. **수정 재사용**은 이전 실행에서 검증한 구조 변경을 R7 호출 전에 시도하고 R8로 다시 검수한다. **회귀 검사**는 초기 실행 때 설계·개발 정답과 개발 오답에서 규칙을 고정한다. R8은 수정 전후에 실패한 규칙을 참고하고, 최종 단계는 같은 규칙으로 새 출력의 위반을 기록한다. 근거는 각각 Agent Workflow Memory [32]와 SPADE [31]이다. 동일 최종 세트와 META 확인 세트의 반복 사용은 The Reusable Holdout [33]을 참고해 기록한다. [기능 설정과 실측](#미배포-기능과-검증-세트-재사용) · [역할별 지침](#역할별-지침과-출처) · [참고 문헌](#참고-문헌)
+
+참고 연구에서 가져오지 않은 것도 있다. [1]의 확률적 부모 선택, [2]의 진화 탐색, [8]의 전체 탐색 알고리즘, [9]의 학습형 보상 모델은 없다. [10]의 사람 등급 대조(coverage·false failure rate)는 없고, 사람 판단은 승인 단계와 `--fact-labels` 대조에만 들어온다. [11]의 수준 구분(level distinction) 기준은 이 채점표가 단계형이 아니라 기준별 충족·위반 판정이라서 "판정 경계"로 바꿔 적용했다. [13]의 웹 검색 기반 축 발굴과 [14]의 다중 평가자 제안·투표 이력은 구현하지 않았다.
+
+## 미배포 기능과 검증 세트 재사용
+
+| 레이어 | 켜는 방법 | 동작과 확인 위치 |
+| --- | --- | --- |
+| 회귀 검사 | 정확 일치 매니페스트에 `"regression_checks": true` | 설계 정답과 개발 오답을 보고 출력 키·경로·입력값 복사 규칙을 제안한다. 설계·개발 정답을 모두 통과하는 규칙 가운데 관측된 오류를 포착하는 최소 조합을 고정한다. 검사마다 무엇을 보는지 `concept`에 적는다. 기준 출력에서 실패한 검사는 R3의 `regression check failures` 진단 관점으로 넘어가, 다른 지적과 같이 타당성 확인·계획·수정·R8 검수를 거친다. `review`의 `regression_checks`와 최종 비교에서 검사 결과를 볼 수 있다. 릴리스 판정은 기존 정확 일치 채점과 검수 절차를 따른다. [SPADE 논문](https://doi.org/10.14778/3685800.3685835) · [저자 코드](https://github.com/shreyashankar/spade-experiments) |
+| 수정 재사용 | 기록할 실행과 사용할 실행 양쪽에 `"memory": {"reuse_repairs": true}` | 같은 프로젝트의 검증된 `select` 필드 변경이나 구조적 `expr` 인자 변경을 현 사례에서 다시 실행하고 R8로 검수한다. 맞는 변경이 여러 개거나 재검수에 실패하면 R7이 새 수정을 작성한다. 같은 DB의 다른 프로젝트까지 보려면 `"scope": "all"`을 추가한다. [Agent Workflow Memory](https://proceedings.mlr.press/v267/wang25bx.html) · [저자 코드](https://github.com/zorazrw/agent-workflow-memory) |
+| 최종·META 확인 세트 | 자동 기록 | `review.final_exposure`는 같은 실행 DB에서 동일 최종 입력 집합을 평가한 실행 수를 보여 준다. 입력 내용으로 지문을 만들므로 프로젝트 이름을 바꿔도 같은 세트로 센다. META의 `holdout_exposure`는 같은 상위 출력 폴더의 확인 이력과 전달한 `--history`에서 동일 세트를 확인한 회차를 센다. 반복 시 새 사례로 독립 확인하라는 안내가 붙는다. 일부만 겹치는 세트는 별개로 센다. 이 기록으로 통계적 보장을 얻으려면 별도의 검증 설계가 필요하다. [The Reusable Holdout](https://pubmed.ncbi.nlm.nih.gov/26250683/) |
+
+META 이력에서 단독 시험과 실제 채택을 나눈 근거는 RRSI에서도 확인할 수 있다. 저자 구현은 변경별로 가설과 측정값을 남기고 선택된 후보에 포함된 변경만 채택으로 기록한다. [RRSI 논문](https://arxiv.org/abs/2609.24972) · [저자 코드](https://github.com/google-research/rrsi)
+
+### 소규모 실측 (2026-12-10)
+
+- 같은 구조에 서로 다른 값을 넣은 세 프로젝트에서 회귀 검사가 각각 개발 오답 1건을 잡았다. 첫 실행은 중간 필드와 최종 출력 필드의 수정 범위가 달라 보류됐다. 두 번째는 R7 1회와 R8 1회로 최종 2/2건을 통과했다. 세 번째는 두 번째 실행에서 검증한 필드 변경을 재사용해 R7 0회, R8 1회로 새 최종 2/2건을 통과했다.
+- R9에는 SummEval [36]의 기사와 요약만 주고 사실 일관성 한 축을 채점했다. 전문가 3명 모두 5점인 6건은 전부 승인, 모두 3점 이하인 6건은 전부 수정 필요로 분류했다. 의견이 갈린 별도 표본은 중앙값 4점 중 1/6건, 3점 중 0/6건을 승인했다. 중앙값 4점을 승인 경계로 잡으면 경계 표본 일치는 7/12건이다. 이 환산 기준은 실험용이다. Trust or Escalate [35]의 선택적 평가를 도입하려면 RSI 사용자가 붙인 승인 라벨로 이관 기준부터 보정해야 한다. [SummEval](https://aclanthology.org/2021.tacl-1.24/) · [Trust or Escalate, ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/08dabd5345b37fffcbe335bd578b15a0-Abstract-Conference.html)
+- 축 검수에서는 ID 원형 보존을 요구한 가이드에 기준 3개를 제시했다. `AXIS_REVIEW`는 정확 일치 기준을 통과시키고, 주관적인 만족도와 가이드에 없는 인용 수 요건을 각각 지적했다.
+- IMPORT로 조건 분기와 모델 호출이 있는 파이썬 함수 하나를 변환했다. 원본과 변환본에 같은 응답을 재생한 6건에서 최종 출력, 모델 호출 횟수, 호출에 전달된 텍스트 값이 일치했다. 실제 모델이 두 프롬프트에 같은 응답을 낼지는 이 실험 범위 밖이다.
+
+## 평가 기준 고정·축 검수·중점 축
+
+v1.2.3 이후에 추가했고 아직 릴리스하지 않았다. 세 기능 모두 선택 사항이고, 쓰지 않으면 이전과 같게 동작한다.
+
+```bash
+python -m rsi run my.json --axis-review                       # 채점표를 한 번 검수
+python -m rsi run my.json --spec-from RUN_ID                  # RUN_ID와 같은 기준으로 실행
+python -m rsi run my.json --spec-from RUN_ID --focus-axis auto
+```
+
+매니페스트에는 `"axis_review": true`, `"spec_from": "RUN_ID"`, `"focus_axis": "auto"`로 쓴다.
+
+**기준 고정(`--spec-from`).** 새 실행은 원래 R1·R2를 다시 호출해 채점표를 새로 만든다. 같은 가이드라도 실행마다 기준 문구가 달라질 수 있어서 실행 사이의 점수를 비교할 수 없었다. `--spec-from`을 주면 그 실행의 요구·선호·보완 기준·기준 버전을 그대로 가져오고 R1·R2를 호출하지 않는다. 가이드, 설계 사례, 지표 가운데 하나라도 다르면 실행을 시작하지 않는다. 가져온 출처는 `spec.frozen_from`에 남는다. 비교 실험은 같은 실행에서 기준을 가져온 실행끼리만 비교한다. 실행 중에 R10이 기준을 보완하면 그 실행 안에서 버전이 올라가고, 이전 후보는 새 기준으로 다시 채점된다 [10].
+
+**축 검수(`--axis-review`).** 채점표를 만든 직후 `AXIS_REVIEW` 역할이 후보 출력이나 점수를 보지 않고 채점표만 검수한다. 요구 기준은 가이드에, 선호 기준은 설계 사례의 정답과 사람의 평가에 비추어 본다. 지침에는 특정 과제의 예시를 넣지 않았다. 세 판정은 [11] 표 6의 최상·최하 등급 문구를, 수정 제안은 [12] 부록 B.2–B.4의 지시 문구를 옮겨 이 도구의 채점표 형식(4단계 대신 `ok`·`weak`)에 맞췄다. 요청 1회를 쓴다. 기준마다 세 가지를 `ok`·`weak`로 판정한다.
+
+| 판정 | 묻는 것 | 출처 |
+| --- | --- | --- |
+| `alignment` 목표 부합성 | 가이드가 실제로 요구하는 결과나 능력을 재는가 | [11] Criteria Alignment, [15] |
+| `boundary` 판정 경계 | 이 기준만 읽고 충족과 위반을 가를 수 있는가 | [11] Level Distinction을 충족·위반 판정에 맞게 바꿈 |
+| `observable` 관찰 가능한 서술 | 출력에서 직접 확인할 증거를 묻는가 | [11] Descriptive Language |
+
+필요하면 `refine`(모호한 기준을 구체화), `merge`(같은 속성을 두 번 재는 기준을 통합), `split`(무관한 속성을 함께 재는 기준을 분해)을 제안한다 [12]. 검수는 채점표를 바꾸지 않는다. 채점표에는 사람의 가이드와 설계 사례가 뒷받침하는 내용만 들어간다는 원칙 때문이다. 제안마다 근거 구절이 사람이 준 자료(가이드, 설계 사례)의 원문에 있는지 코드가 대조해 `grounded`로 표시한다. 사람이 제안을 보고 가이드를 고친 뒤 새 실행을 시작한다. 결과는 `review`의 `spec.axis_review`와 대시보드 데이터의 `axes.review`에 나온다. 응답 형식이 어긋나면 일부만 쓰지 않고 `status: error`로 남긴다. 채점자(R9)에게는 검수 결과를 전달하지 않는다.
+
+**축별 점수와 중점 축(`--focus-axis`).** 회차마다 기준별 충족·위반 수와 통과율(`axis_scores`), 회차 시작보다 위반이 늘어난 기준(`axis_regressions`)을 기록한다. 평균 점수는 올랐는데 한 기준이 나빠진 경우를 볼 수 있다. `--focus-axis`를 주면 같은 횟수만큼 기다린 사례 가운데 그 기준을 위반한 사례를 먼저 수정한다. `auto`는 위반이 가장 많은 필수 기준을 회차마다 다시 고르고, 기준 ID를 직접 줄 수도 있다(ID는 실행마다 달라질 수 있으므로 `--spec-from`과 함께 쓴다). `case_slots_per_round`가 개발 사례 수보다 작을 때만 순서가 달라진다.
+
+한계는 다음과 같다. 후보 선택은 여전히 평균 점수 상승분으로 한다. 축별 회귀는 기록만 하고 후보를 탈락시키지 않는다. 중점 축은 사례 순서만 바꾸고 R6의 수정 계획에는 전달하지 않는다. 축 검수의 판정이 사람의 판정과 일치하는지는 측정하지 않았다.
+
+실제 Azure(`gpt-6.1-sol`) 확인은 축 검수만 했고, 현재 지침으로는 1회다. 문항 변형 가이드에 일부러 약한 기준 둘("샘플과 비슷한 난이도인가?", 세 속성을 묶은 "문항 품질")과 정상 기준 하나, 설계 사례의 평가에서 나온 선호 기준 하나를 넣었다. 약한 둘은 세 판정 모두 `weak`였고 선호 기준은 모두 `ok`였다. 정상 기준(정답 유일성)은 묶인 기준과 겹쳐서 `alignment`만 `weak`였다. 제안은 겹치는 부분의 `merge`(가이드 인용, `grounded: true`)와 묶인 기준의 `split`(인용 없음, 문법 판정 범위는 사람이 정하라는 내용)이었다. 난이도 기준은 `weak`로 판정됐지만 고친 문장은 제안되지 않았다. 이전 지침으로 한 1회에서는 같은 기준에 `refine`이 나왔으므로 제안은 실행마다 달라질 수 있다. 기준 고정과 중점 축은 모델 대역 테스트로만 확인했다.
+
+## 역할별 지침과 출처
+
+역할 지침 21개(`rsi/prompts/*.md`)는 모두 영어다. 중간 출력도 영어다. RSI 역할이 쓰는 문장(채점표 문구, 채점 사유와 관찰, 진단, 기준 감사, 축 검수, `IMPORT` 설명, `META` 보고)은 가이드가 한국어여도 영어로 쓴다. 인용만 원문 언어 그대로 옮긴다. 수정 대상 파이프라인도 같은 원칙을 따른다. R7은 새 단계의 지시를 영어로 쓰고 중간 단계가 영어로 출력하게 하되, 파이프라인의 최종 출력은 가이드와 정답 예시의 언어로 내게 한다. 기존 지시를 고칠 때는 원래 언어를 유지한다. 예외는 R1 하나다. 코드 검사가 한국어 가이드 문장을 정규식으로 대조하기 때문에(`rsi/codechecks.py`) 지원 문장 예시가 한국어로 남아 있다.
+
+아래는 각 지침을 출처 논문이나 저자 코드의 프롬프트 원문과 한 줄씩 대조한 결과다. "프롬프트 기반"은 원문 지시를 문장 단위로 옮기거나 고쳐 쓴 경우이고, "방법만 참고"는 절차만 따르고 지시문은 이 도구에서 쓴 경우다. 원문에 있던 지시 중 역할의 입출력에 맞고 기존 계약과 충돌하지 않는 것은 이번에 추가했다.
+
+| 역할 | 출처 | 적용 방식 | 지침이나 구현에 반영한 내용 |
+| --- | --- | --- | --- |
+| R1 가이드→채점 질문 | LLMBar Metrics* 생성 지시, EvalGen(ChainForge) | LLMBar는 프롬프트 기반, EvalGen·AutoMetrics·EvalOpt는 방법만 참고 | 다른 평가자가 이 질문들에 답해 출력을 평가한다는 설명, 일반 기준이 아니라 가이드 자체를 겨냥하라는 지시 |
+| R2 설계 사례→선호 | RUBICON 부록 A.1–A.2 | 방법만 참고 | 사례 원문에만 근거하고 추측하지 말 것, 성패를 가르는 요인에 집중, 선호끼리 겹치지 않는 짧은 문장 |
+| R3 진단 | RuHarness 그림 9–10, FineSurE, TextGrad backward | 그림 9·FineSurE·TextGrad는 프롬프트 기반, 그림 10·RUBICON은 방법만 참고 | 막연한 지적("더 신중해야 한다") 거부, 외부 실패를 잘못 처리한 단계도 결함, 성공 반례가 같은 행동을 보이면 지적 철회, 앞 단계는 자기 지시와 역할 기준으로 판단 |
+| R4 타당성 | RuHarness 그림 11, RefChecker | 프롬프트 기반(RARR은 방법만) | 인용은 바꿔 쓰지 않음, 주장의 조건·한정어 유지, 의견·추측은 주장 아님, 일부라도 지지하면 supported, 자기 지식 사용 금지 |
+| R5 실행 가능성 | ToolBeHonest 그림 16–18 | 하위 목표 점검만 프롬프트 기반, 나머지는 자체 설계 | 하위 목표가 수정의 어느 부분을 이루는지 명시 |
+| R6 실험 계획 | RuHarness 그림 12, Harness² propose, SIM 부록 D.2 | 경로 선택은 프롬프트 기반, 나머지 모드는 자체 설계 | 자료 속 지시 무시, 과거 기록은 프로젝트·지표·문제 유형이 같을수록 비중을 둠, 이미 분명한 지시는 다시 쓰지 말고 적용되지 않은 이유를 겨냥, 수정으로 잃는 정보를 위험에 기록 |
+| R7 수정 작성 | GEPA, AFlow, RARR editor | patch는 프롬프트 기반, initial·redesign·step_variants는 자체 설계 | 없음(표현만 명확히 함) |
+| R7_compose 후보 조합 | Harness² compose_round | 프롬프트 기반 | 유지(keep)도 정당한 답이라는 지시 |
+| REGRESSION_CHECKS 회귀 규칙 생성 | SPADE [31] 저자 코드 `spade_v3/assertion_gen.py` | 프롬프트 기반(검사 형식은 선언형 4종으로 제한) | 확인할 개념을 먼저 정하고 그 개념을 검사하는 assertion 목록을 요청, 검사 하나는 개념 하나(원문은 두 개까지), 판정이 모호한 개념은 서로 다른 검사를 여러 개, 검사마다 무엇을 보는지 짧은 설명(`concept`). 원문의 Python 함수 작성과 `ask_llm` 호출은 쓰지 않는다. 코드는 정답에 오탐이 없는 규칙 중 관측 오류를 포착하는 최소 조합을 고른다. |
+| R8 반영 검수 | Harness² experience [16], SPADE [31] | 검수 지침은 프롬프트 기반, 회귀 규칙은 방법 참고 | 항목별 반영 여부와 보존할 동작을 실제 출력에서 확인한다. 생성된 회귀 규칙이 실패하면 가이드와 전후 출력에서 근거를 확인한다. |
+| R9 채점 | Autorubric 부록 B.4, FastChat pair-v2, MT-Bench §3.4 | 프롬프트 기반 | 기준별 독립 판정, 전체 인상이 개별 판정에 영향 주지 않게, 수치·사실·필수 요소·배제 조건별 확인법, 합리적 추론이 가능하면 판정 보류 금지, 위치 편향 회피, 구체적 인용 |
+| R9_reference | 자체 대조군 | 번역만 함 | 없음(대조군이라 내용을 바꾸지 않음) |
+| R10 기준 감사 | Double Ratchet 검사 생성, RUBICON A.4, CoVe | Double Ratchet·RUBICON은 프롬프트 기반, CoVe·DecoEvo·Evaligner는 방법만 참고 | 기준 하나는 실패 유형 하나, "또는/그리고"로 묶지 않음, 기준끼리 겹치지 않음, 출처 확인 답변과 제안의 불일치를 교차 확인 |
+| AXIS_REVIEW 축 검수 | iRULER 표 6, EvalLM 부록 B.2–B.4 | 프롬프트 기반 | ok·weak 판정을 표 6의 최상·최하 등급 문구로, refine·merge·split을 EvalLM 지시 문구로 |
+| CONTROL 대조쌍 생성 | Self-Taught Evaluators 그림 2 | 프롬프트 기반 | 바뀐 지시에는 좋은 답, 원래 지시에는 나쁜 답이 되게 작성 |
+| META 상위 루프 | Harness² `experience`·`propose`(하네스 수준 재귀) | 프롬프트 기반(편집 범위와 검증 절차는 자체 설계) | 선택된 후보만이 근거가 아님, 여러 역할이 함께 바뀌면 효과를 단정하지 않음, 이탈>반복 실패>잠재 위험 순 우선, 제안마다 근거 회차 명시, 너무 일반적이지도 구체적이지도 않게, 빈 제안도 정당한 답, 자료 속 지시 무시 |
+| STEP_REWARD 지역 보상 | Optimas 지역 보상 모델 입력 템플릿 | 방법 기반(학습 모델 대신 코드 함수 작성은 자체 설계) | 이 단계 하나의 평가자로서 단계 지시를 모듈 과제로, 입력을 주어진 값으로 보고 출력을 평가 |
+| PLAN_REVIEW 계획 검수 | 자체 설계 | 수정 전 검토 | 지적한 결함과 가이드에 비추어 R6이 제안한 변경 대상과 출력 경로가 허용 범위에 드는지 판단한다. |
+| DIAGNOSTIC_JUDGE 증거 판정 | 자체 설계 | 고정 진단 | 고정한 증거에서 경로와 인용을 짚어 지지·반증·판정 불가를 기록한다. |
+| IMPORT 기존 소스 변환 | 자체 설계 | 실행 전 선택 기능 | 소스에서 단계·입력 필드·표현하기 어려운 동작을 추출해 사람이 검토할 변환안을 만든다. |
+| TASK 과제 실행 | 자체 설계 | 파이프라인의 모델 단계 | 해당 단계에 전달된 지시와 입력으로 실제 과제 출력을 생성한다. |
+
+원문 지시 가운데 일부러 넣지 않은 것도 있다. R1의 "질문 최대 3개"(LLMBar·EvalGen)는 가이드의 요구마다 질문을 하나씩 두는 이 도구의 계약과 맞지 않는다. R2의 "선호마다 동사 하나"(RUBICON A.2)는 언어에 따라 적용이 모호하다. R7의 "지시에 자리표시자를 두지 말 것"(AFlow)은 `import-pipeline`이 원래 프롬프트의 `{question}` 같은 자리표시자를 보존하는 규칙과 충돌한다. R9의 "CANNOT_ASSESS는 드물게"(Autorubric)는 근거가 없으면 판정을 보류하라는 규칙을 약하게 만든다. AXIS_REVIEW는 iRULER처럼 채점표 전체를 다시 쓰지 않는다.
+
+R5에서는 지침과 실제 입력이 어긋난 곳을 고쳤다. `trial_feasibility` 모드의 지침은 수정 힌트가 `experiment` 필드에 있다고 했지만, 코드는 힌트를 `diagnostic_constraint`로 보낸다(`rsi/cases.py`).
+
+영어 지침으로 실제 Azure(`gpt-6.1-sol`)에서 `examples/trim.json`을 의미 채점(`semantic`)과 축 검수를 켜고 1회차 돌렸다. 요청 36회, 약 2분이었다. 개발 사례 하나가 0점에서 1점이 됐고, 보류 사례도 1점으로 통과했다. 가이드는 한국어지만 채점표 문구, 채점 사유, 진단, 기준 감사, 축 검수는 모두 영어로 나왔다. 채점표의 근거(`evidence`)에는 가이드 문장이 한국어 원문 그대로 인용됐다. 이 예제의 최종 출력은 공백만 다듬은 문자열이라, 최종 출력을 가이드 언어로 내게 하는 R7 규칙은 확인하지 못했다. 31개 시나리오 회귀 벤치마크는 아직 돌리지 않았다.
+
+## v1.2.3 변경 사항
+
+**기존 파이프라인 읽어오기.** 수정할 파이프라인을 소스 코드에서 읽어 이 도구의 단계 형식으로 옮긴다. `IMPORT` 역할이 코드를 읽으므로 LangGraph, LangChain, 일반 Python 등 형식을 가리지 않는다.
+
+```bash
+python -m rsi import-pipeline my_graph.py prompts.py --env-file ../.env > imported.json
+```
+
+대시보드에서는 "현재 파이프라인"의 "소스 파일 올리기"로 같은 일을 하고, 읽어 온 단계가 입력칸에 채워진다. 변환 규칙은 다음과 같다.
+
+- 모델 호출 하나가 `llm` 단계 하나가 된다. 프롬프트는 원문 그대로 옮기고, `{question}` 같은 자리표시자는 남겨 둔 채 어느 출처의 값인지 마지막 줄에 적는다.
+- 노드 사이의 결정적 처리는 `select`·`strip`·`expr` 등으로, 그걸로 안 되면 `code` 단계로 옮긴다. 조건 분기는 `when`, 리스트 처리는 `each`가 된다.
+- 고치지 않는다. 원래 동작을 결함까지 그대로 재현하는 것이 목적이다.
+- 옮길 수 없는 부분은 대체물을 만들지 않고 `unsupported`에 적는다. 외부 도구·검색 호출, 결과에 따라 횟수가 달라지는 반복, 모델 이름·temperature 같은 설정이 여기에 해당한다. 그런 부분이 뒤 단계에 값을 주기만 하면 그 값을 입력 필드로 바꾸고 `input_fields`에 적는다.
+- 변환 결과는 단계 형식 검사와 코드 단계 검사를 통과해야 한다. 통과하지 못하면 사유와 함께 한 번 다시 요청한다.
+
+읽어 온 결과는 사람이 원래 동작과 같은지 확인한 뒤 실행한다. 모델 요청은 1~2회 든다. 고친 결과를 원래 코드에 다시 써 주는 기능은 없다.
+
+**실제 실행 기록 분석.** 상위 루프가 벤치마크뿐 아니라 실제 프로젝트의 실행 기록을 읽는다. 자동으로 돌지 않고 사람이 명령할 때만 실행한다.
+
+```bash
+python -m rsi.meta inspect .rsi/runs.sqlite --project my-project --env-file ../.env
+python -m rsi.meta run --output benchmark-runs/meta-03 --runs-from .rsi/runs.sqlite --project my-project --env-file ../.env
+```
+
+- `inspect`는 끝난 실행(기본 최근 10건)의 요약을 `META` 역할에 넘겨 수정기가 어디서 잘했고 어디서 막혔는지를 보고한다. 모델 요청 1회를 쓰고, 아무것도 실행하거나 설치하지 않는다. 결과의 `findings`는 항목마다 판정(`worked` 개선으로 이어짐, `failed` 개선을 막거나 놓침, `wasted` 결과를 바꾸지 못한 요청), 해당 역할·단계, 근거, 영향을 담는다. 함께 나오는 전략 메모 제안은 검증 전(`untested_proposals`)이다.
+- `run --runs-from`은 같은 기록을 제안의 근거로 더한다. 메모의 검증과 채택은 이전과 같이 벤치마크 시나리오에서만 한다. 그래서 한 프로젝트에만 맞는 메모는 채택되지 않는다.
+- 요약에는 실행이 어떻게 끝났는지(상태, 배포 보류 여부, 개발·최종 사례의 최초·최종 평균 점수, 개선 없음으로 멈췄는지)와 회차별 개선 여부가 들어간다. 사례의 입력·출력·정답은 들어가지 않는다.
+
+**개선이 멈추면 사람에게 넘기기.** 회차 수는 상한이다(1~10, 기본 3). 선택된 후보가 평균 점수를 올리지 못한 회차가 `--patience`회(기본 2) 연속되면 상한 전에 멈추고 사람의 확인을 요청한다. 고칠 것이 남지 않은 경우(모든 개발 사례가 배포 가능)는 해당하지 않는다. 멈춘 사유는 `review`의 `human_attention`과 대시보드 결과 화면 맨 위에 나오고, 실행은 평소처럼 승인 대기로 넘어간다. 대시보드에서는 "개선 없이 허용할 회차 수"로 정한다.
+
+```bash
+python -m rsi run examples/trim.json --rounds 6 --patience 2 --max-calls 150
+```
+
+실제 Azure(`gpt-6.1-sol`, low) 확인: 노드 4개와 조건 분기가 있는 LangGraph 예제를 요청 1회(9초)로 읽어 왔다. 프롬프트 2개가 원문 그대로 옮겨졌고 조건 분기는 `when`이 됐으며, 모델 설정(배포 이름, temperature)은 옮기지 못한 부분으로 보고됐다. 읽어 온 파이프라인을 두 입력으로 실행하니 원본처럼 환불 문의에만 안내 문구가 붙었다. 원본 코드를 직접 실행해 출력을 대조하지는 않았다. 멈춤 규칙은 모델 대역 테스트로만 확인했다. 실행 기록 분석은 실제 실행 1건(`examples/code-step.json`, 요청 70회짜리)에 `inspect`를 돌려 확인했다. 요청 1회, 18초에 네 가지를 짚었다. 수정 6건이 모두 검수를 통과해 점수가 0에서 1로 오른 것, 코드 제안 3건이 테스트에서 거부돼 다시 쓴 것, 중복 지적 3건과 기각된 지적 2건에 쓴 요청, 2회차 사례 하나가 요청 한도 소진으로 끝나지 못한 것이다. 실행이 한 건뿐이라 메모 제안은 없었다.
 
 ## v1.2.2 변경 사항
 
@@ -33,7 +212,7 @@ python -m rsi.dashboard --db .rsi/runs.sqlite --env-file ../.env   # http://127.
 | 기대값 | 입력과 같은 규칙. 비우면 기대값 없는 사례다. |
 | 검수의견 | 선택 |
 
-형식이 맞지 않으면 몇 행의 무엇이 문제인지 알려 주고 사례는 바꾸지 않는다. 한국어 엑셀이 저장한 CP949 CSV도 읽는다. 예전 형식(.xls)은 읽지 않는다. 읽기와 쓰기는 `rsi/casefile.py`가 표준 라이브러리로 처리한다. 입력칸이 없는 설정(`joint_search` 등)은 예시에서 불러온 값을 그대로 유지한다. "만들어진 입력 확인"을 펼치면 실행에 넘길 매니페스트를 볼 수 있다. 회차 수, 요청 한도, 모델 배포 이름, 프롬프트 형태를 고르고 실행하면 `python -m rsi run`이 자식 프로세스로 시작된다. 진행 단계, 완료한 회차, 쓴 요청 수를 2초마다 갱신해 보여 주고, 끝나면 결과 페이지로 넘어간다. 아래의 버전 이력에는 프로젝트 하나의 버전만 나온다. 기본으로 가장 최근에 실행한 프로젝트를 보여 주고, DB에 프로젝트가 둘 이상일 때만 다른 프로젝트로 바꾸는 선택 상자가 나타난다. 각 버전에서 결과를 보거나 그 버전의 입력을 폼으로 다시 불러와 고쳐 실행할 수 있다. 같은 프로젝트 이름으로 실행하면 다음 버전이 된다. Azure 접속 파일은 서버를 띄울 때 `--env-file`로만 정하며 화면에서는 바꿀 수 없다.
+형식이 맞지 않으면 몇 행의 무엇이 문제인지 알려 주고 사례는 바꾸지 않는다. 한국어 엑셀이 저장한 CP949 CSV도 읽는다. 예전 형식(.xls)은 읽지 않는다. 읽기와 쓰기는 `rsi/casefile.py`가 표준 라이브러리로 처리한다. 입력칸이 없는 설정(`joint_search` 등)은 예시에서 불러온 값을 그대로 유지한다. "만들어진 입력 확인"을 펼치면 실행에 넘길 매니페스트를 볼 수 있다. 회차 수(상한), 개선 없이 허용할 회차 수, 요청 한도, 모델 배포 이름, 프롬프트 형태를 고르고 실행하면 `python -m rsi run`이 자식 프로세스로 시작된다. 진행 단계, 완료한 회차, 쓴 요청 수를 2초마다 갱신해 보여 주고, 끝나면 결과 페이지로 넘어간다. 아래의 버전 이력에는 프로젝트 하나의 버전만 나온다. 기본으로 가장 최근에 실행한 프로젝트를 보여 주고, DB에 프로젝트가 둘 이상일 때만 다른 프로젝트로 바꾸는 선택 상자가 나타난다. 각 버전에서 결과를 보거나 그 버전의 입력을 폼으로 다시 불러와 고쳐 실행할 수 있다. 같은 프로젝트 이름으로 실행하면 다음 버전이 된다. Azure 접속 파일은 서버를 띄울 때 `--env-file`로만 정하며 화면에서는 바꿀 수 없다.
 
 **2페이지, 결과 (`/run/<실행 ID>`).**
 
@@ -115,8 +294,8 @@ python -m rsi run examples/prompt-form.json --env-file ../.env --rounds 1 --max-
 
 **상위 루프(최적화기 자체의 수정).** `python -m rsi.meta`는 과제 파이프라인이 아니라 이 도구의 동작을 고친다. 고칠 수 있는 범위는 전략 메모뿐이다. 전략 메모는 진단(R3)·실행 가능성(R5)·계획과 분기(R6)·수정 작성(R7) 역할의 지침 뒤에 붙는 영어 한 줄 문장이며 역할당 최대 3개다. 채점과 검수 역할(R1, R4, R8, R9, R10 등)에는 붙일 수 없다. 한 회차는 다음 순서로 진행한다.
 
-1. 회귀 벤치마크 시나리오를 종류별로 절반씩 조정용과 확인용으로 나눈다. 현재 전략으로 전체를 실행해 기준을 잡는다.
-2. `META` 역할이 조정용 실행의 요약만 읽고 메모를 제안한다. 요약에는 회차·역할별 요청 수, 사례별 분기, 회차 시작 시점에 사례가 이미 해결돼 있었는지, 지적마다의 판정 경로(타당성·실행 가능성·계획 검수·중복·수정 시도), 수정 시도와 거부 사유가 들어간다. 지적 문장과 사례 내용은 들어가지 않는다. 앞 회차에서 이미 측정한 제안과 그 결과도 함께 전달하며, 탈락한 메모를 다시 내면 받지 않는다.
+1. 기존 시나리오는 배정을 고정하고 새 프로젝트는 이름의 해시로 조정용이나 확인용에 배정한다. 이전에 조정에 사용한 시나리오는 조정용에 둔다. 추가·정렬로 기존 배정이 바뀌지 않는다. 현재 전략으로 전체를 실행해 기준을 잡는다.
+2. `META` 역할이 조정용 실행의 요약만 읽고 메모를 제안한다. 요약에는 회차·역할별 요청 수, 사례별 분기, 회차 시작 시점에 사례가 이미 해결돼 있었는지, 지적마다의 판정 경로(타당성·실행 가능성·계획 검수·중복·수정 시도), 수정 시도와 거부 사유가 들어간다. 지적 문장과 사례 내용은 들어가지 않는다. 앞 회차에서 이미 측정한 제안과 그 결과도 함께 전달하며, 단독 시험에서 탈락한 메모의 반복 제안을 거른다. 단독 통과, 합성 후 후보 포함, 확인 통과, 사람의 채택은 각각 기록한다.
 3. 제안마다 그 메모 하나만 붙여 조정용 시나리오를 다시 실행한다. 통과하던 시나리오가 모두 통과하고 요청 수가 `--min-saving`(기본 5%) 이상 줄거나 통과 수가 늘어야 남는다. 실패가 생기면 그 시나리오만 한 번 더 실행하고, 다시 실패할 때만 회귀로 센다.
 4. 남은 메모가 둘 이상이면 함께 붙여 조정용에서 다시 확인한다. 함께 붙였을 때 기준을 못 넘으면 절감이 가장 큰 하나만 남긴다.
 5. 남은 메모를 확인용 시나리오에서 실행한다. 회귀가 없고 요청 수가 늘지 않으면 `strategy.candidate.json`을 쓴다.
@@ -150,7 +329,7 @@ python -m rsi.meta show
 | 상위 루프 3회 | 조정용 17개·확인용 14개, 기준은 위 벤치마크 실행을 재사용 | 채택된 메모가 없어 설치된 전략은 비어 있다. 1회는 제안이 없었고, 그 사유에 따라 요약에 회차별 요청 수와 지적별 판정 경로를 추가했다. 2회는 R3용 메모 1건이 제안됐다. 조정용 17/17 통과였지만 요청이 218회에서 223회로 늘어 탈락했다. 3회는 앞 회차 결과를 전달했고 제안이 없었다. |
 | 프롬프트 형태 (`examples/prompt-form.json`) | `free`와 `preserve` 각 1회, 1회차 | 두 설정 모두 개발 점수 +0.55, 최종 점수 +0.4였다. 원래 157자인 지시문이 `free`에서는 368자(문자열 유사도 0.51), `preserve`에서는 185자(유사도 0.84)가 됐다. |
 
-R6가 스스로 `restructure`를 고르는 경우, 대안 여러 개의 경주, `when`·`each`·`samples`를 쓰는 설계, 실행 간 메모리는 모델 대역 테스트로만 확인했다. 상위 루프에서 메모가 확인용 시나리오까지 통과해 채택되는 경로도 모델 대역 테스트로만 확인했다. 회귀 벤치마크는 31개가 모두 통과하는 상태라 상위 루프가 줄일 수 있는 것은 요청 수뿐이었고, 시나리오당 1회 실행으로는 요청 수의 실행 간 변동(같은 조건에서 5회 안팎)과 메모의 효과를 구별하기 어렵다.
+위 벤치마크 시점에는 R6가 스스로 `restructure`를 고르는 경우, 대안 여러 개의 경주, `when`·`each`·`samples`를 쓰는 설계, 실행 간 메모리를 모델 대역 테스트로 확인했다. 이후 실행 간 수정 재사용의 실제 모델 결과는 [소규모 실측](#소규모-실측-2026-12-10)에 정리했다. 상위 루프에서 메모가 확인용 시나리오까지 통과해 채택되는 경로도 모델 대역 테스트로만 확인했다. 회귀 벤치마크는 31개가 모두 통과하는 상태라 상위 루프가 줄일 수 있는 것은 요청 수뿐이었고, 시나리오당 1회 실행으로는 요청 수의 실행 간 변동(같은 조건에서 5회 안팎)과 메모의 효과를 구별하기 어렵다.
 
 참고 연구와의 차이는 다음과 같다. 구조 탐색은 회차당 최대 4개 대안을 두 단계로 걸러내는 방식이며 MASS의 진화 탐색이나 Cognify의 전체 탐색 알고리즘은 아니다. 부분 승자 보존은 GEPA의 파레토 후보군에서 가져왔지만 부모를 확률적으로 고르지 않는다. 지역 보상은 Optimas처럼 최종 결과에 맞춰 단계별 보상을 정렬하고 단계 변형을 지역 점수로 먼저 거르지만, 학습한 모델이 아니라 검증을 통과한 코드 함수다. 선호 쌍을 일부러 수집하지 않고 앞선 시도에서 생긴 쌍만 쓴다. 상위 루프는 Harness²의 하네싱 수준 재귀처럼 실행 경험으로 수정 절차를 갱신하지만, 역할 지침 본문이나 코드를 고치지 않고 덧붙이는 메모만 바꾼다.
 
@@ -332,3 +511,47 @@ python -m rsi.scenario_benchmark --output benchmark-runs/trial-01
 python benchmarks/joint-expanded/run.py benchmark-runs/joint-expanded --env-file .env
 python benchmarks/joint-expanded/score.py benchmark-runs/joint-expanded
 ```
+
+## 참고 문헌
+
+괄호 안은 이 도구에서 쓰는 곳이다. `research_features`의 이름은 해당 논문에서 가져온 부분 기능을 가리킨다.
+
+1. Agrawal, Tan, Soylu, et al. "GEPA: Reflective Prompt Evolution Can Outperform Reinforcement Learning." ICLR 2026. [arXiv:2507.19457](https://arxiv.org/abs/2507.19457) (R7의 피드백 기반 수정, 부분 승자 보존)
+2. Zhou, Wan, Sun, et al. "Multi-Agent Design: Optimizing Agents with Better Prompts and Topologies." ICLR 2026. [arXiv:2502.02533](https://arxiv.org/abs/2502.02533) (MASS. 구조 재설계)
+3. Yuksekgonul, Bianchi, Boen, et al. "TextGrad: Automatic 'Differentiation' via Text." 2024. [arXiv:2406.07496](https://arxiv.org/abs/2406.07496) (`textgrad`: 앞 단계로 되짚는 진단)
+4. Dhuliawala, Komeili, Xu, et al. "Chain-of-Verification Reduces Hallucination in Large Language Models." 2023. [arXiv:2309.11495](https://arxiv.org/abs/2309.11495) (`cove`: 기준 보완안의 독립 출처 확인)
+5. Song, Su, Shalyminov, et al. "FineSurE: Fine-grained Summarization Evaluation using LLMs." ACL 2024. [arXiv:2407.00908](https://arxiv.org/abs/2407.00908) (`finesure`: 필수 사실 누락 대조)
+6. Hu, Ru, Qiu, et al. "RefChecker: Reference-based Fine-grained Hallucination Checker and Benchmark for Large Language Models." 2024. [arXiv:2405.14486](https://arxiv.org/abs/2405.14486) (`refchecker`: 참조 근거 대조)
+7. Zhang, Chen, Wang, et al. "ToolBeHonest: A Multi-level Hallucination Diagnostic Benchmark for Tool-Augmented Large Language Models." 2024. [arXiv:2406.20015](https://arxiv.org/abs/2406.20015) (`toolbh`: 실행 전제 확인)
+8. He, Abhyankar, Srivatsa, et al. "Cognify: Supercharging Gen-AI Workflows With Hierarchical Autotuning." 2025. [arXiv:2502.08056](https://arxiv.org/abs/2502.08056) (계층적 예산 배분)
+9. Wu, Sarthi, Zhao, et al. "Optimas: Optimizing Compound AI Systems with Globally Aligned Local Rewards." ICLR 2026. [arXiv:2507.03041](https://arxiv.org/abs/2507.03041) (단계별 지역 보상)
+10. Shankar, Zamfirescu-Pereira, Hartmann, Parameswaran, Arawjo. "Who Validates the Validators? Aligning LLM-Assisted Evaluation of LLM Outputs with Human Preferences." UIST 2024. [arXiv:2404.12272](https://arxiv.org/abs/2404.12272) (EvalGen. `evalgen`: 코드 검사와 판정 대조, 기준 버전과 재채점)
+11. Bai, Cheong, Muller, Lim. "iRULER: Intelligible Rubric-Based User-Defined LLM Evaluation for Revision." CHI 2026. [arXiv:2602.12779](https://arxiv.org/abs/2602.12779) (축 검수의 세 판정)
+12. Kim, Lee, Shin, Kim, Kim. "EvalLM: Interactive Evaluation of Large Language Model Prompts on User-Defined Criteria." CHI 2024. [arXiv:2309.13633](https://arxiv.org/abs/2309.13633) (축 검수의 refine·merge·split)
+13. Wadhwa, Sprague, Malaviya, Laban, Li, Durrett. "EvalAgent: Discovering Implicit Evaluation Criteria from the Web." COLM 2025. [arXiv:2504.15219](https://arxiv.org/abs/2504.15219) (구현하지 않음. 외부 자료에서 뽑은 기준은 사람이 가이드에 넣어야 채점표에 들어간다)
+14. Chiang, Gebreegziabher, Szymanski, et al. "MultEval: Supporting Collaborative Alignment for LLM-as-a-Judge Evaluation Criteria." CHIWORK 2026. [arXiv:2604.26679](https://arxiv.org/abs/2604.26679) (구현하지 않음. 기준 변경 이력은 `rubric_audit`과 `frozen_from`에만 남는다)
+15. Mislevy, Almond, Lukas. "A Brief Introduction to Evidence-Centered Design." CSE Report 632, CRESST, 2004. [PDF](https://cresst.org/wp-content/uploads/R632.pdf) (목표 부합성 판정의 관점)
+
+16. Xu, Chen, CuiZhu, et al. "Harness²: Recursive Agent Harnessing for an Open World." 2026. [arXiv:2610.14224](https://arxiv.org/abs/2610.14224) (`META`의 하네스 수준 재귀, R7_compose의 `compose_round`, R8의 `experience`, R6의 `propose`)
+17. Chen, Yan, Han, et al. "When the Critic Falls Behind: Co-Evolving Rubrics and Harnesses for Continual Agent Self-Improvement." 2026. [arXiv:2610.36826](https://arxiv.org/abs/2610.36826) (RuHarness. R3 진단 그림 9–10, R4 그림 11, R6 그림 12)
+18. Yu, Xia, Pan, et al. "Self-Improvement Memory Enables Continual Recursive Self-Improvement." 2026. [arXiv:2611.18856](https://arxiv.org/abs/2611.18856) (SIM. R6의 과거 실험 기록 사용 지침)
+19. Shah, Kathrotia. "Harnesses That Improve Themselves: A Unifying Framework for Self-Improving Agent Harnesses." 2026. [arXiv:2611.22299](https://arxiv.org/abs/2611.22299) (진단·수정·검수에서 다룰 구성요소의 분류)
+20. Rao, Callison-Burch. "Autorubric: A Unifying Framework for Rubric-Based LLM Evaluation on Non-Verifiable Tasks." COLM 2026. [arXiv:2603.00077](https://arxiv.org/abs/2603.00077) (R9 기준별 판정)
+21. Zheng, Chiang, Sheng, et al. "Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena." NeurIPS 2023 Datasets and Benchmarks. [arXiv:2306.05685](https://arxiv.org/abs/2306.05685) (R9 쌍 비교와 위치 편향, FastChat pair-v2 판정 프롬프트)
+22. Zeng, Yu, Gao, et al. "Evaluating Large Language Models at Evaluating Instruction Following." ICLR 2024. [arXiv:2310.07641](https://arxiv.org/abs/2310.07641) (LLMBar. R1 평가 질문 생성)
+23. Gao, Dai, Pasupat, et al. "RARR: Researching and Revising What Language Models Say, Using Language Models." ACL 2023. [arXiv:2210.08726](https://arxiv.org/abs/2210.08726) (R4 일치 판정, R7 국소 편집)
+24. Zhang, Xiang, Yu, et al. "AFlow: Automating Agentic Workflow Generation." 2024. [arXiv:2410.10762](https://arxiv.org/abs/2410.10762) (R7 워크플로 수정)
+25. Wang, Kulikov, Golovneva, et al. "Self-Taught Evaluators." 2024. [arXiv:2408.02666](https://arxiv.org/abs/2408.02666) (CONTROL 대조쌍 생성)
+26. Zhang, Wang, Cui, et al. "Who Grades the Grader? Co-Evolving Evaluation Metrics and Skills for Self-Improving LLM Agents." 2026. [arXiv:2607.12790](https://arxiv.org/abs/2607.12790) (Double Ratchet. R10 결함 검사 생성)
+27. Chen, Song, Liu, et al. "DecoEvo: Score-Decoupled Co-Evolution of Solver and Rubric-Generator Skills in Text Space." 2026. [arXiv:2607.25675](https://arxiv.org/abs/2607.25675) (R10 감사 방법)
+28. Ryan, Zhang, Salunkhe, et al. "AutoMetrics: Approximate Human Judgements with Automatically Generated Evaluators." 2025. [arXiv:2512.17267](https://arxiv.org/abs/2512.17267) (R1 방법 참고)
+29. Biyani, Bajpai, Radhakrishna, Soares, Gulwani. "RUBICON: Rubric-Based Evaluation of Domain-Specific Human-AI Conversations." Microsoft Research, 2024. [PDF](https://www.microsoft.com/en-us/research/wp-content/uploads/2024/05/RUBICON__Rubric_Based_Evaluation_of_Domain_Specific_Human_AI_Conversations-8.pdf) (R2, R3, R10 부록 A)
+30. Lee, Kim, Kim. "Evaligner: Automatic Prompt and Criteria Refinement from User Feedback." HEAL Workshop, CHI 2025. [PDF](https://heal-workshop.github.io/chi2025_papers/47_Evaligner_Automatic_Prompt_.pdf) (R10 방법 참고)
+31. Shankar et al. “SPADE: Synthesizing Data Quality Assertions for Large Language Model Pipelines.” PVLDB 17(12), 2024. 규칙 후보 생성과 최소 조합 선택을 참고했다. RSI는 설계·개발 정답과 개발 오답을 사용한다. [논문](https://doi.org/10.14778/3685800.3685835) · [저자 코드](https://github.com/shreyashankar/spade-experiments)
+32. Wang, Mao, Fried, Neubig. “Agent Workflow Memory.” ICML 2025. 이전 경험에서 반복 가능한 절차를 골라 쓰는 관점을 참고했다. RSI가 재사용하는 단위는 검증된 구조 변경 하나다. [논문](https://proceedings.mlr.press/v267/wang25bx.html) · [저자 코드](https://github.com/zorazrw/agent-workflow-memory)
+33. Dwork et al. “The Reusable Holdout: Preserving Validity in Adaptive Data Analysis.” Science 349, 2015. 동일 확인 세트에 대한 반복 의사결정의 과적합 위험을 다룬다. RSI의 확인 횟수는 재사용을 알리는 운영 기록이다. [논문](https://pubmed.ncbi.nlm.nih.gov/26250683/)
+34. Xia et al. “RRSI: Regularized Recursive Self-Improvement of Agent Harnesses.” arXiv, 2026. META에서 측정한 제안, 확인된 후보, 실제 채택 이력을 구분할 때 대조했다. [논문](https://arxiv.org/abs/2609.24972) · [저자 코드](https://github.com/google-research/rrsi)
+35. Jung, Brahman, Choi. “Trust or Escalate: LLM Judges with Provable Guarantees for Human Agreement.” ICLR 2025. R9의 사람 이관 기준을 검토할 때 참고한 선택적 평가 방법이다. RSI에서 사람과의 일치율을 보장하려면 별도의 보정과 검증이 필요하다. [논문](https://proceedings.iclr.cc/paper_files/paper/2025/hash/08dabd5345b37fffcbe335bd578b15a0-Abstract-Conference.html) · [저자 코드](https://github.com/jaehunjung1/cascaded-selective-evaluation)
+36. Fabbri et al. “SummEval: Re-evaluating Summarization Evaluation.” TACL 2021. R9 소규모 대조에 쓴 기사·요약과 전문가 사실 일관성 점수의 출처다. [논문](https://aclanthology.org/2021.tacl-1.24/)
+
+[10]의 발표 학회는 논문 HTML의 표기를 따랐고 arXiv 서지 항목에는 없다. [29]는 arXiv 항목을 찾지 못해 Microsoft Research PDF를 인용했다. [30]은 PDF 첫 장과 워크숍 주소로 확인했다. 1–28번은 arXiv 항목도 대조했다.

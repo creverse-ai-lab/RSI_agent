@@ -10,6 +10,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from .exposure import input_set, reuse_advisory
 from .model import MODEL, call_parameters
 from .usage import usage_scope, usage_totals
 
@@ -183,6 +184,26 @@ class Store:
         for key in ("manifest", "config", "checkpoint"):
             data[key] = json.loads(data[key])
         return data
+
+    def final_exposure(self, run_id, cases):
+        """Count saved final evaluations of the same inputs in this database, including pre-fingerprint runs.
+
+        The fingerprint is built from the case inputs, so a renamed project still counts as the same exposure.
+        """
+        fingerprint = input_set(cases)
+        rows = self.db.execute("""
+            SELECT json_extract(checkpoint, '$.final.exposure.fingerprint') AS fingerprint,
+                   CASE WHEN json_type(checkpoint, '$.final.exposure') IS NULL
+                        THEN json_extract(manifest, '$.final') END AS legacy_cases
+            FROM runs WHERE id<>? AND json_type(checkpoint, '$.final.working')='object'
+        """, (run_id,))
+        count = 1
+        for row in rows:
+            if row["fingerprint"] == fingerprint or (
+                row["legacy_cases"] and input_set(json.loads(row["legacy_cases"])) == fingerprint
+            ):
+                count += 1
+        return {"fingerprint": fingerprint, "evaluated_runs": count, **reuse_advisory(count)}
 
     def _checkpoint(self, run_id: str, checkpoint: dict, status: str):
         if run_id not in self._locks:

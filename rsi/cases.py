@@ -7,13 +7,14 @@ from collections import deque
 from copy import deepcopy
 
 from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, run_frozen_diagnostic
-from .memory import select_lessons
+from .memory import reused_proposal, select_lessons
 from .redesign import restructure_request
 from .replanning import alternative_route, check_replanned_patch
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, validate_pipeline
 from .sandbox import CodeStepError, verify_new_code
 from .preservation import merge_preservation
+from .regression_checks import regression_failures
 from .reliability import grade_error, grade_output, readiness, repeat_status, same_output, semantic_spec
 
 NEEDS = {
@@ -230,7 +231,7 @@ async def recheck_fact_coverage(call, facts, case_input, before, baseline_output
 
 
 async def diagnose(call, spec, case, base, baseline_run, history, *,
-                   coverage=None, case_facts=None):
+                   coverage=None, case_facts=None, regression_checks=()):
     view = {"spec": spec, "case": case, "actual": baseline_run, "pipeline": base, "history": history}
     features = spec.get("research_features", {})
     items, gaps = [], []
@@ -250,13 +251,18 @@ async def diagnose(call, spec, case, base, baseline_run, history, *,
             gaps.append({"lens": "required fact coverage", "reason": spec["required_facts_error"]})
     if facts and "execution_error" not in baseline_run:
         details.append(("required fact coverage", {"required_facts": facts}))
+    # Learned assertions that failed on this output become one more symptom to localize and repair.
+    failed = set(regression_failures(regression_checks, [case], {case["id"]: baseline_run}).get(case["id"], []))
+    if failed:
+        details.append(("regression check failures",
+                        {"regression_check_failures": [rule for rule in regression_checks if rule["check_id"] in failed]}))
     reports = await asyncio.gather(*(call("R3", {"mode": "details", "lens": lens, **view, **extra})
                                      for lens, extra in details), return_exceptions=True)
     for (lens, extra), report in zip(details, reports):
         if isinstance(report, Exception):
             gaps.append({"lens": lens, "reason": str(report)})
             continue
-        if extra and isinstance(report, dict):
+        if "required_facts" in extra and isinstance(report, dict):
             checked = read_coverage(report, facts, baseline_run["output"], gaps)
             if coverage is not None:
                 coverage.extend(checked)
@@ -619,7 +625,7 @@ def prior_repairs(history):
 
 
 async def review_repair(call, spec, case, before_plan, after_plan, before_output, after_output, case_result,
-                        *, profile_trial=None):
+                        *, profile_trial=None, regression_checks=()):
     """Evaluate one frozen intervention on a probe or on an independently assembled plan."""
     contract = case_result["intervention"]
     checks = []
@@ -648,6 +654,18 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
         "before_output": before_output, "after_output": after_output,
         "intervention": contract, "preservation_checks": checks,
     }
+    if regression_checks:
+        case_id = case["id"]
+        before_failures, after_failures = (
+            regression_failures(regression_checks, [case], {case_id: {"output": output}}).get(case_id, [])
+            for output in (before_output, after_output)
+        )
+        relevant = set(before_failures) | set(after_failures)
+        if relevant:
+            payload["advisory_regression_checks"] = {
+                "before_failures": before_failures, "after_failures": after_failures,
+                "checks": [rule for rule in regression_checks if rule["check_id"] in relevant],
+            }
     audit = await call("R8", payload)
     try:
         verdicts, effects = read_audit(audit, items)
@@ -735,7 +753,7 @@ def verified_prefix(plan, candidate, run):
 
 
 async def change_candidate(call, spec, case, base, baseline_run, route, selected, result, run_pipeline, history,
-                           *, item_routes=None, verify_step=None, experience=()):
+                           *, item_routes=None, verify_step=None, experience=(), regression_checks=()):
     """Advance the working plan only after the individual patch passes its independent checks."""
     current_plan, current_run = base, baseline_run
     contracts = {}
@@ -753,6 +771,18 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                      and not i["repair_plan"].get("duplicate_of")}
     queue = deque(enumerate(selected))
     routes = dict(item_routes) if item_routes is not None else {i["id"]: route for i in selected}
+    can_reuse = any("repair_template" in lesson for lesson in experience)
+    past_reuses = {(entry["memory_reuse"].get("step"), entry["memory_reuse"].get("need"))
+                   for round_ in history for entry in round_["own"].get("repair_steps", [])
+                   if "memory_reuse" in entry}
+    reuse_failures = {}
+
+    def retry_without_memory(index, item, entry, stage, reason):
+        reuse_failures[item["id"]] = {"outcome": "rejected", "stage": stage, "reason": reason,
+                                      "step": item.get("step"), "need": item.get("need")}
+        steps.remove(entry)
+        item.pop("proposal", None)
+        queue.appendleft((index, item))
 
     async def retry_blocked(index, item, entry, contract, blocker):
         prior = [rule for prior_contract in contracts.values() for rule in prior_contract["preserve"]]
@@ -773,9 +803,12 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
         if index:
             release_paths.pop(selected[index - 1]["id"], None)
         entry = {"id": key, "outcome": "unattempted"}
+        if key in reuse_failures:
+            entry["memory_reuse"] = reuse_failures[key]
         steps.append(entry)
         trial = {"candidate": None, "before_output": baseline_run["output"]}
         stage = "authorization"
+        cached = None
         try:
             item_route = routes[key]
             tools = item_route.get("existing_tools", {})
@@ -787,11 +820,14 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
             trial["intervention"] = audit_contract(cumulative, [*verified, key])
             item_route = {**item_route, "preserve": trial["intervention"]["preserve"]}
             rejection = None
+            if (can_reuse and key not in tools and key not in reuse_failures
+                    and (item.get("step"), item.get("need")) not in past_reuses):
+                cached = reused_proposal(experience, current_plan, item, case, contract)
             for attempt in range(2):
                 stage = "proposal"
-                proposal = await item_proposal(call, spec, case, current_plan, current_run,
-                                               item_route, item, trial["intervention"], previous, list(verified_items), rejection,
-                                               experience=experience)
+                proposal = cached or await item_proposal(
+                    call, spec, case, current_plan, current_run, item_route, item, trial["intervention"],
+                    previous, list(verified_items), rejection, experience=experience)
                 item["repair_attempted"] = True
                 if not isinstance(proposal, dict):
                     raise ValueError("A repair proposal must be an object")
@@ -814,7 +850,7 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                     if stage != "authorization" and not isinstance(error, CodeStepError):
                         raise
                     remaining = getattr(call, "remaining", None)
-                    if (attempt or key in tools
+                    if (cached or attempt or key in tools
                             or isinstance(remaining, int) and remaining < 2 * (len(selected) - index)):
                         raise
                     rejection = {"reason": str(error), "edits": proposal["edits"]}
@@ -844,15 +880,16 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                                     for row in result["items"]],
                           "step_context": {"active_item": key, "prior_verified_ids": [*verified, *covered],
                                            "step_before_pipeline": current_plan, "step_before_output": current_run["output"]}}
-            report = await review_repair(call, spec, case, base, plan, baseline_run["output"], probe["output"], audit_case)
+            report = await review_repair(call, spec, case, base, plan, baseline_run["output"], probe["output"],
+                                         audit_case, **({"regression_checks": regression_checks} if regression_checks else {}))
             entry["audit"] = report
             trial.update(side_effects=report["side_effects"], preservation_checks=report["preservation_checks"],
                          reason=report["reason"])
             output_check = (item.get("need") in {"format", "preserve_content", "missing_fact"}
                             and item.get("step") == base["steps"][-1]["id"] and "execution_error" not in current_run)
-            if report["passed"] and output_check and same_output(current_run["output"], probe["output"]):
+            if report["passed"] and (cached or output_check) and same_output(current_run["output"], probe["output"]):
                 # A no-op on the observed output cannot establish that this patch fixed the defect.
-                if key in collateral and verify_step is None:
+                if not cached and key in collateral and verify_step is None:
                     reason = f"Earlier verified repair {collateral[key]} already satisfies this output check."
                     covered.append(key)
                     contracts[key] = contract
@@ -871,6 +908,11 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                     for field in ("candidate_diagnostic", "intervention_check", "diagnostic_decision"):
                         if field in trial:
                             entry[field] = trial[field]
+            if cached:
+                if trial["candidate"] is None:
+                    retry_without_memory(index, item, entry, stage, trial["reason"])
+                    continue
+                entry["memory_reuse"] = {"outcome": "verified", "step": item.get("step"), "need": item.get("need")}
             if trial["candidate"] is not None:
                 current_plan, current_run = plan, probe
                 contracts[key] = contract
@@ -897,6 +939,9 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
         except Exception as error:
             # Budget, tool and role errors can stop one item without losing an earlier verified result.
             budget = isinstance(error, BudgetExceeded)
+            if cached and not budget:
+                retry_without_memory(index, item, entry, stage, str(error))
+                continue
             if stage == "proposal" and not budget:
                 item["repair_attempted"] = True
             failure = {"stage": stage, "type": type(error).__name__}
@@ -1218,7 +1263,8 @@ async def stage_route(call, spec, case, base, baseline_run, run_pipeline, routin
     return plans, guards
 
 
-async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, history, result, plans, guards, experience=()):
+async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, history, result, plans, guards, experience=(),
+                       *, regression_checks=()):
     """Apply the queued repairs one item at a time; each must pass its probe and audit to stay."""
     items = result["items"]
     by_id = {item["id"]: item for item in items}
@@ -1243,7 +1289,8 @@ async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, histo
 
     await change_candidate(call, spec, case, base, baseline_run, first_route, ordered, result, run_pipeline, history,
                            item_routes=plans, verify_step=verify_step if guards else None,
-                           **({"experience": experience} if experience else {}))
+                           **({"experience": experience} if experience else {}),
+                           **({"regression_checks": regression_checks} if regression_checks else {}))
 
 
 async def route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable,
@@ -1470,12 +1517,12 @@ def actionable_items(result, ids):
 
 async def stage_diagnose(call, spec, case, base, baseline_run, history, remaining, result, *,
                          case_facts=None, fact_extraction_error=None, experience=(), experience_limit=6,
-                         step_rewards=None):
+                         step_rewards=None, regression_checks=()):
     """Find and verify this case's defects. Returns (router payload, IDs that are confirmed and feasible)."""
     features = spec.get("research_features", {})
     coverage = []
     items, gaps = await diagnose(call, spec, case, base, baseline_run, history, coverage=coverage,
-                                 case_facts=case_facts)
+                                 case_facts=case_facts, regression_checks=regression_checks)
     if features.get("finesure") and fact_extraction_error:
         gaps.append({"lens": "required fact coverage", "reason": fact_extraction_error})
     result.update(items=items, diagnostic_gaps=gaps)

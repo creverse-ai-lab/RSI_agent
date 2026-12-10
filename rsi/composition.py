@@ -83,7 +83,7 @@ def composition_sources(cp):
     return sources
 
 
-async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison):
+async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison, *, regression_checks=()):
     sources = composition_sources(cp)
     current_round = len(cp["rounds"]) + 1
     distinct = {s["candidate_id"] for s in sources.values()}
@@ -129,7 +129,8 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
                 raise ValueError(f"Composition failed on source case {case_id}")
             row = source["case"]
             audit = await review_repair(call, cp["spec"], cases[case_id], source["parent"], plan,
-                                        source["before_output"], run["output"], row)
+                                        source["before_output"], run["output"], row,
+                                        **({"regression_checks": regression_checks} if regression_checks else {}))
             audits[source_id] = audit
             guards = row.get("diagnostic_guards")
             if guards is None:

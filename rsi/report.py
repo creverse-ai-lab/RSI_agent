@@ -255,11 +255,12 @@ def build_report(record, *, usage=None, requests_by_role=None, versions=(), deci
         "run": {"id": record["id"], "project": record["project"], "version": record["version"],
                 "status": record["status"], "phase": checkpoint.get("phase"), "metric": manifest.get("metric", "semantic"),
                 "guide": manifest.get("guide", ""), "model": config.get("model"), "rounds_limit": config.get("rounds"),
-                "request_limit": config.get("max_calls"), "prompt_form": config.get("prompt_form", "free"),
+                "request_limit": config.get("max_calls"), "prompt_form": config.get("prompt_form", "free"), "patience": config.get("patience", 2),
                 "started_at": record.get("started_at"), "finished_at": record.get("finished_at"),
                 "duration_seconds": _seconds(record.get("started_at"), record.get("finished_at"))},
         "release": {"blocked": bool(checkpoint.get("rubric_blocked") or checkpoint.get("release_blocked")),
                     "reasons": (checkpoint.get("final") or {}).get("release_reasons", []),
+                    "attention": checkpoint.get("human_attention"),
                     "can_decide": record["status"] in ("pending", "held"),
                     "decisions": list(decisions)},
         "versions": list(versions),
@@ -267,11 +268,24 @@ def build_report(record, *, usage=None, requests_by_role=None, versions=(), deci
         "flow": flow(record, checkpoint),
         "cost": cost(usage or {}, requests_by_role or {}),
     }
+    spec, rounds = checkpoint.get("spec") or {}, checkpoint.get("rounds") or []
+    # Which criteria graded this run, whether they were carried over, and where the outputs still fail them.
+    report["axes"] = {"rubric_version": spec.get("rubric_version"), "frozen_from": spec.get("frozen_from"),
+                      "review": spec.get("axis_review"),
+                      "rounds": [{k: rd.get(k) for k in ("round", "rubric_version", "focus_axis", "axis_scores", "axis_regressions")}
+                                 for rd in rounds if "axis_scores" in rd]}
     if "initial_dev" in checkpoint and "runs" in checkpoint:
         before, after = checkpoint["initial_dev"], checkpoint["runs"]
         report["comparison"] += comparison_rows("dev", arm_metrics(before), arm_metrics(after))
         report["cases"] += case_rows("dev", manifest["dev"], before, after)
     final = checkpoint.get("final") or {}
+    if "exposure" in final:
+        report["release"]["final_exposure"] = final["exposure"]
+    if "regression_checks" in checkpoint:
+        report["regression_checks"] = {
+            **checkpoint["regression_checks"],
+            "final_failures": (final.get("comparison") or {}).get("regression_check_failures", {}),
+        }
     if "baseline" in final and "working" in final:
         report["comparison"] += comparison_rows("final", arm_metrics(final["baseline"]), arm_metrics(final["working"]))
         report["cases"] += case_rows("final", manifest["final"], final["baseline"], final["working"])

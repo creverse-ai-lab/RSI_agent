@@ -10,7 +10,7 @@ from langsmith import tracing_context
 
 from .cases import repair_record
 from .frozen_pool import compare_frozen_pool, validate_frozen_pool
-from .model import AzureModel, MODEL, PROMPT_DIR, PROMPT_FORMS
+from .model import AzureModel, MODEL, PIPELINE_FORMS, PROMPT_DIR, PROMPT_FORMS
 from .optimization_layers import layer_budget, layer_enabled, resolve_layers, validate_role_changes
 from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
@@ -281,6 +281,8 @@ async def run(args, store):
         manifest["axis_review"] = True
     if getattr(args, "focus_axis", None):
         manifest["focus_axis"] = args.focus_axis
+    if getattr(args, "pipeline_form", "free") == "preserve":
+        manifest["pipeline_form"] = "preserve"
     validate_manifest(manifest)
     if "spec_from" in manifest:
         # Checked before a run version is created, so a wrong run ID or guide does not leave a failed version.
@@ -337,6 +339,7 @@ async def run(args, store):
             runtime_tariffs[deployment] = {"rates": rates, "long_context_above_input_tokens": threshold}
         model = AzureModel(env_file=args.env_file, model=deployment, concurrency=args.concurrency, max_calls=max(0, left),
                            model_tariffs=runtime_tariffs, prompt_form=prompt_form,
+                           pipeline_form=manifest.get("pipeline_form", "free"),
                            on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
                            on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts),
                            role_parameters=settings)
@@ -372,6 +375,8 @@ def main():
     run_cmd.add_argument("--concurrency", type=int, default=4)
     run_cmd.add_argument("--env-file", type=Path)
     run_cmd.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
+    run_cmd.add_argument("--pipeline-form", choices=PIPELINE_FORMS, default="free",
+                         help="preserve는 단계 수·순서·연결·연산·실행 조건을 바꾸지 않고 기존 단계의 지시문·코드·예시만 수정")
     run_cmd.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
                          help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
     run_cmd.add_argument("--parameters", action="append", type=Path, default=[],

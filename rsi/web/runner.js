@@ -330,7 +330,7 @@
     let manifest;
     try { manifest = collect(); } catch (problem) { return showError(problem); }
     const options = {rounds: Number($("rounds").value), patience: Number($("patience").value), max_calls: Number($("max_calls").value),
-      model: $("model").value.trim(), prompt_form: $("prompt_form").value};
+      model: $("model").value.trim(), prompt_form: $("prompt_form").value, pipeline_form: $("pipeline_form").value};
     start.disabled = true;
     try {
       const {job_id: id} = await api("/api/run", {manifest, options});

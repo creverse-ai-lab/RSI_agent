@@ -312,7 +312,9 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
 
     def test_run_options_have_safe_defaults(self):
         self.assertEqual(read_options({}), {"rounds": 3, "max_calls": 100, "model": "gpt-6.1-sol", "prompt_form": "free",
-                                            "patience": 2})
+                                            "pipeline_form": "free", "patience": 2})
+        with self.assertRaises(ValueError):
+            read_options({"pipeline_form": "locked"})
 
 
 if __name__ == "__main__":

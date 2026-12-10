@@ -25,7 +25,7 @@ from pathlib import Path
 
 from .casefile import parse_case_file, template_csv, template_xlsx
 from .importer import import_pipeline
-from .model import MODEL, PROMPT_FORMS
+from .model import MODEL, PIPELINE_FORMS, PROMPT_FORMS
 from .report import arm_metrics, build_report
 from .session import decide
 from .store import Store
@@ -45,6 +45,7 @@ def cli_command(db, manifest_path, options, env_file):
     command = [sys.executable, "-m", "rsi", "--db", str(db), "run", str(manifest_path),
                "--rounds", str(options["rounds"]), "--max-calls", str(options["max_calls"]),
                "--model", options["model"], "--prompt-form", options["prompt_form"],
+               "--pipeline-form", options["pipeline_form"],
                "--patience", str(options["patience"])]
     return command + (["--env-file", str(env_file)] if env_file else [])
 
@@ -53,6 +54,7 @@ def read_options(data):
     """Validate the run options a browser may set. The environment file is fixed when the server starts."""
     options = {"rounds": data.get("rounds", 3), "max_calls": data.get("max_calls", 100),
                "model": data.get("model") or MODEL, "prompt_form": data.get("prompt_form", "free"),
+               "pipeline_form": data.get("pipeline_form", "free"),
                "patience": data.get("patience", DEFAULT_PATIENCE)}
     if type(options["rounds"]) is not int or not 1 <= options["rounds"] <= MAX_ROUNDS:
         raise ValueError(f"회차 수는 1~{MAX_ROUNDS}이어야 합니다.")
@@ -65,6 +67,8 @@ def read_options(data):
         raise ValueError("모델 배포 이름이 올바르지 않습니다.")
     if options["prompt_form"] not in PROMPT_FORMS:
         raise ValueError("프롬프트 형태는 free 또는 preserve입니다.")
+    if options["pipeline_form"] not in PIPELINE_FORMS:
+        raise ValueError("파이프라인 구조는 free 또는 preserve입니다.")
     return options
 
 

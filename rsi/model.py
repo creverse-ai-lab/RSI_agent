@@ -24,6 +24,12 @@ PROMPT_FORMS = ("free", "preserve")
 PROMPT_FORM_ROLES = ("R6", "R7")
 PRESERVE_PROMPT_FORM = ("Keep the form of every existing prompt as intact as possible: preserve its wording, order, "
                         "structure and formatting, and change only the smallest span of text that the repair requires.")
+# A run parameter that locks the pipeline's design. The code enforces it; this sentence keeps the roles from
+# spending requests on changes the code would reject.
+PIPELINE_FORMS = ("free", "preserve")
+PRESERVE_PIPELINE_FORM = ("The pipeline structure is locked: do not add, remove, reorder or rewire steps, and do not change "
+                          "a step's op, sources, when, each or samples. Repair only inside existing steps, by changing a "
+                          "step's arg or examples. Do not choose the restructure route.")
 
 
 # The optimizer's own editable layer: notes adopted by the outer loop (rsi.meta) after a measured comparison.
@@ -172,7 +178,8 @@ def step_parameters(values):
 class AzureModel:
     def __init__(self, *, env_file=None, concurrency=4, max_calls=1000, model=MODEL, timeout=180,
                  on_attempt=None, on_usage=None, role_parameters=None, on_metered_usage=None,
-                 on_profile_attempt=None, model_tariffs=None, prompt_form="free", strategy=None):
+                 on_profile_attempt=None, model_tariffs=None, prompt_form="free", strategy=None,
+                 pipeline_form="free"):
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
         if type(max_calls) is not int or max_calls < 0:
@@ -211,6 +218,12 @@ class AzureModel:
         if prompt_form == "preserve":
             for role in PROMPT_FORM_ROLES:
                 self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + PRESERVE_PROMPT_FORM + "\n"
+        if pipeline_form not in PIPELINE_FORMS:
+            raise ValueError(f"pipeline_form must be one of: {', '.join(PIPELINE_FORMS)}")
+        self.pipeline_form = pipeline_form
+        if pipeline_form == "preserve":
+            for role in PROMPT_FORM_ROLES:
+                self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + PRESERVE_PIPELINE_FORM + "\n"
 
     @property
     def remaining(self):

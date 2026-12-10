@@ -138,6 +138,23 @@ def step_shape(step):
     return step["op"] + (" + " + ", ".join(extras) if extras else "")
 
 
+STRUCTURE_FIELDS = ("when", "each", "samples")
+
+
+def pipeline_structure(pipeline):
+    """What a structure lock keeps fixed: the steps in order, each with its id, op, sources and scheduling.
+
+    A step's arg (prompt text, code body, expression), its examples, its tests and its model parameters are
+    content, not structure, and stay editable.
+    """
+    return [{"id": step["id"], "op": step["op"], "sources": list(step["sources"]),
+             **{key: step[key] for key in STRUCTURE_FIELDS if key in step}} for step in pipeline["steps"]]
+
+
+def structure_locked(spec):
+    return spec.get("pipeline_form") == "preserve"
+
+
 def llm_calls(step):
     """Lower bound of TASK requests one execution of this step makes."""
     return step.get("samples", 1) if step["op"] == "llm" else 0

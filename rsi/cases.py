@@ -11,7 +11,7 @@ from .memory import reused_proposal, select_lessons
 from .redesign import restructure_request
 from .replanning import alternative_route, check_replanned_patch
 from .model import BudgetExceeded
-from .pipeline import OPS, PipelineExecutionError, validate_pipeline
+from .pipeline import OPS, PipelineExecutionError, pipeline_structure, structure_locked, validate_pipeline
 from .sandbox import CodeStepError, verify_new_code
 from .preservation import merge_preservation
 from .regression_checks import regression_failures
@@ -790,6 +790,9 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
         queue.appendleft((index, item))
 
     async def retry_blocked(index, item, entry, contract, blocker):
+        if structure_locked(spec):
+            entry["replan_skipped"] = "The pipeline structure is locked, and a replan changes wiring or adds steps."
+            return
         prior = [rule for prior_contract in contracts.values() for rule in prior_contract["preserve"]]
         prior.extend({"path": path, "source": "verified_repair", "owner_item": row["id"]}
                      for row in selected if row["id"] in verified
@@ -846,6 +849,10 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                     plan = splice_pipeline(current_plan, proposal.get("edits"))
                     stage = "authorization"
                     check_edit_authorization(contract, proposal["edits"])
+                    if structure_locked(spec) and pipeline_structure(plan) != pipeline_structure(current_plan):
+                        raise ValueError("The pipeline structure is locked: change only an existing step's arg "
+                                         "or examples, without adding, removing, reordering or rewiring steps "
+                                         "or changing an op, when, each or samples")
                     if item_route.get("reviewed_plan", {}).get("wiring"):
                         check_replanned_patch(current_plan, plan, item_route["reviewed_plan"])
                     # Generated code runs its own examples before it sees a project case.
@@ -1389,8 +1396,12 @@ async def prepare_route(call, spec, case, base, baseline_run, run_pipeline, rout
             raise ValueError("A fixed exact-match metric has no model-defined rubric to amend")
         result["rubric_question"] = route["rubric_question"]
     elif route["route"] == "restructure":
-        # The whole-pipeline candidate is designed once per round from every case's request.
-        result["restructure_request"] = restructure_request(route)
+        if structure_locked(spec):
+            result.update(reason="A restructure was requested, but the pipeline structure is locked.",
+                          structure_locked=True)
+        else:
+            # The whole-pipeline candidate is designed once per round from every case's request.
+            result["restructure_request"] = restructure_request(route)
 
 
 async def diagnose_frozen_hold(call, spec, case, base, baseline_run, previous_case, *, config=None, match=None):

@@ -22,7 +22,7 @@ from .optimization_layers import layer_enabled, resolve_layers
 from .profile_guard import guard_task_profiles
 from .regression_checks import learn_regression_checks, regression_failures
 from .role_search import validate_role_search
-from .pipeline import PipelineExecutionError, execute, validate_pipeline
+from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
@@ -86,6 +86,8 @@ def validate_manifest(data):
     for name in ("spec_from", "focus_axis"):
         if name in data and (not isinstance(data[name], str) or not data[name].strip()):
             raise ValueError(f"{name} must be a nonempty string")
+    if data.get("pipeline_form", "free") not in ("free", "preserve"):
+        raise ValueError("pipeline_form must be free or preserve")
     for name in ("axis_review", "compare_evaluators"):
         if type(data.get(name, False)) is not bool:
             raise ValueError(f"{name} must be true or false")
@@ -344,7 +346,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if not isinstance(r1.get("requirements"), list) or not isinstance(r2.get("preferences"), list):
             raise ValueError("R1/R2 returned invalid lists")
         spec = {"guide": guide, "requirements": r1["requirements"], "preferences": r2["preferences"],
-                "metric": metric, "rubric_version": 1, "research_features": features}
+                "metric": metric, "rubric_version": 1, "research_features": features,
+                **({"pipeline_form": "preserve"} if manifest.get("pipeline_form") == "preserve" else {})}
         if frozen is not None:
             spec.update({k: v for k, v in frozen.items() if k not in ("requirements", "preferences")})
             spec["frozen_from"] = {"run_id": manifest["spec_from"], "rubric_version": spec["rubric_version"]}
@@ -581,6 +584,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     async def redesign(state):
         """Propose one whole-pipeline candidate when item repairs cannot express the needed change."""
         cp = state["checkpoint"]
+        if structure_locked(cp["spec"]):
+            return commit(cp, "few_shot", redesign={"status": "skipped", "reason": "The pipeline structure is locked."})
         active = active_cases(cp)
         lessons = select_lessons(recall(store, run_id, manifest), (), lesson_limit, kinds=("redesign", "few_shot"))
         report, extra = await redesign_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs,
@@ -719,6 +724,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 if reason:
                     results[key] = {**arm, "comparison": {**arm["comparison"], "eligible": False,
                                                          "withheld": reason}}
+        if structure_locked(cp["spec"]):
+            locked = pipeline_structure(cp["initial"])
+            results = {key: arm if pipeline_structure(arm["pipeline"]) == locked else
+                       {**arm, "comparison": {**arm["comparison"], "eligible": False,
+                                              "withheld": "The pipeline structure is locked."}}
+                       for key, arm in results.items()}
         eligible = [key for key, r in results.items() if r["comparison"]["eligible"]]
         if pair_issues and not eligible:
             judge_issues.extend(f"{key[:12]}/{reason}" for key, reason in pair_issues.items())

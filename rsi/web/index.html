@@ -68,6 +68,7 @@
       <div><label for="max_calls">요청 한도</label><input id="max_calls" type="number" min="1" max="2000" value="100"></div>
       <div><label for="model">모델 배포 이름</label><input id="model" type="text"></div>
       <div><label for="prompt_form">프롬프트 형태</label><select id="prompt_form"><option value="free">자유롭게 수정</option><option value="preserve">기존 형태 유지</option></select></div>
+      <div><label for="pipeline_form">파이프라인 구조</label><select id="pipeline_form"><option value="free">구조 변경 허용</option><option value="preserve">기존 설계 유지</option></select></div>
     </div>
     <p class="sub">회차 수는 상한입니다. 지표(점수)가 "개선 없이 허용할 회차 수"만큼 연속으로 개선되지 않으면 그 전에 멈추고 사람의 확인을 요청합니다.</p>
     <button id="start" class="primary" type="button">실행</button>

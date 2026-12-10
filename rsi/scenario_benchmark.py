@@ -7,7 +7,7 @@ from pathlib import Path
 from langsmith import tracing_context
 
 from .__main__ import optimizer_version
-from .model import AzureModel, MODEL, PROMPT_FORMS
+from .model import AzureModel, MODEL, PIPELINE_FORMS, PROMPT_FORMS
 from .pipeline import execute, PipelineExecutionError
 from .reliability import same_output
 from .store import Store
@@ -121,9 +121,10 @@ def assess(scenario, checkpoint):
 
 async def run_scenario(row, config, directory, slots, env_file=None):
     m = row["manifest"]
-    if "research_features" in config:
-        # A comparison condition replaces the scenario's own setting, and the condition is kept in config.
-        m = {**m, "research_features": config["research_features"]}
+    # A comparison condition replaces the scenario's own setting, and the condition is kept in config.
+    for key in ("research_features", "pipeline_form"):
+        if key in config:
+            m = {**m, key: config[key]}
     project = m["project"]
     identity = {"project": project, "title": row["title"], "kind": row["kind"]}
     async with slots:
@@ -135,6 +136,7 @@ async def run_scenario(row, config, directory, slots, env_file=None):
                     limit = config["request_limit"]
                     model = AzureModel(env_file=env_file, max_calls=max(0, limit - store.attempts(rid)), concurrency=2,
                                        prompt_form=config.get("prompt_form", "free"), strategy=config.get("strategy"),
+                                       pipeline_form=m.get("pipeline_form", "free"),
                                        on_profile_attempt=lambda role, params: store.reserve_attempt(rid, role, limit, params),
                                        on_metered_usage=lambda ticket, *counts: store.record_usage(rid, ticket, *counts))
                     graph = build_graph(model, m, store, rid, None, ROUNDS)
@@ -176,7 +178,8 @@ async def main(args):
     config = {"optimizer_version": optimizer_version(), "model": MODEL, "rounds": ROUNDS,
               "request_limit": args.max_calls,
               **({"prompt_form": args.prompt_form} if args.prompt_form != "free" else {}),
-              **({"research_features": args.research_features} if args.research_features else {})}
+              **({"research_features": args.research_features} if args.research_features else {}),
+              **({"pipeline_form": args.pipeline_form} if args.pipeline_form != "free" else {})}
     report = await run_suite(scenarios, config, args.output, args.env_file)
     print(f"{report['passed']}/{len(scenarios)} scenarios passed, {report['requests']} requests", flush=True)
 
@@ -191,6 +194,8 @@ if __name__ == "__main__":
     parser.add_argument("--env-file", type=Path, help="file with the Azure endpoint and key")
     parser.add_argument("--research-features", choices=("baseline",),
                         help="run every scenario with the research features switched off, for a comparison")
+    parser.add_argument("--pipeline-form", choices=PIPELINE_FORMS, default="free",
+                        help="preserve locks every scenario's pipeline structure")
     parser.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
                         help="preserve adds the keep-the-prompt-form sentence to the repair roles")
     asyncio.run(main(parser.parse_args()))

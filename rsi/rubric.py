@@ -117,6 +117,14 @@ async def _source_checks(call, sources, proposed, report):
     return checks
 
 
+def human_sources(guide, design):
+    """What the person supplied: the guide and the answers and reviews of the design cases."""
+    sources = {"guide": guide}
+    for sample in design:
+        sources["design:" + sample["id"]] = {k: sample[k] for k in ("expected", "review") if k in sample}
+    return sources
+
+
 async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
     """Return the unchanged or amended spec and an auditable, all-or-nothing decision."""
     version = spec.get("rubric_version", 1)
@@ -126,9 +134,7 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
         report["reason"] = "정확 일치 지표는 코드가 고정된 참조와 대조한다."
         return spec, report
 
-    sources = {"guide": spec["guide"]}
-    for sample in design:
-        sources["design:" + sample["id"]] = {k: sample[k] for k in ("expected", "review") if k in sample}
+    sources = human_sources(spec["guide"], design)
     known = {c["id"] for c in dev}
     existing = {a["id"] for a in spec.get("rubric_additions", [])}
     try:

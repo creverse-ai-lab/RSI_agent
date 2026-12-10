@@ -27,7 +27,8 @@ from pathlib import Path
 from .exposure import confirmation_exposure
 from .model import (MAX_NOTE_CHARS, MAX_NOTES_PER_ROLE, MODEL, PROMPT_DIR, STRATEGY_FILE, STRATEGY_ROLES, AzureModel,
                     check_strategy, load_strategy)
-from .reliability import is_ready, run_score
+from .reliability import is_ready
+from .report import arm_metrics
 
 TEXT_LIMIT = 200
 EMPTY = {"version": 0, "notes": {}}
@@ -134,8 +135,8 @@ def run_digest(row, checkpoint, usage=None):
 
 
 def _mean(runs):
-    scores = [score for score in map(run_score, (runs or {}).values()) if score is not None]
-    return round(sum(scores) / len(scores), 4) if scores else None
+    mean = arm_metrics(runs or {})["mean_score"]
+    return None if mean is None else round(mean, 4)
 
 
 def project_digest(record, usage, requests_by_role):
@@ -165,7 +166,9 @@ def read_project_runs(db, project=None, limit=10):
     digests = []
     with Store(db, read_only=True) as store:
         for row in store.runs(project, limit=200):
-            if row["status"] == "running" or len(digests) >= limit:
+            if len(digests) >= limit:
+                break
+            if row["status"] == "running":
                 continue
             usage = {}
             for scope, role, count in store.db.execute(
@@ -555,10 +558,9 @@ def main():
     run.add_argument("--baseline-from", type=Path, help="reuse a baseline directory measured under the same strategy")
     run.add_argument("--history", type=Path, nargs="*", default=[],
                      help="earlier output directories with scenario assignments and measured proposals")
-    for command in (run,):
-        command.add_argument("--runs-from", type=Path, help="run database whose real runs the reviewer should also read")
-        command.add_argument("--project", help="read only this project's versions from --runs-from")
-        command.add_argument("--run-limit", type=int, default=10, help="newest finished runs to read")
+    run.add_argument("--runs-from", type=Path, help="run database whose real runs the reviewer should also read")
+    run.add_argument("--project", help="read only this project's versions from --runs-from")
+    run.add_argument("--run-limit", type=int, default=10, help="newest finished runs to read")
     look = sub.add_parser("inspect", help="read real run logs and report where the optimizer did well or badly (one request)")
     look.add_argument("db", type=Path, help="run database, for example .rsi/runs.sqlite")
     look.add_argument("--project", help="only this project's versions")

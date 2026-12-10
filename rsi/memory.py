@@ -226,7 +226,7 @@ def select_lessons(lessons, needs, limit, *, kinds=("item_repair", "redesign", "
 def recall(store, run_id, manifest):
     """Lessons from other runs, newest first. A store without memory yields none."""
     config = memory_config(manifest)
-    if config is None or not hasattr(store, "recall"):
+    if config is None:
         return []
     project = manifest["project"]
     lessons = store.recall(run_id, RECALL_WINDOW, project=project if config["scope"] == "project" else None)
@@ -236,7 +236,7 @@ def recall(store, run_id, manifest):
 
 def remember(store, run_id, manifest, rd, metric, parent):
     config = memory_config(manifest)
-    if config is None or not hasattr(store, "remember"):
+    if config is None:
         return
     scopes = {case["id"]: case.get("scope") for case in manifest["dev"]} if config.get("reuse_repairs") else None
     store.remember(run_id, rd["round"], manifest["project"],

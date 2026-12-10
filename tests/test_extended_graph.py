@@ -33,6 +33,7 @@ class ExtendedGraphTest(unittest.IsolatedAsyncioTestCase):
         return self.store.get(self.key)["checkpoint"]
 
     async def test_merge_two_confirmed_repairs_and_resume_at_locked_audit(self):
+        self.m["compare_evaluators"] = True
         first = replace("dash", "draft", "--", "--")
         second = replace("dots", "dash", "..", "..")
         self.m["pipeline"]["steps"].extend([first, second])
@@ -53,9 +54,6 @@ class ExtendedGraphTest(unittest.IsolatedAsyncioTestCase):
                     return {"edits": [{"index": idx, "before": before,
                                        "after": {**before, "arg": json.dumps([symbol * 2, symbol])}}],
                             "check": "single mark", "reason": "repair duplication"}
-                if role == "R7_compose":
-                    self.calls.append((role, p))
-                    return {"action": "merge", "sources": list(p["sources"]), "reason": "fix both classes"}
                 return await super().__call__(role, p)
 
         call = Composer()

@@ -7,6 +7,7 @@ from datetime import datetime
 
 from .pipeline import step_shape
 from .reliability import is_ready, run_score
+from .workflow import DEFAULT_PATIENCE
 
 EXAMPLE_LIMIT = 6
 
@@ -255,7 +256,7 @@ def build_report(record, *, usage=None, requests_by_role=None, versions=(), deci
         "run": {"id": record["id"], "project": record["project"], "version": record["version"],
                 "status": record["status"], "phase": checkpoint.get("phase"), "metric": manifest.get("metric", "semantic"),
                 "guide": manifest.get("guide", ""), "model": config.get("model"), "rounds_limit": config.get("rounds"),
-                "request_limit": config.get("max_calls"), "prompt_form": config.get("prompt_form", "free"), "patience": config.get("patience", 2),
+                "request_limit": config.get("max_calls"), "prompt_form": config.get("prompt_form", "free"), "patience": config.get("patience", DEFAULT_PATIENCE),
                 "started_at": record.get("started_at"), "finished_at": record.get("finished_at"),
                 "duration_seconds": _seconds(record.get("started_at"), record.get("finished_at"))},
         "release": {"blocked": bool(checkpoint.get("rubric_blocked") or checkpoint.get("release_blocked")),

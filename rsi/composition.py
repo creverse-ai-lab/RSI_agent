@@ -83,6 +83,24 @@ def composition_sources(cp):
     return sources
 
 
+def compose_plan(current, sources):
+    """Merge every measured repair that combines without a conflicting change, largest measured gain first.
+
+    Which repairs to combine is decided here, not by a model: each source already passed its own audit and
+    improved its own case, and the merged plan is measured and audited again like any other candidate.
+    """
+    def gain(key):
+        return sources[key]["evidence"].get("origin_result", {}).get("delta") or 0
+    keys, plan = [], None
+    for key in sorted(sources, key=lambda k: (-gain(k), k)):
+        try:
+            merged = merge_repairs(current, [sources[k] for k in [*keys, key]])
+        except ValueError:
+            continue
+        keys, plan = [*keys, key], merged
+    return keys, plan
+
+
 async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison, *, regression_checks=()):
     sources = composition_sources(cp)
     current_round = len(cp["rounds"]) + 1
@@ -91,24 +109,13 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
         return {"status": "skipped", "reason": "No new combination of measured repairs."}, {}
     report = {"status": "withheld"}
     try:
-        proposal = await call("R7_compose", {"spec": cp["spec"], "current": cp["pipeline"],
-                              "sources": {k: {"pipeline": v["candidate"], **v["evidence"]}
-                                          for k, v in sources.items()}})
-        action, keys = proposal.get("action"), proposal.get("sources")
-        if (not isinstance(proposal.get("reason"), str) or not proposal["reason"].strip()
-                or not isinstance(keys, list) or any(not isinstance(k, str) or k not in sources for k in keys)
-                or len(set(keys)) != len(keys)):
-            raise ValueError("Invalid composition evidence or source IDs.")
+        keys, plan = compose_plan(cp["pipeline"], sources)
         chosen = [sources[k] for k in keys]
-        report.update(action=action, sources=keys, reason=proposal["reason"])
-        if action == "keep" and not keys:
-            return {**report, "status": "kept"}, {}
-        if action == "reuse" and len(keys) == 1:
-            plan = chosen[0]["candidate"]
-        elif action == "merge" and len({s["candidate_id"] for s in chosen}) >= 2:
-            plan = merge_repairs(cp["pipeline"], chosen)
-        else:
-            raise ValueError("Composition action does not match its source count.")
+        report.update(action="merge", sources=keys,
+                      reason="Merged every measured repair that combines without a conflicting change.")
+        if len({s["candidate_id"] for s in chosen}) < 2:
+            return {**report, "status": "kept",
+                    "reason": "The measured repairs conflict with each other or come from one candidate."}, {}
         key = digest(plan)
         if plan == cp["pipeline"] or key in cp["candidates"]:
             return {**report, "status": "already_compared", "pipeline_id": key}, {}

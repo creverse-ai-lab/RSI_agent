@@ -116,7 +116,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(cp["final"]["baseline"]), {"held-out"})
             self.assertEqual(cp["runs"]["leading"]["grade"]["score"], 1)
             self.assertEqual(cp["pipeline"]["steps"][-1]["op"], "strip")
-            self.assertEqual({r for r, _ in call.calls}, {f"R{i}" for i in range(1, 11)} | {"R9_reference", "CONTROL", "PLAN_REVIEW"})
+            self.assertEqual({r for r, _ in call.calls}, {f"R{i}" for i in range(1, 11)} | {"PLAN_REVIEW"})
             for role, p in call.calls:
                 if role == "R9":
                     fields = {"mode", "A", "B"} if p.get("mode") == "pair" else {"output"}
@@ -134,6 +134,19 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             fresh = store.begin("test", revised, {"rounds": 3})
             self.assertEqual(fresh["checkpoint"], {})
             self.assertEqual(fresh["approved_pipeline"], cp["pipeline"])
+
+    async def test_evaluator_comparison_runs_only_with_labels_or_on_request(self):
+        for extra, compared in (({}, False), ({"compare_evaluators": True}, True)):
+            call = RoleFixture()
+            manifest = {**self.manifest, **extra}
+            with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+                rec = store.begin("test", manifest, {"rounds": 1})
+                await build_graph(call, manifest, store, rec["id"], None, 1).ainvoke({"checkpoint": {}})
+                cp = store.get(rec["id"])["checkpoint"]
+            self.assertEqual(bool(cp["locked_selectors"]), compared)
+            self.assertEqual("R9_reference" in {r for r, _ in call.calls}, compared)
+            self.assertNotIn("CONTROL", {r for r, _ in call.calls})
+            self.assertTrue(cp["frozen_pool"])
 
     async def test_observation_loop_stops_at_three_and_resumes_completed_stage(self):
         class Observer(RoleFixture):

@@ -143,10 +143,21 @@ class _ValidationClient:
 
 
 class _ValidationCheckpoint:
+    """The graph's store for a throwaway validation run: it keeps the checkpoint and no history."""
+
     def save(self, _run_id, checkpoint):
         self.checkpoint = checkpoint
 
     pending = save
+
+    def final_exposure(self, _run_id, _cases):
+        return None
+
+    def recall(self, _run_id, _limit, project=None):
+        return []
+
+    def remember(self, *_args):
+        pass
 
 
 async def _global_trial(project, profiles, model, cap):

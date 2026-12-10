@@ -19,6 +19,7 @@ from .role_search import minimum_trials, search_roles, validate_role_search
 from .pipeline import execute
 from .store import Store
 from .usage import price_rates
+from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
 from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, build_graph, checkpoint_pool, digest, validate_manifest
@@ -281,6 +282,10 @@ async def run(args, store):
     if getattr(args, "focus_axis", None):
         manifest["focus_axis"] = args.focus_axis
     validate_manifest(manifest)
+    if "spec_from" in manifest:
+        # Checked before a run version is created, so a wrong run ID or guide does not leave a failed version.
+        frozen_criteria(store.get(manifest["spec_from"]), manifest.get("guide", ""),
+                        manifest.get("metric", "semantic"), manifest.get("design", []))
     deployment = getattr(args, "model", MODEL)
     rates = price_rates(getattr(args, "usd_per_million", None), getattr(args, "cache_write_usd_per_million", None))
     long_prices = getattr(args, "long_usd_per_million", None)

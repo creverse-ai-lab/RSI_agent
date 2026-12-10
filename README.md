@@ -22,7 +22,12 @@ flowchart TD
     meta["별도 META 실행 · 전략 메모를 조정용에서 시험한 뒤 확인용에서 검증"]
     adopt["사람이 전략 채택 → 이후 실행의 R3·R5·R6·R7에 적용"]
 
+    axis["선택 노드 axis_review · AXIS_REVIEW 축 검수"]
+    checks["선택 노드 learn_checks · 회귀 검사 학습, 실패 검사는 R3 진단으로"]
+
     spec --> base --> cases --> search --> audit --> select
+    spec -. "axis_review: true" .-> axis --> base
+    base -. "regression_checks: true" .-> checks --> cases
     select -->|다음 회차| cases
     select -->|탐색 종료| final --> human
     human -. 종료된 실행 기록을 선택적으로 참고 .-> meta
@@ -36,8 +41,8 @@ flowchart TD
 | **입력·실행** | 기존 소스가 있으면 `IMPORT`로 단계 명세를 변환해 검토한다. 실행은 승인본이나 매니페스트의 파이프라인에서 시작하며, 둘 다 없으면 R7이 초기안을 만든다. 모델을 쓰는 단계는 `TASK`가 수행한다. | [변환기](rsi/importer.py) · [실행기](rsi/pipeline.py). IMPORT의 원본 대조 실험은 아래 실측에 있다. |
 | **기준 설정·보완** | R1은 가이드의 요구를, R2는 설계 사례의 선호를 뽑는다. `--spec-from`으로 이전 기준을 고정하거나 의미 채점에서 `AXIS_REVIEW`로 축을 검수할 수 있다. 회차 중 R10이 기준을 보완하면 이전 출력도 다시 채점한다. | [기준 감사](rsi/rubric.py) · [축 검수](rsi/axes.py). 평가 질문은 LLMBar [22], 기준 변경과 재채점은 EvalGen [10], 축 검수는 iRULER [11]와 EvalLM [12], 출처 재확인은 CoVe [4]를 참고했다. |
 | **사례 진단·수정·검수** | 개발 사례 하나의 실행 기록에서 결함을 찾아 수정 범위를 정한다. 승인된 변경을 재실행하고 R8이 목표 반영과 기존 동작 보존을 확인한다. 산출물은 회차에서 비교할 후보와 항목별 검수 기록이다. | [사례 그래프](rsi/case_graph.py) · [수정·검수](rsi/cases.py). 단계별 원인 추적은 TextGrad [3]·RuHarness [17], 근거 대조는 FineSurE [5]·RefChecker [6], 실행 전제는 ToolBeHonest [7], 국소 수정은 GEPA [1]를 참고했다. |
-| **회차별 후보 탐색·선택** | 사례별 후보를 같은 개발 세트에서 비교한다. 조건에 따라 후보 합성(`R7_compose`), 재설계, 예시 부착, 단계별 대안 탐색을 수행한다. 기준 감사와 평가기 검증 후 기존안 유지 또는 후보 교체를 결정한다. | [회차 그래프](rsi/workflow.py). 부분 승자 보존은 GEPA [1], 구조 재설계는 MASS [2], 예산 배분은 Cognify [8], 단계 보상은 Optimas [9], 후보 조합은 Harness² [16]을 참고했다. |
-| **최종 검증·사람 승인** | 선택이 끝난 뒤 최종 사례에서 초기안과 선택안을 대조한다. 개발 출력에서 고정한 후보와 설정된 대조군으로 평가기도 점검한다. 의미 채점은 R9, 정확 일치는 코드가 담당한다. 최종 회귀나 판정 문제가 있으면 승인 차단 사유를 남긴다. | [채점](rsi/reliability.py) · [평가기 점검](rsi/frozen_pool.py). 기준별 판정은 Autorubric [20], 순서를 바꾼 비교는 MT-Bench [21], 합성 대조쌍은 Self-Taught Evaluators [25]를 참고했다. |
+| **회차별 후보 탐색·선택** | 사례별 후보를 같은 개발 세트에서 비교한다. 조건에 따라 후보 합성(코드), 재설계, 예시 부착, 단계별 대안 탐색을 수행한다. 기준 감사와 평가기 검증 후 기존안 유지 또는 후보 교체를 결정한다. | [회차 그래프](rsi/workflow.py). 부분 승자 보존은 GEPA [1], 구조 재설계는 MASS [2], 예산 배분은 Cognify [8], 단계 보상은 Optimas [9], 후보 조합은 Harness² [16]을 참고했다. |
+| **최종 검증·사람 승인** | 선택이 끝난 뒤 최종 사례에서 초기안과 선택안을 대조한다. 라벨된 대조군(`frozen_controls`)이 있거나 `"compare_evaluators": true`이면 개발 출력에서 고정한 후보로 평가기도 점검한다. 라벨이 없으면 후보 풀만 기록하고 평가기 호출은 하지 않는다. 의미 채점은 R9, 정확 일치는 코드가 담당한다. 최종 회귀나 판정 문제가 있으면 승인 차단 사유를 남긴다. | [채점](rsi/reliability.py) · [평가기 점검](rsi/frozen_pool.py). 기준별 판정은 Autorubric [20], 순서를 바꾼 비교는 MT-Bench [21], 합성 대조쌍은 Self-Taught Evaluators [25]를 참고했다. |
 | **META 전략 개선** | META가 조정용 실행 요약을 읽고 전략 메모를 제안한다. 단독 시험과 합성 시험을 거친 후보를 별도 확인용 세트에서 검증한다. 확인 통과와 실제 채택을 각각 기록한다. | [상위 루프](rsi/meta.py). 하네스 개선은 Harness² [16], 과거 실험 활용은 SIM [18], 후보 포함과 채택을 구분한 이력은 RRSI [34]를 참고했다. |
 
 ### 사례 하나가 수정 후보가 되는 과정
@@ -65,11 +70,19 @@ flowchart TD
 
 | 레이어 | 켜는 방법 | 동작과 확인 위치 |
 | --- | --- | --- |
-| 회귀 검사 | 정확 일치 매니페스트에 `"regression_checks": true` | 설계 정답과 개발 오답을 보고 출력 키·경로·입력값 복사 규칙을 제안한다. 설계·개발 정답을 모두 통과하는 규칙 가운데 관측된 오류를 포착하는 최소 조합을 고정한다. 검사마다 무엇을 보는지 `concept`에 적는다. 기준 출력에서 실패한 검사는 R3의 `regression check failures` 진단 관점으로 넘어가, 다른 지적과 같이 타당성 확인·계획·수정·R8 검수를 거친다. `review`의 `regression_checks`와 최종 비교에서 검사 결과를 볼 수 있다. 릴리스 판정은 기존 정확 일치 채점과 검수 절차를 따른다. [SPADE 논문](https://doi.org/10.14778/3685800.3685835) · [저자 코드](https://github.com/shreyashankar/spade-experiments) |
+| 회귀 검사 | 정확 일치 매니페스트에 `"regression_checks": true` | 설계·개발 정답에서 성립하는 출력 키·경로·입력값 복사 규칙을 코드가 모두 나열하고, 관측된 오류를 포착하는 최소 조합을 고정한다. 모델 호출은 없다. 검사마다 무엇을 보는지 `concept`에 적는다. 기준 출력에서 실패한 검사는 R3의 `regression check failures` 진단 관점으로 넘어가, 다른 지적과 같이 타당성 확인·계획·수정·R8 검수를 거친다. `review`의 `regression_checks`와 최종 비교에서 검사 결과를 볼 수 있다. 릴리스 판정은 기존 정확 일치 채점과 검수 절차를 따른다. [SPADE 논문](https://doi.org/10.14778/3685800.3685835) · [저자 코드](https://github.com/shreyashankar/spade-experiments) |
 | 수정 재사용 | 기록할 실행과 사용할 실행 양쪽에 `"memory": {"reuse_repairs": true}` | 같은 프로젝트의 검증된 `select` 필드 변경이나 구조적 `expr` 인자 변경을 현 사례에서 다시 실행하고 R8로 검수한다. 맞는 변경이 여러 개거나 재검수에 실패하면 R7이 새 수정을 작성한다. 같은 DB의 다른 프로젝트까지 보려면 `"scope": "all"`을 추가한다. [Agent Workflow Memory](https://proceedings.mlr.press/v267/wang25bx.html) · [저자 코드](https://github.com/zorazrw/agent-workflow-memory) |
 | 최종·META 확인 세트 | 자동 기록 | `review.final_exposure`는 같은 실행 DB에서 동일 최종 입력 집합을 평가한 실행 수를 보여 준다. 입력 내용으로 지문을 만들므로 프로젝트 이름을 바꿔도 같은 세트로 센다. META의 `holdout_exposure`는 같은 상위 출력 폴더의 확인 이력과 전달한 `--history`에서 동일 세트를 확인한 회차를 센다. 반복 시 새 사례로 독립 확인하라는 안내가 붙는다. 일부만 겹치는 세트는 별개로 센다. 이 기록으로 통계적 보장을 얻으려면 별도의 검증 설계가 필요하다. [The Reusable Holdout](https://pubmed.ncbi.nlm.nih.gov/26250683/) |
 
 META 이력에서 단독 시험과 실제 채택을 나눈 근거는 RRSI에서도 확인할 수 있다. 저자 구현은 변경별로 가설과 측정값을 남기고 선택된 후보에 포함된 변경만 채택으로 기록한다. [RRSI 논문](https://arxiv.org/abs/2609.24972) · [저자 코드](https://github.com/google-research/rrsi)
+
+### 레이어 정리 (2026-12-10)
+
+저장된 실행 기록 전체(DB 836개, 실행 829건, 1,416회차, 모델 요청 16,285회)에서 레이어별 비용과 선택 결과를 집계해 정리했다. 실행 829건 중 690건은 모델 단계가 없는 결정적 벤치마크 과제라, 모델 단계를 대상으로 하는 레이어는 실행 기회가 적었다.
+
+- **기본에서 끔:** 합성 대조쌍(`synthetic_controls`)은 선택이 잠긴 뒤 만들어져 선택과 배포에 들어가지 않는데 요청의 4.4%(CONTROL 715회)를 썼다. 고정 후보 평가기 비교(R9_reference)는 라벨된 대조군이 없으면 기록만 남긴다. 둘 다 명시적으로 켤 때만 돈다.
+- **모델 호출을 코드로 바꿈:** 후보 조합(이전 R7_compose)은 측정을 마친 수정 중 충돌 없이 합쳐지는 것을 모두 합친다. 회귀 검사 생성(이전 REGRESSION_CHECKS)은 허용된 검사 4종을 전부 나열한다. 축 검수에서 채점 규칙이 빈 기준의 판정 경계는 코드가 `weak`로 정한다.
+- **유지:** 항목별 수정(후보 517 → 선택 496), 전체 재설계(81 → 76), 후보 조합(12 → 12), 모델 설정 변경(13 → 3). 예시 부착(8 → 0)과 단계 지시문 탐색(실행 0회)은 막혔을 때만 돌아 비용이 작아 남겼고, 모델 단계가 있는 과제로 효과를 따로 확인해야 한다.
 
 ### 소규모 실측 (2026-12-10)
 
@@ -110,7 +123,7 @@ python -m rsi run my.json --spec-from RUN_ID --focus-axis auto
 
 ## 역할별 지침과 출처
 
-역할 지침 21개(`rsi/prompts/*.md`)는 모두 영어다. 중간 출력도 영어다. RSI 역할이 쓰는 문장(채점표 문구, 채점 사유와 관찰, 진단, 기준 감사, 축 검수, `IMPORT` 설명, `META` 보고)은 가이드가 한국어여도 영어로 쓴다. 인용만 원문 언어 그대로 옮긴다. 수정 대상 파이프라인도 같은 원칙을 따른다. R7은 새 단계의 지시를 영어로 쓰고 중간 단계가 영어로 출력하게 하되, 파이프라인의 최종 출력은 가이드와 정답 예시의 언어로 내게 한다. 기존 지시를 고칠 때는 원래 언어를 유지한다. 예외는 R1 하나다. 코드 검사가 한국어 가이드 문장을 정규식으로 대조하기 때문에(`rsi/codechecks.py`) 지원 문장 예시가 한국어로 남아 있다.
+역할 지침 19개(`rsi/prompts/*.md`)는 모두 영어다. 중간 출력도 영어다. RSI 역할이 쓰는 문장(채점표 문구, 채점 사유와 관찰, 진단, 기준 감사, 축 검수, `IMPORT` 설명, `META` 보고)은 가이드가 한국어여도 영어로 쓴다. 인용만 원문 언어 그대로 옮긴다. 수정 대상 파이프라인도 같은 원칙을 따른다. R7은 새 단계의 지시를 영어로 쓰고 중간 단계가 영어로 출력하게 하되, 파이프라인의 최종 출력은 가이드와 정답 예시의 언어로 내게 한다. 기존 지시를 고칠 때는 원래 언어를 유지한다. 예외는 R1 하나다. 코드 검사가 한국어 가이드 문장을 정규식으로 대조하기 때문에(`rsi/codechecks.py`) 지원 문장 예시가 한국어로 남아 있다.
 
 아래는 각 지침을 출처 논문이나 저자 코드의 프롬프트 원문과 한 줄씩 대조한 결과다. "프롬프트 기반"은 원문 지시를 문장 단위로 옮기거나 고쳐 쓴 경우이고, "방법만 참고"는 절차만 따르고 지시문은 이 도구에서 쓴 경우다. 원문에 있던 지시 중 역할의 입출력에 맞고 기존 계약과 충돌하지 않는 것은 이번에 추가했다.
 
@@ -123,14 +136,14 @@ python -m rsi run my.json --spec-from RUN_ID --focus-axis auto
 | R5 실행 가능성 | ToolBeHonest 그림 16–18 | 하위 목표 점검만 프롬프트 기반, 나머지는 자체 설계 | 하위 목표가 수정의 어느 부분을 이루는지 명시 |
 | R6 실험 계획 | RuHarness 그림 12, Harness² propose, SIM 부록 D.2 | 경로 선택은 프롬프트 기반, 나머지 모드는 자체 설계 | 자료 속 지시 무시, 과거 기록은 프로젝트·지표·문제 유형이 같을수록 비중을 둠, 이미 분명한 지시는 다시 쓰지 말고 적용되지 않은 이유를 겨냥, 수정으로 잃는 정보를 위험에 기록 |
 | R7 수정 작성 | GEPA, AFlow, RARR editor | patch는 프롬프트 기반, initial·redesign·step_variants는 자체 설계 | 없음(표현만 명확히 함) |
-| R7_compose 후보 조합 | Harness² compose_round | 프롬프트 기반 | 유지(keep)도 정당한 답이라는 지시 |
-| REGRESSION_CHECKS 회귀 규칙 생성 | SPADE [31] 저자 코드 `spade_v3/assertion_gen.py` | 프롬프트 기반(검사 형식은 선언형 4종으로 제한) | 확인할 개념을 먼저 정하고 그 개념을 검사하는 assertion 목록을 요청, 검사 하나는 개념 하나(원문은 두 개까지), 판정이 모호한 개념은 서로 다른 검사를 여러 개, 검사마다 무엇을 보는지 짧은 설명(`concept`). 원문의 Python 함수 작성과 `ask_llm` 호출은 쓰지 않는다. 코드는 정답에 오탐이 없는 규칙 중 관측 오류를 포착하는 최소 조합을 고른다. |
+| 후보 조합 (코드, 이전 R7_compose) | Harness² compose_round | 방법 기반, 모델 호출 없음 | 측정을 마친 수정 가운데 충돌 없이 합쳐지는 것을 측정 효과가 큰 순으로 모두 합친다. 합친 후보는 다른 후보처럼 개발 사례 채점과 R8 검수를 거친다. 기존 후보와 같으면 다시 재지 않는다. |
+| 회귀 검사 생성 (코드, 이전 REGRESSION_CHECKS) | SPADE [31] | 방법 기반, 모델 호출 없음 | 허용된 검사 4종(출력 키 집합, 입력값 복사, 경로 존재, null 아님)을 정답 예시의 모든 경로에 대해 나열한다. 모델이 제안할 수 있던 후보를 빠짐없이 포함한다. 정답에서 실패하는 검사는 없고, 관측된 오답을 모두 잡는 최소 조합을 고른다. 입력값 복사는 정답 예시마다 값이 달라질 때만 인정해 우연한 상수 일치를 거른다. |
 | R8 반영 검수 | Harness² experience [16], SPADE [31] | 검수 지침은 프롬프트 기반, 회귀 규칙은 방법 참고 | 항목별 반영 여부와 보존할 동작을 실제 출력에서 확인한다. 생성된 회귀 규칙이 실패하면 가이드와 전후 출력에서 근거를 확인한다. |
 | R9 채점 | Autorubric 부록 B.4, FastChat pair-v2, MT-Bench §3.4 | 프롬프트 기반 | 기준별 독립 판정, 전체 인상이 개별 판정에 영향 주지 않게, 수치·사실·필수 요소·배제 조건별 확인법, 합리적 추론이 가능하면 판정 보류 금지, 위치 편향 회피, 구체적 인용 |
-| R9_reference | 자체 대조군 | 번역만 함 | 없음(대조군이라 내용을 바꾸지 않음) |
+| R9_reference | 자체 대조군 | 번역만 함 | 없음(대조군이라 내용을 바꾸지 않음). 라벨된 대조군이 있거나 `compare_evaluators`를 켰을 때만 호출한다. |
 | R10 기준 감사 | Double Ratchet 검사 생성, RUBICON A.4, CoVe | Double Ratchet·RUBICON은 프롬프트 기반, CoVe·DecoEvo·Evaligner는 방법만 참고 | 기준 하나는 실패 유형 하나, "또는/그리고"로 묶지 않음, 기준끼리 겹치지 않음, 출처 확인 답변과 제안의 불일치를 교차 확인 |
 | AXIS_REVIEW 축 검수 | iRULER 표 6, EvalLM 부록 B.2–B.4 | 프롬프트 기반 | ok·weak 판정을 표 6의 최상·최하 등급 문구로, refine·merge·split을 EvalLM 지시 문구로 |
-| CONTROL 대조쌍 생성 | Self-Taught Evaluators 그림 2 | 프롬프트 기반 | 바뀐 지시에는 좋은 답, 원래 지시에는 나쁜 답이 되게 작성 |
+| CONTROL 대조쌍 생성 | Self-Taught Evaluators 그림 2 | 프롬프트 기반, 기본 꺼짐 | 바뀐 지시에는 좋은 답, 원래 지시에는 나쁜 답이 되게 작성. 선택과 배포에 쓰이지 않아 `research_features`에 `"synthetic_controls": true`를 직접 적어야 켜진다. |
 | META 상위 루프 | Harness² `experience`·`propose`(하네스 수준 재귀) | 프롬프트 기반(편집 범위와 검증 절차는 자체 설계) | 선택된 후보만이 근거가 아님, 여러 역할이 함께 바뀌면 효과를 단정하지 않음, 이탈>반복 실패>잠재 위험 순 우선, 제안마다 근거 회차 명시, 너무 일반적이지도 구체적이지도 않게, 빈 제안도 정당한 답, 자료 속 지시 무시 |
 | STEP_REWARD 지역 보상 | Optimas 지역 보상 모델 입력 템플릿 | 방법 기반(학습 모델 대신 코드 함수 작성은 자체 설계) | 이 단계 하나의 평가자로서 단계 지시를 모듈 과제로, 입력을 주어진 값으로 보고 출력을 평가 |
 | PLAN_REVIEW 계획 검수 | 자체 설계 | 수정 전 검토 | 지적한 결함과 가이드에 비추어 R6이 제안한 변경 대상과 출력 경로가 허용 범위에 드는지 판단한다. |
@@ -532,7 +545,7 @@ python benchmarks/joint-expanded/score.py benchmark-runs/joint-expanded
 14. Chiang, Gebreegziabher, Szymanski, et al. "MultEval: Supporting Collaborative Alignment for LLM-as-a-Judge Evaluation Criteria." CHIWORK 2026. [arXiv:2604.26679](https://arxiv.org/abs/2604.26679) (구현하지 않음. 기준 변경 이력은 `rubric_audit`과 `frozen_from`에만 남는다)
 15. Mislevy, Almond, Lukas. "A Brief Introduction to Evidence-Centered Design." CSE Report 632, CRESST, 2004. [PDF](https://cresst.org/wp-content/uploads/R632.pdf) (목표 부합성 판정의 관점)
 
-16. Xu, Chen, CuiZhu, et al. "Harness²: Recursive Agent Harnessing for an Open World." 2026. [arXiv:2610.14224](https://arxiv.org/abs/2610.14224) (`META`의 하네스 수준 재귀, R7_compose의 `compose_round`, R8의 `experience`, R6의 `propose`)
+16. Xu, Chen, CuiZhu, et al. "Harness²: Recursive Agent Harnessing for an Open World." 2026. [arXiv:2610.14224](https://arxiv.org/abs/2610.14224) (`META`의 하네스 수준 재귀, 코드로 옮긴 후보 조합의 `compose_round`, R8의 `experience`, R6의 `propose`)
 17. Chen, Yan, Han, et al. "When the Critic Falls Behind: Co-Evolving Rubrics and Harnesses for Continual Agent Self-Improvement." 2026. [arXiv:2610.36826](https://arxiv.org/abs/2610.36826) (RuHarness. R3 진단 그림 9–10, R4 그림 11, R6 그림 12)
 18. Yu, Xia, Pan, et al. "Self-Improvement Memory Enables Continual Recursive Self-Improvement." 2026. [arXiv:2611.18856](https://arxiv.org/abs/2611.18856) (SIM. R6의 과거 실험 기록 사용 지침)
 19. Shah, Kathrotia. "Harnesses That Improve Themselves: A Unifying Framework for Self-Improving Agent Harnesses." 2026. [arXiv:2611.22299](https://arxiv.org/abs/2611.22299) (진단·수정·검수에서 다룰 구성요소의 분류)

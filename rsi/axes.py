@@ -4,19 +4,11 @@ Nothing here changes what the grader sees. A reviewed criterion stays as written
 because the sheet may only hold what the person's own sources establish.
 """
 
-from .rubric import _contains_quote
+from .rubric import _contains_quote, human_sources
 
 CHECKS = ("alignment", "boundary", "observable")
 ACTIONS = {"refine": (1, 1), "split": (1, 1), "merge": (2, None)}
 CARRIED = ("rubric_additions", "evalgen_verifications", "axis_review")
-
-
-def human_sources(guide, design):
-    """What the person supplied: the guide and the answers and reviews of the design cases."""
-    sources = {"guide": guide}
-    for sample in design:
-        sources["design:" + sample["id"]] = {k: sample[k] for k in ("expected", "review") if k in sample}
-    return sources
 
 
 def _text(row, name):
@@ -50,6 +42,7 @@ async def review_axes(call, spec, design=()):
     """One advisory pass over the sheet. A malformed reply is reported, never applied in part."""
     criteria = _criteria(spec)
     known = [row["id"] for row in criteria]
+    rules = {row["id"]: row["scoring_rule"] for row in criteria}
     sources = human_sources(spec["guide"], design)
     report = {"status": "clear", "rubric_version": spec.get("rubric_version", 1), "reviews": [], "suggestions": []}
     try:
@@ -67,7 +60,12 @@ async def review_axes(call, spec, design=()):
             verdicts = {name: _text(row, name) for name in CHECKS}
             if set(verdicts.values()) - {"ok", "weak"}:
                 raise ValueError("Each axis check is ok or weak")
-            report["reviews"].append({"id": key, **verdicts, "reason": _text(row, "reason")})
+            reason = _text(row, "reason")
+            if rules[key] is None and verdicts["boundary"] == "ok":
+                # An empty scoring rule leaves the boundary undefined; this needs no model judgment.
+                verdicts["boundary"] = "weak"
+                reason += " The scoring rule is empty, so met and violated are not defined."
+            report["reviews"].append({"id": key, **verdicts, "reason": reason})
         if seen != set(known):
             raise ValueError("AXIS_REVIEW omitted a criterion")
         for row in suggestions:

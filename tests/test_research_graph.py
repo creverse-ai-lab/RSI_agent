@@ -27,7 +27,11 @@ class ResearchGraphTest(unittest.IsolatedAsyncioTestCase):
         self.manifest = json.loads((Path(__file__).resolve().parents[1] / "examples/trim.json").read_text())
 
     def test_switches_and_errors(self):
-        self.assertTrue(all(research_features({}).values()))
+        defaults = research_features({})
+        # Synthetic controls cannot change selection or release, so only an explicit name turns them on.
+        self.assertEqual({k for k, v in defaults.items() if not v}, {"synthetic_controls"})
+        self.assertTrue(research_features({"research_features": {"synthetic_controls": True}})["synthetic_controls"])
+        self.assertFalse(research_features({"research_features": {"default": True}})["synthetic_controls"])
         self.assertFalse(any(research_features({"research_features": "baseline"}).values()))
         toggled = research_features({"research_features": {"default": False, "cove": True}})
         self.assertEqual({k for k, v in toggled.items() if v}, {"cove"})

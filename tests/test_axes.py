@@ -36,7 +36,9 @@ def verdict(key, **weak):
 
 class AxisReviewTest(unittest.IsolatedAsyncioTestCase):
     async def test_clear_sheet_needs_no_change(self):
-        report = await review_axes(reviewer({"reviews": [verdict(k) for k in ("G1", "G2", "P1")], "suggestions": []}), SPEC)
+        settled = {**SPEC, "scoring_sheet": [{**row, "scoring_rule": row["scoring_rule"] or "내부 공백 수가 입력과 같다"}
+                                             for row in SPEC["scoring_sheet"]]}
+        report = await review_axes(reviewer({"reviews": [verdict(k) for k in ("G1", "G2", "P1")], "suggestions": []}), settled)
         self.assertEqual((report["status"], report["rubric_version"], report["suggestions"]), ("clear", 2, []))
 
     async def test_weak_criterion_is_flagged_and_only_guide_text_is_grounded(self):
@@ -51,6 +53,12 @@ class AxisReviewTest(unittest.IsolatedAsyncioTestCase):
         report = await review_axes(reviewer(reply), SPEC, design)
         self.assertEqual(report["status"], "flagged")
         self.assertEqual([s["grounded"] for s in report["suggestions"]], [True, False, True, False, False])
+
+    async def test_empty_scoring_rule_is_a_weak_boundary_in_code(self):
+        report = await review_axes(reviewer({"reviews": [verdict(k) for k in ("G1", "G2", "P1")], "suggestions": []}), SPEC)
+        boundaries = {row["id"]: row["boundary"] for row in report["reviews"]}
+        self.assertEqual(boundaries, {"G1": "ok", "G2": "weak", "P1": "ok"})
+        self.assertEqual(report["status"], "flagged")
 
     async def test_malformed_reply_is_reported_whole(self):
         bad = [{"reviews": [verdict("G1")], "suggestions": []},
@@ -127,7 +135,9 @@ class AxisWorkflowTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
             first_call = AxisFixture()
             first = store.begin("test", manifest, {"rounds": 3})
-            await build_graph(first_call, manifest, store, first["id"], None, 3).ainvoke({"checkpoint": {}})
+            graph = build_graph(first_call, manifest, store, first["id"], None, 3)
+            visited = [name async for update in graph.astream({"checkpoint": {}}, stream_mode="updates") for name in update]
+            self.assertEqual(visited[:3], ["specify", "axis_review", "baseline"])
             record = store.get(first["id"])
             cp = record["checkpoint"]
             self.assertEqual(cp["spec"]["axis_review"]["status"], "clear")
@@ -142,7 +152,10 @@ class AxisWorkflowTest(unittest.IsolatedAsyncioTestCase):
             second_call = AxisFixture()
             again = {**manifest, "spec_from": first["id"]}
             second = store.begin("test-b", again, {"rounds": 3})
-            await build_graph(second_call, again, store, second["id"], None, 3).ainvoke({"checkpoint": {}})
+            graph = build_graph(second_call, again, store, second["id"], None, 3)
+            visited = [name async for update in graph.astream({"checkpoint": {}}, stream_mode="updates") for name in update]
+            # The carried-over review is not repeated, and regression checks are off.
+            self.assertEqual(visited[:3], ["specify", "baseline", "swarm"])
             spec = store.get(second["id"])["checkpoint"]["spec"]
             self.assertFalse({"R1", "R2", "AXIS_REVIEW"} & {role for role, _ in second_call.calls})
             self.assertEqual(spec["scoring_sheet"], cp["spec"]["scoring_sheet"])

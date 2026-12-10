@@ -21,7 +21,6 @@ from .joint_search import apply_cost_objective, effective_id, hierarchical_varia
 from .optimization_layers import layer_enabled, resolve_layers
 from .profile_guard import guard_task_profiles
 from .regression_checks import learn_regression_checks, regression_failures
-from .trial import case_cost, final_reserve, left
 from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
@@ -40,6 +39,9 @@ def digest(value):
 
 RESEARCH_FEATURES = ("finesure", "blind_verifier", "refchecker", "toolbh", "textgrad",
                      "evalgen", "cove", "synthetic_controls")
+# Synthetic pairs are generated after selection is locked and never reach selection or release,
+# so they run only when named explicitly.
+OPT_IN_FEATURES = ("synthetic_controls",)
 
 
 def research_features(manifest):
@@ -50,7 +52,8 @@ def research_features(manifest):
         raise ValueError("research_features must be baseline or a mapping of known feature names")
     if any(type(value) is not bool for value in settings.values()):
         raise ValueError("research_features overrides must be boolean")
-    return {name: settings.get(name, settings.get("default", True)) for name in RESEARCH_FEATURES}
+    return {name: settings.get(name, False if name in OPT_IN_FEATURES else settings.get("default", True))
+            for name in RESEARCH_FEATURES}
 
 
 def validate_manifest(data):
@@ -81,8 +84,12 @@ def validate_manifest(data):
     for name in ("spec_from", "focus_axis"):
         if name in data and (not isinstance(data[name], str) or not data[name].strip()):
             raise ValueError(f"{name} must be a nonempty string")
-    if type(data.get("axis_review", False)) is not bool:
-        raise ValueError("axis_review must be true or false")
+    for name in ("axis_review", "compare_evaluators"):
+        if type(data.get(name, False)) is not bool:
+            raise ValueError(f"{name} must be true or false")
+    if (data.get("focus_axis", "auto") != "auto" and data.get("metric") == "exact"
+            and not research_features(data)["evalgen"]):
+        raise ValueError("focus_axis names a scoring sheet ID, and an exact metric without evalgen has no scoring sheet")
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
@@ -368,8 +375,6 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 spec["scoring_sheet"] = build_scoring_sheet(spec)
             except ValueError as error:
                 spec["evalgen_error"] = str(error)
-        if manifest.get("axis_review") and metric == "semantic" and "axis_review" not in spec:
-            spec["axis_review"] = await review_axes(call, spec, examples)
         if "focus_axis" in manifest:
             pick_focus(axis_scores(spec, {}), manifest["focus_axis"])
         pipeline = approved or manifest.get("pipeline")
@@ -379,8 +384,16 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             pipeline = proposal["pipeline"]
         validate_pipeline(pipeline)
         await verify_new_code(None, pipeline, require_tests=designed)
-        return commit(state["checkpoint"], "baseline", spec=spec, initial=pipeline, pipeline=pipeline, rounds=[],
-                      case_required_facts=case_facts, case_fact_errors=fact_errors)
+        # A criteria review carried over by spec_from is not repeated.
+        reviewing = manifest.get("axis_review") and metric == "semantic" and "axis_review" not in spec
+        return commit(state["checkpoint"], "axis_review" if reviewing else "baseline", spec=spec, initial=pipeline,
+                      pipeline=pipeline, rounds=[], case_required_facts=case_facts, case_fact_errors=fact_errors)
+
+    async def axis_review(state):
+        """Review the scoring sheet itself once. The verdicts are advisory and never change the sheet."""
+        cp = state["checkpoint"]
+        report = await review_axes(call, cp["spec"], manifest.get("design", []))
+        return commit(cp, "baseline", spec={**cp["spec"], "axis_review": report})
 
     async def baseline(state):
         cp = state["checkpoint"]
@@ -389,15 +402,14 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if failures:
             save_rejections(cp, {"baseline": runs})
             raise ValueError(f"baseline incomplete: {failures}")
-        additions = {}
-        if manifest.get("regression_checks"):
-            reserve = final_reserve(manifest, case_cost(cp["spec"], cp["pipeline"]))
-            if left(call, reserve + 1) <= reserve:
-                report = {"status": "unavailable", "checks": [], "reason": "final evaluation reserve"}
-            else:
-                report = await learn_regression_checks(call, cp["spec"]["guide"], manifest.get("design", []), dev, runs)
-            additions["regression_checks"] = {**report, "baseline_failures": regression_failures(report["checks"], dev, runs)}
-        return commit(cp, "swarm", runs=runs, initial_dev=runs, **additions)
+        return commit(cp, "learn_checks" if manifest.get("regression_checks") else "swarm", runs=runs, initial_dev=runs)
+
+    async def learn_checks(state):
+        """Learn advisory regression checks from the labeled cases and the baseline's mismatches, in code."""
+        cp = state["checkpoint"]
+        runs = cp["runs"]
+        report = learn_regression_checks(manifest.get("design", []), dev, runs)
+        return commit(cp, "swarm", regression_checks={**report, "baseline_failures": regression_failures(report["checks"], dev, runs)})
 
     async def run_pipeline(pipeline, case_input, **options):
         return await execute(call, pipeline, case_input, **options)
@@ -759,9 +771,16 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                         and any(item.get("step") == probe["repair_step"] and item.get("validity", {}).get("status") == "confirmed"
                                 for item in row["items"])):
                     pending.append(key)
-        # The project's metric improved this round only if the selected candidate raised the mean score.
-        rounds[-1]["improved"] = (not withheld and selected is not None
-                                  and (results[selected]["comparison"].get("mean_gain") or 0) > 0)
+        # The project's metric improved this round only if the selected candidate raised the mean score
+        # of the pipeline the round started from. After a rubric revision every comparison is against the
+        # initial pipeline and the incumbent is itself a candidate, so measure against the rescored incumbent.
+        gain = None
+        if not withheld and selected is not None and chosen["pipeline"] != cp["pipeline"]:
+            gain = results[selected]["comparison"].get("mean_gain")
+            if revised:
+                shared = {key: run for key, run in cp["runs"].items() if key in chosen["runs"]}
+                gain = comparison(shared, chosen["runs"])["mean_gain"] if shared else None
+        rounds[-1]["improved"] = (gain or 0) > 0
         streak = next((count for count, rd in enumerate(reversed(rounds)) if rd.get("improved")), len(rounds))
         # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
         stalled = (not withheld and streak >= patience
@@ -878,10 +897,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                            for key, row in checks.items() if row["status"] != "stable")
             if reasons:
                 status = "evaluator_unverified"
+        exposure = store.final_exposure(run_id, manifest["final"])
         complete = {**cp, "phase": "review", "rubric_blocked": final_gap, "release_blocked": bool(reasons),
                     "final": {"baseline": initial, "working": final, "comparison": review,
-                              **({"exposure": store.final_exposure(run_id, manifest["final"])}
-                                 if hasattr(store, "final_exposure") else {}),
+                              **({"exposure": exposure} if exposure else {}),
                               "release_reasons": reasons, "evaluator_checks": checks,
                               "status": status}}
         return commit(complete, "freeze_pool")
@@ -899,8 +918,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
 
     async def pool_select(state):
         cp = state["checkpoint"]
-        locked = await select_frozen_pool(call, cp["spec"], cp["frozen_pool"]) if cp["frozen_pool"] else None
-        phase = "generate_controls" if cp["spec"].get("research_features", {}).get("synthetic_controls") else "pool_audit"
+        synthetic = cp["spec"].get("research_features", {}).get("synthetic_controls")
+        # Without labeled controls the comparison of the two evaluators can only be recorded, not acted on,
+        # so its grading calls are spent only on request.
+        compare = manifest.get("frozen_controls") or manifest.get("compare_evaluators") or synthetic
+        locked = await select_frozen_pool(call, cp["spec"], cp["frozen_pool"]) if cp["frozen_pool"] and compare else None
+        phase = "generate_controls" if synthetic else "pool_audit"
         return commit(cp, phase, locked_selectors=locked)
 
     async def generate_controls(state):
@@ -959,7 +982,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         return {"decision": decision, "decision_error": None}
 
     graph = StateGraph(GraphState)
-    stages = {"specify": specify, "baseline": baseline, "swarm": swarm, "compare": compare,
+    stages = {"specify": specify, "axis_review": axis_review, "baseline": baseline, "learn_checks": learn_checks, "swarm": swarm, "compare": compare,
               "compose": compose, "redesign": redesign, "few_shot": few_shot, "step_search": step_search, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
               "generate_controls": generate_controls, "score_controls": score_controls,
               "audit_rubric": audit_rubric, "rescore": rescore, "verify_evaluator": verify_evaluator,
@@ -971,8 +994,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     def next_stage(state):
         return state["checkpoint"].get("phase", "specify")
     graph.add_conditional_edges(START, next_stage, {k: k for k in stages})
-    graph.add_edge("specify", "baseline")
-    graph.add_edge("baseline", "swarm")
+    graph.add_conditional_edges("specify", next_stage, {k: k for k in ("axis_review", "baseline")})
+    graph.add_edge("axis_review", "baseline")
+    graph.add_conditional_edges("baseline", next_stage, {k: k for k in ("learn_checks", "swarm")})
+    graph.add_edge("learn_checks", "swarm")
     graph.add_conditional_edges("swarm", fan_out, ["case", "collect"])
     graph.add_edge("case", "collect")
     graph.add_edge("collect", "compare")

@@ -57,7 +57,7 @@ function statusChip(status, blocked) {
   return blocked && status !== "approved"
     ? el("span", {}, chip, " ", el("span", {class: "chip critical"}, el("span", {class: "dot"}), "✕ 배포 보류 사유 있음")) : chip;
 }
-const PHASES = {specify: "평가 명세 작성", baseline: "기준 실행", swarm: "사례 진단", compare: "후보 비교", compose: "수정 합성",
+const PHASES = {specify: "평가 명세 작성", axis_review: "평가 축 검수", baseline: "기준 실행", learn_checks: "회귀 검사 학습", swarm: "사례 진단", compare: "후보 비교", compose: "수정 합성",
   redesign: "전체 재설계", few_shot: "예시 부착", step_search: "단계 지시문 탐색", audit_rubric: "채점 기준 점검",
   rescore: "재채점", verify_evaluator: "평가자 검증", select: "후보 선택", held_diagnostics: "보류 진단",
   finalize: "최종 검증", freeze_pool: "출력 동결", pool_select: "선별 점검", generate_controls: "대조 사례 생성",

@@ -60,10 +60,10 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(applied), 1)
         self.assertEqual((applied[0]["round"], applied[0]["case_id"], applied[0]["modified"]), (1, "leading", "verified"))
         self.assertIn("선택된 파이프라인", applied[0]["reason"])
-        first, second = report["flow"]["rounds"]
+        # Every exact development case matched after round 1, so no second round re-diagnosed them.
+        (first,) = report["flow"]["rounds"]
         self.assertEqual((first["outcome"], first["candidates"][0]["source"], first["candidates"][0]["verdict"]),
                          ("후보 채택", "항목별 수정", "selected"))
-        self.assertEqual((second["outcome"], second["candidates"]), ("기존 유지", []))
         self.assertEqual((report["flow"]["initial_steps"], report["flow"]["final_steps"]), (["select"], ["select", "strip"]))
         self.assertEqual(report["versions"][0]["version"], 1)
         self.assertEqual(report["cost"]["requests"], 0)  # the stand-in model records no requests
@@ -227,7 +227,7 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(row["version"], row["project"]) for row in report["versions"]],
                          [(1, "trim-example"), (2, "trim-example")])
         with Store(self.db, read_only=True) as store:
-            self.assertEqual(store.progress(second), {"status": "pending", "phase": "review", "rounds": 2, "requests": 0})
+            self.assertEqual(store.progress(second), {"status": "pending", "phase": "review", "rounds": 1, "requests": 0})
 
     def test_requests_from_elsewhere_and_paths_outside_the_app_are_refused(self):
         self.assertEqual(self.call("/api/runs", host="evil.example")[0], 403)

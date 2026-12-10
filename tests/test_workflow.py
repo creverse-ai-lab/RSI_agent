@@ -135,6 +135,19 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(fresh["checkpoint"], {})
             self.assertEqual(fresh["approved_pipeline"], cp["pipeline"])
 
+    async def test_exact_run_stops_once_every_development_case_matches(self):
+        results = {}
+        for metric in ("exact", "semantic"):
+            call = RoleFixture()
+            manifest = {**self.manifest, "metric": metric}
+            with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+                rec = store.begin("test", manifest, {"rounds": 3})
+                await build_graph(call, manifest, store, rec["id"], None, 3).ainvoke({"checkpoint": {}})
+                results[metric] = store.get(rec["id"])["checkpoint"]["rounds"]
+        # Exact: round 1 solves both cases, so no round re-diagnoses them. Semantic keeps its own rule.
+        self.assertEqual([rd["solved"] for rd in results["exact"]], [True])
+        self.assertEqual([rd["solved"] for rd in results["semantic"]], [False, False])
+
     async def test_evaluator_comparison_runs_only_with_labels_or_on_request(self):
         for extra, compared in (({}, False), ({"compare_evaluators": True}, True)):
             call = RoleFixture()

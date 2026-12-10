@@ -139,7 +139,9 @@ class RewardGraphTest(unittest.IsolatedAsyncioTestCase):
                     "research_features": "baseline", "pipeline": {"steps": [DRAFT]},
                     "design": [{"id": "example", "input": "x--", "expected": "x-"}],
                     "dev": [{"id": "one", "input": "a--b..", "expected": "a-b."},
-                            {"id": "two", "input": "c--d..", "expected": "c-d."}],
+                            {"id": "two", "input": "c--d..", "expected": "c-d."},
+                            # No repair in this fixture reaches this answer, so a second round still runs.
+                            {"id": "three", "input": "e!", "expected": "E!"}],
                     "final": [{"id": "held-out", "input": "e..f--", "expected": "e.f-"}],
                     "case_slots_per_round": 2, "few_shot": False, "redesign": False}
         validate_manifest(manifest)

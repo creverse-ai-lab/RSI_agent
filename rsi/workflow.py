@@ -26,7 +26,7 @@ from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config, step_search_candidate
-from .reliability import (async_verify_checks, is_ready, build_scoring_sheet, grade_error, grade_output, readiness,
+from .reliability import (async_verify_checks, is_ready, run_score, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import independent_frozen_diagnostic, scoped_hold
@@ -785,7 +785,13 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
         stalled = (not withheld and streak >= patience
                    and any(not is_ready(run) for run in chosen["runs"].values()))
-        stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or stalled or
+        # With an exact metric, once every development case matches its reference another round can only
+        # re-diagnose solved cases. A semantic rubric can still be amended by a later audit, and a cost search
+        # may still look for a cheaper setting, so both keep their own stopping rules.
+        solved = (not withheld and not joint and cp["spec"]["metric"] == "exact" and bool(chosen["runs"])
+                  and all(is_ready(run) and run_score(run) == 1 for run in chosen["runs"].values()))
+        rounds[-1]["solved"] = solved
+        stop = ((withheld and not held_scopes) or number >= max_rounds or call.remaining <= 0 or stalled or solved or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
         clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}

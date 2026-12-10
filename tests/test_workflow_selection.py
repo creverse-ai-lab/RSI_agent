@@ -103,11 +103,15 @@ class SelectionTest(unittest.IsolatedAsyncioTestCase):
     async def test_round_slots_rotate_but_candidates_still_face_all_cases(self):
         self.manifest["metric"] = "exact"
         self.manifest["case_slots_per_round"] = 1
+        # A case no repair here can solve keeps the run going after round 1.
+        self.manifest["dev"].append({"id": "unsolved", "input": {"text": "plain"}, "expected": "different"})
         record = await self.run_graph(RoleFixture(), 2)
         first, second = record["checkpoint"]["rounds"]
-        self.assertEqual([r["route"] for r in first["cases"]], ["change", "unscheduled"])
+        self.assertEqual([r["route"] for r in first["cases"]], ["change", "unscheduled", "unscheduled"])
         self.assertFalse(first["cases"][1]["repair_attempted"])
-        self.assertEqual([r["route"] for r in second["cases"]], ["unscheduled", "keep"])
-        self.assertEqual(set(next(iter(first["candidates"].values()))["runs"]), {"leading", "already-clean"})
+        # Round 2 takes a case round 1 did not schedule, and leaves the one it already tried.
+        self.assertEqual(second["cases"][0]["route"], "unscheduled")
+        self.assertEqual(sum(r["route"] != "unscheduled" for r in second["cases"]), 1)
+        self.assertEqual(set(next(iter(first["candidates"].values()))["runs"]), {"leading", "already-clean", "unsolved"})
         with self.assertRaisesRegex(ValueError, "case_slots"):
             validate_manifest({**self.manifest, "case_slots_per_round": 0})

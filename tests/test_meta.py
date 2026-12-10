@@ -443,7 +443,7 @@ class ProjectLogTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(digest["outcome"], {"status": "pending", "release_blocked": False, "pipeline_changed": True,
                                              "dev_mean_score": {"first": 0.5, "last": 1.0},
                                              "final_mean_score": {"first": 0.0, "last": 1.0}, "stopped_for": None})
-        self.assertEqual((digest["kind"], [rd["improved"] for rd in digest["rounds"]]), ("project", [True, False]))
+        self.assertEqual((digest["kind"], [rd["improved"] for rd in digest["rounds"]]), ("project", [True]))
         self.assertNotIn("passed", digest)
         text = json.dumps(digest, ensure_ascii=False)
         for private in ("Blue Door", "Red  Room", "Home"):

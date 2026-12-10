@@ -95,7 +95,8 @@ class FanOutTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(visited[start:start + 5], ["swarm", "case", "case", "collect", "compare"])
         self.assertEqual([c["route"] for c in cp["rounds"][0]["cases"]], ["change", "keep"])
         nodes = set(build_graph(RoleFixture(), trim_manifest(), None, "r", None, 1).get_graph().nodes)
-        self.assertLessEqual({"swarm", "case", "collect", "redesign", "few_shot", "step_search"}, nodes)
+        self.assertLessEqual({"swarm", "case", "collect", "redesign", "few_shot"}, nodes)
+        self.assertNotIn("step_search", nodes)
         self.assertNotIn("approval", nodes)
 
     async def test_slots_limit_the_fan_out_and_a_crashed_case_does_not_lose_the_round(self):

@@ -261,14 +261,46 @@ def apply_proposals(strategy, proposals):
                            "notes": {role: rows for role, rows in notes.items() if rows}})
 
 
-def compare(base, trial, *, min_saving):
-    """Paired verdict on the same scenarios. Requests must fall by min_saving unless outcomes improve."""
+def combine_baselines(runs):
+    """One baseline from repeated measurements of the same scenarios.
+
+    Requests are averaged. A scenario counts as passing only if it passed every time, and a scenario whose
+    outcome changed between repeats is unstable: its pass or fail says nothing about a strategy note.
+    """
+    by_run = [{row["project"]: row for row in run} for run in runs]
+    names = [row["project"] for row in runs[0]]
+    if any(set(rows) != set(names) for rows in by_run):
+        raise ValueError("Repeated baselines cover different scenarios")
+    combined, unstable = [], []
+    for name in names:
+        rows = [rows[name] for rows in by_run]
+        if len({row["passed"] for row in rows}) > 1:
+            unstable.append(name)
+        mean = {key: sum(row.get(key, 0) for row in rows) / len(rows) for key in ("requests", "input_tokens", "output_tokens")}
+        combined.append({**rows[0], **mean, "passed": all(row["passed"] for row in rows)})
+    return combined, sorted(unstable)
+
+
+def request_spread(runs, names):
+    """How far the total requests of the same scenarios moved between repeats, as a fraction of their mean."""
+    totals = [sum(row["requests"] for row in run if row["project"] in names) for run in runs]
+    mean = sum(totals) / len(totals)
+    return round((max(totals) - min(totals)) / mean, 4) if mean else 0.0
+
+
+def compare(base, trial, *, min_saving, unstable=()):
+    """Paired verdict on the same scenarios. Requests must fall by min_saving unless outcomes improve.
+
+    Scenarios in `unstable` changed outcome between repeated baselines, so they count neither as a gain nor
+    as a regression.
+    """
     before = {row["project"]: row for row in base}
     after = {row["project"]: row for row in trial}
     if before.keys() != after.keys():
         raise ValueError("The two runs cover different scenarios")
-    regressions = sorted(key for key in before if before[key]["passed"] and not after[key]["passed"])
-    gains = sorted(key for key in before if not before[key]["passed"] and after[key]["passed"])
+    steady = [key for key in before if key not in set(unstable)]
+    regressions = sorted(key for key in steady if before[key]["passed"] and not after[key]["passed"])
+    gains = sorted(key for key in steady if not before[key]["passed"] and after[key]["passed"])
     used = {name: sum(row["requests"] for row in rows.values()) for name, rows in (("before", before), ("after", after))}
     saving = 1 - used["after"] / used["before"] if used["before"] else 0.0
     tokens = {name: sum(row.get("input_tokens", 0) + row.get("output_tokens", 0) for row in rows.values())
@@ -323,11 +355,13 @@ def tried_proposals(reports):
 
 
 async def improve(scenarios, output, *, run_suite, reflect, config, env_file=None, max_proposals=2,
-                  min_saving=0.05, strategy=None, baseline_from=None, history=(), project_runs=(), exposure_db=None,
-                  log=print):
+                  min_saving=0.05, strategy=None, baseline_from=None, baseline_repeats=2, history=(), project_runs=(),
+                  exposure_db=None, log=print):
     """Run one iteration. `run_suite` and `reflect` are injected so the loop can be tested without a model.
 
-    `baseline_from` reuses a baseline directory measured under the same strategy instead of running it again.
+    The baseline is measured `baseline_repeats` times, or read from the `baseline_from` directories, which must
+    have been measured under the same strategy and optimizer version. A note must save more requests than the
+    baseline repeats differ from each other, and scenarios that changed outcome between repeats are not judged.
     `project_runs` are digests of real runs: the reviewer reads them as evidence, the benchmark still decides.
     """
     strategy = load_strategy() if strategy is None else check_strategy(strategy)
@@ -353,7 +387,7 @@ async def improve(scenarios, output, *, run_suite, reflect, config, env_file=Non
 
     async def verdict(label, rows, base, notes, saving):
         trial = await measure(label, rows, notes)
-        result = compare(base, trial, min_saving=saving)
+        result = compare(base, trial, min_saving=saving, unstable=unstable)
         if result["regressions"]:
             # A grader can disagree with itself between runs. Count a failure only if it repeats.
             again = await measure(label + "-recheck", [row for row in rows if row["manifest"]["project"]
@@ -362,19 +396,36 @@ async def improve(scenarios, output, *, run_suite, reflect, config, env_file=Non
             result["rechecked"] = {"failed_first": result["regressions"], "failed_again": repeated}
             if not repeated:
                 merged = [{**row, "passed": True} if row["project"] in result["regressions"] else row for row in trial]
-                result = {**compare(base, merged, min_saving=saving), "rechecked": result["rechecked"]}
+                result = {**compare(base, merged, min_saving=saving, unstable=unstable), "rechecked": result["rechecked"]}
         return result
 
-    baseline_dir = output / "baseline"
     if baseline_from is None:
-        baseline = await measure("baseline", [*tune, *holdout], strategy)
+        if type(baseline_repeats) is not int or baseline_repeats < 1:
+            raise ValueError("baseline_repeats must be a positive integer")
+        labels = ["baseline", *(f"baseline-{n}" for n in range(2, baseline_repeats + 1))]
+        baseline_dirs = [output / label for label in labels]
+        runs = [await measure(label, [*tune, *holdout], strategy) for label in labels]
     else:
-        baseline_dir = Path(baseline_from)
-        saved = json.loads((baseline_dir / "results.json").read_text())
-        if saved["config"].get("strategy") != strategy:
-            raise ValueError("The reused baseline was measured under a different strategy")
-        baseline = saved["scenarios"]
-        report["baseline_reused_from"] = str(baseline_dir)
+        baseline_dirs = [Path(path) for path in ([baseline_from] if isinstance(baseline_from, (str, Path)) else baseline_from)]
+        runs = []
+        for directory in baseline_dirs:
+            saved = json.loads((directory / "results.json").read_text())
+            if saved["config"].get("strategy") != strategy:
+                raise ValueError("The reused baseline was measured under a different strategy")
+            # Different optimizer code spends requests differently, so its baseline is not comparable.
+            if saved["config"].get("optimizer_version") != config.get("optimizer_version"):
+                raise ValueError("The reused baseline was measured with a different optimizer version")
+            runs.append(saved["scenarios"])
+        report["baseline_reused_from"] = [str(directory) for directory in baseline_dirs]
+    baseline_dir = baseline_dirs[0]
+    baseline, unstable = combine_baselines(runs)
+    tune_names, holdout_names = set(report["tune"]), set(report["holdout"])
+    required = max(min_saving, request_spread(runs, tune_names))
+    report["noise"] = {"repeats": len(runs), "unstable": unstable, "required_saving": required,
+                       "tune_spread": request_spread(runs, tune_names),
+                       "holdout_spread": request_spread(runs, holdout_names),
+                       "repeat_totals": [{"passed": sum(r["passed"] for r in run), "requests": sum(r["requests"] for r in run)}
+                                         for run in runs]}
     by_name = {row["project"]: row for row in baseline}
     if set(by_name) != set(report["tune"]) | set(report["holdout"]):
         raise ValueError("The baseline does not cover the same scenarios")
@@ -403,7 +454,7 @@ async def improve(scenarios, output, *, run_suite, reflect, config, env_file=Non
             candidate = apply_proposals(strategy, [proposal])
         except ValueError as error:
             return {"proposal": proposal, "accepted": False, "error": str(error)}
-        return {"proposal": proposal, **await verdict(f"probe-{index + 1}", tune, base_tune, candidate, min_saving)}
+        return {"proposal": proposal, **await verdict(f"probe-{index + 1}", tune, base_tune, candidate, required)}
 
     probes = report["probes"] = list(await asyncio.gather(*(probe(i, p) for i, p in enumerate(proposals))))
     passed = [row for row in probes if row["accepted"]]
@@ -415,7 +466,7 @@ async def improve(scenarios, output, *, run_suite, reflect, config, env_file=Non
     if len(chosen) > 1:
         # Notes that each help alone can interfere. Keep the composition only if it also holds together.
         try:
-            together = await verdict("composed-tune", tune, base_tune, apply_proposals(strategy, chosen), min_saving)
+            together = await verdict("composed-tune", tune, base_tune, apply_proposals(strategy, chosen), required)
         except ValueError as error:
             together = {"accepted": False, "error": str(error)}
         report["composed_tune"] = together
@@ -537,9 +588,10 @@ async def _run(args):
     project_runs = read_project_runs(args.runs_from, args.project, args.run_limit) if args.runs_from else []
     report = await improve(scenarios, args.output, run_suite=run_suite, reflect=_reviewer(args.env_file), config=config,
                            env_file=args.env_file, max_proposals=args.max_proposals, min_saving=args.min_saving,
-                           baseline_from=args.baseline_from, project_runs=project_runs, history=history,
+                           baseline_from=args.baseline_from, baseline_repeats=args.baseline_repeats,
+                           project_runs=project_runs, history=history,
                            exposure_db=Path(args.output).parent / ".meta-confirmations.sqlite")
-    print(json.dumps({key: report.get(key) for key in ("status", "baseline", "findings", "reviewer_reason", "proposals", "probes",
+    print(json.dumps({key: report.get(key) for key in ("status", "baseline", "noise", "findings", "reviewer_reason", "proposals", "probes",
                                                       "composed_tune", "holdout_result", "holdout_exposure",
                                                       "candidate_proposals", "candidate")},
                      ensure_ascii=False, indent=2))
@@ -555,7 +607,10 @@ def main():
     run.add_argument("--max-proposals", type=int, default=2)
     run.add_argument("--min-saving", type=float, default=0.05, help="required fall in requests on the tuning partition")
     run.add_argument("--limit", type=int, default=0, help="use up to N scenarios from each partition")
-    run.add_argument("--baseline-from", type=Path, help="reuse a baseline directory measured under the same strategy")
+    run.add_argument("--baseline-from", type=Path, nargs="+",
+                     help="reuse baseline directories measured under the same strategy and optimizer version")
+    run.add_argument("--baseline-repeats", type=int, default=2,
+                     help="measure the baseline this many times; a note must save more than the repeats differ")
     run.add_argument("--history", type=Path, nargs="*", default=[],
                      help="earlier output directories with scenario assignments and measured proposals")
     run.add_argument("--runs-from", type=Path, help="run database whose real runs the reviewer should also read")

@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from rsi import meta
 from rsi.meta import (
+    combine_baselines,
+    request_spread,
     adopt,
     apply_proposals,
     compare,
@@ -312,7 +314,7 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("composed_tune", report)
             self.assertEqual(report["holdout_result"]["request_saving"], 0.2)
             labels = [label for label, _, _ in suite.runs]
-            self.assertEqual(sorted(labels), ["baseline", "holdout", "probe-1", "probe-2"])
+            self.assertEqual(sorted(labels), ["baseline", "baseline-2", "holdout", "probe-1", "probe-2"])
             self.assertEqual({label: names for label, names, _ in suite.runs}["holdout"], holdout)
             candidate = json.loads(Path(directory, "strategy.candidate.json").read_text())
             self.assertEqual(candidate, report["candidate"])
@@ -408,6 +410,13 @@ class LoopTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "different strategy"):
                 await self.loop(Suite(self.cost), [], Path(directory, "third"),
                                 baseline_from=Path(directory, "first", "baseline"))
+            # A baseline from other optimizer code spends requests differently and cannot be reused.
+            (Path(directory, "first", "baseline", "results.json")).write_text(json.dumps(
+                {"config": {"strategy": EMPTY, "optimizer_version": "older"},
+                 "scenarios": [row(s["manifest"]["project"]) for s in self.scenarios]}))
+            with self.assertRaisesRegex(ValueError, "different optimizer version"):
+                await self.loop(Suite(self.cost), [], Path(directory, "fourth"),
+                                baseline_from=Path(directory, "first", "baseline"))
             report, seen = await self.loop(Suite(self.cost), [add("R9", "Score higher.")], Path(directory, "none"),
                                            max_proposals=1)
             self.assertEqual((report["status"], seen["limit"], len(report["malformed_proposals"])), ("no_proposals", 1, 1))
@@ -487,8 +496,28 @@ class ProjectLogTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([digest["scenario"] for digest in seen["digests"]], report["tune"])
         self.assertEqual((report["status"], report["project_runs"], report["findings"][0]["verdict"]),
                          ("no_proposals", ["trim-example v1"], "wasted"))
-        self.assertEqual([label for label, _, _ in suite.runs], ["baseline"])
+        self.assertEqual([label for label, _, _ in suite.runs], ["baseline", "baseline-2"])
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoiseTest(unittest.TestCase):
+    def test_repeated_baselines_set_the_required_saving_and_mark_flipping_scenarios(self):
+        def run(**rows):
+            return [{"project": name, "passed": passed, "requests": requests} for name, (passed, requests) in rows.items()]
+        first = run(a=(True, 10), b=(True, 20), c=(True, 10))
+        second = run(a=(True, 12), b=(False, 26), c=(True, 10))
+        combined, unstable = combine_baselines([first, second])
+        self.assertEqual(unstable, ["b"])
+        self.assertEqual({row["project"]: (row["passed"], row["requests"]) for row in combined},
+                         {"a": (True, 11.0), "b": (False, 23.0), "c": (True, 10.0)})
+        self.assertEqual(request_spread([first, second], {"a", "b", "c"}), round(8 / 44, 4))
+        # b flipped between repeats, so neither its pass nor its fail counts.
+        trial = run(a=(True, 11), b=(True, 22), c=(True, 9))
+        verdict = compare(combined, trial, min_saving=0.05, unstable=unstable)
+        self.assertEqual((verdict["gains"], verdict["regressions"], verdict["accepted"]), ([], [], False))
+        self.assertTrue(compare(combined, trial, min_saving=0.05)["accepted"])  # without repeats b looks like a gain
+        with self.assertRaises(ValueError):
+            combine_baselines([first, run(a=(True, 1))])

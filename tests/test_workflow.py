@@ -148,6 +148,18 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([rd["solved"] for rd in results["exact"]], [True])
         self.assertEqual([rd["solved"] for rd in results["semantic"]], [False, False])
 
+    async def test_a_run_saved_at_the_removed_step_search_stage_resumes(self):
+        call = RoleFixture()
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+            rec = store.begin("test", self.manifest, {"rounds": 1})
+            app = build_graph(call, self.manifest, store, rec["id"], None, 1)
+            async for _ in app.astream({"checkpoint": {}}):
+                if store.get(rec["id"])["checkpoint"].get("phase") == "audit_rubric":
+                    break
+            saved = {**store.get(rec["id"])["checkpoint"], "phase": "step_search"}
+            await build_graph(call, self.manifest, store, rec["id"], None, 1).ainvoke({"checkpoint": saved})
+            self.assertEqual(store.get(rec["id"])["checkpoint"]["phase"], "review")
+
     async def test_evaluator_comparison_runs_only_with_labels_or_on_request(self):
         for extra, compared in (({}, False), ({"compare_evaluators": True}, True)):
             call = RoleFixture()

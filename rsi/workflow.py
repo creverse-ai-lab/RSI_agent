@@ -25,7 +25,7 @@ from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
-from .step_reward import learn_step_rewards, score_traces, step_reward_config, step_search_candidate
+from .step_reward import learn_step_rewards, score_traces, step_reward_config
 from .reliability import (async_verify_checks, is_ready, run_score, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
@@ -39,9 +39,11 @@ def digest(value):
 
 RESEARCH_FEATURES = ("finesure", "blind_verifier", "refchecker", "toolbh", "textgrad",
                      "evalgen", "cove", "synthetic_controls")
-# Synthetic pairs are generated after selection is locked and never reach selection or release,
-# so they run only when named explicitly.
-OPT_IN_FEATURES = ("synthetic_controls",)
+# These run only when named explicitly. Synthetic pairs are generated after selection is locked and never
+# reach selection or release. FineSurE spends one diagnosis call per run extracting required facts, which
+# only a guide that lists facts to carry can use; on the 31-scenario benchmark it found facts in 2 runs and
+# raised no finding.
+OPT_IN_FEATURES = ("synthetic_controls", "finesure")
 
 
 def research_features(manifest):
@@ -590,15 +592,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         cp = state["checkpoint"]
         active = active_cases(cp)
         report, extra, design_runs = await few_shot_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs)
-        return commit(cp, "step_search", few_shot=report, design_runs=design_runs,
-                      candidates={**cp["candidates"], **extra})
-
-    async def step_search(state):
-        """Screen instruction variants of one step with its local reward; run only the best end to end."""
-        cp = state["checkpoint"]
-        active = active_cases(cp)
-        report, extra, rewards = await step_search_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs)
-        return commit(cp, "audit_rubric", step_search=report, step_rewards=rewards,
+        return commit(cp, "audit_rubric", few_shot=report, design_runs=design_runs,
                       candidates={**cp["candidates"], **extra})
 
     async def audit_rubric(state):
@@ -738,7 +732,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         number = len(cp["rounds"]) + 1
         rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"),
                                   "redesign": cp.get("redesign"), "few_shot": cp.get("few_shot"),
-                                  "step_rewards": cp.get("step_reward_report"), "step_search": cp.get("step_search"),
+                                  "step_rewards": cp.get("step_reward_report"),
                                   "baseline": digest(base["pipeline"]),
                                   "exploration_baseline": digest(cp["pipeline"]), "candidates": results,
                                   "evaluator_checks": cp.get("evaluator_checks", {}), "evaluator_issues": judge_issues,
@@ -989,7 +983,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
 
     graph = StateGraph(GraphState)
     stages = {"specify": specify, "axis_review": axis_review, "baseline": baseline, "learn_checks": learn_checks, "swarm": swarm, "compare": compare,
-              "compose": compose, "redesign": redesign, "few_shot": few_shot, "step_search": step_search, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
+              "compose": compose, "redesign": redesign, "few_shot": few_shot, "freeze_pool": freeze_pool, "pool_select": pool_select, "pool_audit": pool_audit,
               "generate_controls": generate_controls, "score_controls": score_controls,
               "audit_rubric": audit_rubric, "rescore": rescore, "verify_evaluator": verify_evaluator,
               "select": select, "held_diagnostics": held_diagnostics, "finalize": finalize}
@@ -998,7 +992,9 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     graph.add_node("case", case)
     graph.add_node("collect", collect)
     def next_stage(state):
-        return state["checkpoint"].get("phase", "specify")
+        phase = state["checkpoint"].get("phase", "specify")
+        # A run saved before step search was removed resumes at the stage that followed it.
+        return "audit_rubric" if phase == "step_search" else phase
     graph.add_conditional_edges(START, next_stage, {k: k for k in stages})
     graph.add_conditional_edges("specify", next_stage, {k: k for k in ("axis_review", "baseline")})
     graph.add_edge("axis_review", "baseline")
@@ -1010,8 +1006,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     graph.add_edge("compare", "compose")
     graph.add_edge("compose", "redesign")
     graph.add_edge("redesign", "few_shot")
-    graph.add_edge("few_shot", "step_search")
-    graph.add_edge("step_search", "audit_rubric")
+    graph.add_edge("few_shot", "audit_rubric")
     graph.add_conditional_edges("audit_rubric", next_stage, {k: k for k in ("rescore", "verify_evaluator")})
     graph.add_edge("rescore", "verify_evaluator")
     graph.add_edge("verify_evaluator", "select")

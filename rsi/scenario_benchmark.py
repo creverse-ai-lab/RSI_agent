@@ -120,6 +120,9 @@ def assess(scenario, checkpoint):
 
 async def run_scenario(row, config, directory, slots, env_file=None):
     m = row["manifest"]
+    if "research_features" in config:
+        # A comparison condition replaces the scenario's own setting, and the condition is kept in config.
+        m = {**m, "research_features": config["research_features"]}
     project = m["project"]
     identity = {"project": project, "title": row["title"], "kind": row["kind"]}
     async with slots:
@@ -171,7 +174,8 @@ async def main(args):
         return
     config = {"optimizer_version": optimizer_version(), "model": MODEL, "rounds": ROUNDS,
               "request_limit": args.max_calls,
-              **({"prompt_form": args.prompt_form} if args.prompt_form != "free" else {})}
+              **({"prompt_form": args.prompt_form} if args.prompt_form != "free" else {}),
+              **({"research_features": args.research_features} if args.research_features else {})}
     report = await run_suite(scenarios, config, args.output, args.env_file)
     print(f"{report['passed']}/{len(scenarios)} scenarios passed, {report['requests']} requests", flush=True)
 
@@ -183,6 +187,8 @@ if __name__ == "__main__":
     group.add_argument("--check-only", action="store_true")
     parser.add_argument("--max-calls", type=int, default=MAX_CALLS, help="request limit per scenario")
     parser.add_argument("--env-file", type=Path, help="file with the Azure endpoint and key")
+    parser.add_argument("--research-features", choices=("baseline",),
+                        help="run every scenario with the research features switched off, for a comparison")
     parser.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
                         help="preserve adds the keep-the-prompt-form sentence to the repair roles")
     asyncio.run(main(parser.parse_args()))

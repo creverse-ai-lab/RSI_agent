@@ -28,8 +28,9 @@ class ResearchGraphTest(unittest.IsolatedAsyncioTestCase):
 
     def test_switches_and_errors(self):
         defaults = research_features({})
-        # Synthetic controls cannot change selection or release, so only an explicit name turns them on.
-        self.assertEqual({k for k, v in defaults.items() if not v}, {"synthetic_controls"})
+        # These two run only when named: one cannot change selection or release, the other found no defect
+        # on the benchmark for its extra call per run.
+        self.assertEqual({k for k, v in defaults.items() if not v}, {"synthetic_controls", "finesure"})
         self.assertTrue(research_features({"research_features": {"synthetic_controls": True}})["synthetic_controls"])
         self.assertFalse(research_features({"research_features": {"default": True}})["synthetic_controls"])
         self.assertFalse(any(research_features({"research_features": "baseline"}).values()))

@@ -7,17 +7,13 @@ writes a small pure function `run(sources, output)` scoring one output from 0 to
 ranks every fitted pair and every held-out pair the same way the final grade did. The router then sees
 each step's score on a failing case as a hint about where the output first departs.
 
-An accepted reward also screens instruction variants for its step. Each variant runs that step alone on
-the inputs the step already received, the reward scores the outputs, and only the best variant is run
-through the whole pipeline and graded. If that full run contradicts the reward, the reward is dropped.
+An earlier version also screened instruction variants of a step with its reward. Across 500 recorded rounds
+and a forced comparison on three model-step tasks that search never ran, so it was removed.
 """
-import asyncio
 import json
 
-from .pipeline import PipelineExecutionError, execute, validate_pipeline
-from .reliability import falls_short, run_score, same_output
+from .reliability import run_score, same_output
 from .sandbox import CodeStepError, check_source, run_calls
-from .trial import LOCKED, case_cost, final_reserve, has_selectable, left, locked, measure
 
 MIN_PAIRS = 2
 MAX_PAIRS = 8
@@ -25,25 +21,19 @@ MAX_PAIR_CHARS = 6000
 
 
 def step_reward_config(manifest):
-    """`step_rewards: false` disables fitting and search.
-
-    `max_steps` bounds new rewards per round. `search: false` keeps rewards as router hints only,
-    `variants` is how many instructions one search screens, and `always: true` searches even when the
-    round already has a selectable candidate.
-    """
+    """`step_rewards: false` disables fitting. `max_steps` bounds new rewards per round."""
     raw = manifest.get("step_rewards", True)
     if raw is False:
         return None
     if raw is True:
         raw = {}
-    if not isinstance(raw, dict) or set(raw) - {"max_steps", "search", "variants", "always"}:
-        raise ValueError("step_rewards must be a boolean or an object of max_steps, search, variants and always")
-    config = {"max_steps": raw.get("max_steps", 2), "search": raw.get("search", True),
-              "variants": raw.get("variants", 3), "always": raw.get("always", False)}
-    if (type(config["max_steps"]) is not int or not 1 <= config["max_steps"] <= 6
-            or type(config["variants"]) is not int or not 2 <= config["variants"] <= 4
-            or type(config["search"]) is not bool or type(config["always"]) is not bool):
-        raise ValueError("step_rewards needs max_steps 1..6, variants 2..4 and boolean search and always")
+    if isinstance(raw, dict) and {"search", "variants", "always"} & set(raw):
+        raise ValueError("step_rewards no longer searches step variants; remove search, variants and always")
+    if not isinstance(raw, dict) or set(raw) - {"max_steps"}:
+        raise ValueError("step_rewards must be a boolean or an object with max_steps")
+    config = {"max_steps": raw.get("max_steps", 2)}
+    if type(config["max_steps"]) is not int or not 1 <= config["max_steps"] <= 6:
+        raise ValueError("step_rewards needs max_steps 1..6")
     return config
 
 
@@ -174,126 +164,3 @@ async def score_traces(rewards, runs):
                 scores[case_id][step_id] = {"score": round(value, 4), "pairs": reward["pairs"],
                                             "property": reward["property"]}
     return scores
-
-
-def _step_rows(pipeline, runs, index):
-    """{case id: the trace up to and including this step} for cases where the step really ran."""
-    rows = {}
-    for case_id, run in runs.items():
-        trace = run.get("trace", [])
-        if (len(trace) > index and trace[index]["id"] == pipeline["steps"][index]["id"] and "output" in trace[index]
-                and not trace[index].get("skipped") and all("output" in row and "error" not in row for row in trace[:index])):
-            rows[case_id] = trace[:index + 1]
-    return rows
-
-
-async def step_search_candidate(call, cp, manifest, active, evaluate, digest, comparison):
-    """Return (report, new arms, rewards). The rewards lose a step whose reward the full run contradicted."""
-    config = step_reward_config(manifest)
-    rewards = dict(cp.get("step_rewards") or {})
-    spec, pipeline = cp["spec"], cp["pipeline"]
-    if config is None or not config["search"]:
-        return {"status": "disabled"}, {}, rewards
-    if locked(cp):
-        return LOCKED, {}, rewards
-    targets = [index for index, step in enumerate(pipeline["steps"])
-               if step["op"] == "llm" and step["id"] in rewards and not {"each", "samples"} & step.keys()]
-    if not targets:
-        return {"status": "skipped", "reason": "No model step has an accepted local reward yet."}, {}, rewards
-    runs = {case["id"]: cp["runs"][case["id"]] for case in active}
-    unsolved = [key for key, run in runs.items() if falls_short(run)]
-    if not unsolved:
-        return {"status": "skipped", "reason": "No scored development case is short of ready."}, {}, rewards
-    if not config["always"] and has_selectable(cp):
-        return {"status": "skipped", "reason": "A selectable candidate already exists this round."}, {}, rewards
-    report = {"status": "withheld"}
-    try:
-        # Search the rewarded step whose current outputs score lowest on the unsolved cases.
-        standing = {}
-        for index in targets:
-            step_id = pipeline["steps"][index]["id"]
-            rows = _step_rows(pipeline, runs, index)
-            keys = [key for key in unsolved if key in rows]
-            if not keys:
-                continue
-            values = await _values(rewards[step_id]["source"], [(rows[k][-1]["inputs"], rows[k][-1]["output"]) for k in rows])
-            scores = {key: value or 0.0 for key, value in zip(rows, values)}
-            standing[index] = (sum(scores[k] for k in keys) / len(keys), rows, scores)
-        if not standing:
-            return {"status": "skipped", "reason": "The rewarded steps did not run on the unsolved cases."}, {}, rewards
-        index = min(standing, key=lambda i: (standing[i][0], i))
-        shortfall, rows, current = standing[index]
-        step = pipeline["steps"][index]
-        report.update(step=step["id"], current_local_mean=round(sum(current.values()) / len(current), 4))
-        if shortfall >= 1:
-            return {**report, "status": "skipped", "reason": "The local rewards see no shortfall on the unsolved cases."}, {}, rewards
-        width = case_cost(spec, pipeline)
-        needed = 1 + config["variants"] * len(rows) + len(active) * width + final_reserve(manifest, width)
-        if left(call, needed) < needed:
-            return {**report, "status": "skipped", "reason": "Insufficient remaining requests for a step search."}, {}, rewards
-        findings = [{"claim": item.get("claim"), "need": item.get("need")} for row in cp["cases"]
-                    for item in row.get("items", [])
-                    if item.get("step") == step["id"] and item.get("validity", {}).get("status") == "confirmed"][:6]
-        reply = await call("R7", {"mode": "step_variants", "spec": spec, "pipeline": pipeline, "step": step,
-                                  "findings": findings, "reward_property": rewards[step["id"]]["property"],
-                                  "max_variants": config["variants"]})
-        proposed = reply.get("variants") if isinstance(reply, dict) else None
-        if not isinstance(proposed, list):
-            raise ValueError("step_variants must return a variants list")
-        texts = []
-        for row in proposed[:config["variants"]]:
-            text = row.get("arg") if isinstance(row, dict) else None
-            if isinstance(text, str) and text.strip() and text != step["arg"] and text not in texts:
-                texts.append(text)
-        if not texts:
-            return {**report, "status": "declined", "reason": str((reply or {}).get("reason", ""))[:300]}, {}, rewards
-        inputs = {case["id"]: case["input"] for case in active}
-
-        async def local(text):
-            plan = {"steps": [*pipeline["steps"][:index], {**step, "arg": text}]}
-            validate_pipeline(plan)
-
-            async def one(key):
-                try:
-                    return (await execute(call, plan, inputs[key], reuse_prefix=rows[key][:index]))["output"]
-                except PipelineExecutionError:
-                    return None
-            outputs = await asyncio.gather(*(one(key) for key in rows))
-            values = await _values(rewards[step["id"]]["source"],
-                                   [(rows[key][-1]["inputs"], output) for key, output in zip(rows, outputs)])
-            return {key: value or 0.0 for key, value in zip(rows, values)}
-
-        scored = await asyncio.gather(*(local(text) for text in texts))
-        base_mean = sum(current.values()) / len(current)
-        trials = []
-        for text, scores in zip(texts, scored):
-            mean = sum(scores.values()) / len(scores)
-            harmed = sorted(key for key in scores if scores[key] < current[key])
-            trials.append({"arg": text, "local_mean": round(mean, 4), "harmed_cases": harmed,
-                           "outcome": "screened_out" if mean <= base_mean or harmed else "pending"})
-        report["variants"] = trials
-        report["local_runs"] = len(texts) * len(rows)
-        best = max((t for t in trials if t["outcome"] == "pending"), key=lambda t: t["local_mean"], default=None)
-        if best is None:
-            return {**report, "status": "screened_out",
-                    "reason": "No variant scored above the current step on its local reward."}, {}, rewards
-        for trial in trials:
-            if trial["outcome"] == "pending" and trial is not best:
-                trial["outcome"] = "not_the_best_locally"
-        plan = {"steps": [{**step, "arg": best["arg"]} if i == index else other
-                          for i, other in enumerate(pipeline["steps"])]}
-        key = digest(plan)
-        report.update(pipeline_id=key)
-        if key in cp["candidates"]:
-            best["outcome"] = "already_compared"
-            return {**report, "status": "already_compared"}, {}, rewards
-        arm, best["outcome"] = await measure(call, spec, plan, active, runs, evaluate, comparison)
-        gain = arm["comparison"]["mean_gain"]
-        report.update(outcome=best["outcome"], mean_gain=gain)
-        if gain is not None and gain < 0:
-            # The reward preferred an output the final grade liked less: it no longer tracks the task.
-            rewards.pop(step["id"], None)
-            report["reward_dropped"] = True
-        return {**report, "status": "compared"}, {key: arm}, rewards
-    except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
-        return {**report, "reason": str(error)}, {}, rewards

@@ -91,6 +91,9 @@ def apply_cost_objective(comparison, base, runs):
     if safe:
         if gain > 0:
             reason = "quality_gain"
+        elif {"readiness", "violations", "criteria"} & set(comparison.get("improvements", ())):
+            # Equal mean score, but a case became readier, a violation was resolved or more criteria were met.
+            reason = "quality_tie_gain"
         elif improvement:
             reason = "lower_measured_cost"
     return {**comparison, "eligible": reason is not None, "selection_basis": reason,
@@ -99,7 +102,8 @@ def apply_cost_objective(comparison, base, runs):
 
 def joint_rank(key, comparison):
     bounds = comparison["inference_cost_usd"]["candidate"]
-    return (comparison["mean_gain"], -(bounds["max"] if bounds else math.inf), -comparison["task_calls"], key)
+    return (comparison["mean_gain"], comparison.get("readiness_gain", 0), comparison.get("resolved_violations", 0),
+            comparison.get("criteria_gain", 0), -(bounds["max"] if bounds else math.inf), -comparison["task_calls"], key)
 
 
 def hierarchical_variants(parents, profiles, default, seen, limit, digest, results):

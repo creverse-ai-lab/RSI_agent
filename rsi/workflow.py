@@ -26,7 +26,7 @@ from .pipeline import PipelineExecutionError, execute, pipeline_structure, struc
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
-from .reliability import (async_verify_checks, is_ready, run_score, build_scoring_sheet, grade_error, grade_output, readiness,
+from .reliability import (async_verify_checks, is_ready, run_score, same_output, build_scoring_sheet, grade_error, grade_output, readiness,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import independent_frozen_diagnostic, scoped_hold
@@ -158,7 +158,23 @@ def metrics(runs):
             "sum_case_seconds": round(sum(r["elapsed_seconds"] for r in completed), 4)}
 
 
+READINESS_RANK = {"invalid": 0, "edit": 1, "ready": 2}
+# Signals that a candidate is better as a pipeline. Fewer model calls is a cost signal, kept apart.
+QUALITY_SIGNALS = ("score", "readiness", "violations", "criteria")
+
+
+def _unmet(grade):
+    return sum(row.get("status") == "unmet" for row in grade.get("assessments", []) if isinstance(row, dict))
+
+
 def comparison(base, trial):
+    """Paired comparison on the same cases.
+
+    A candidate is eligible when no case regresses (score, new violation, readiness) and at least one thing
+    improves. A tie in mean score is not a reason to refuse it: a case that becomes ready, a violation that is
+    resolved, more scoring criteria met, or fewer model calls each count. Readiness, violations and criteria
+    are counted only on cases whose output changed, so a regrade of an identical output cannot pass for a gain.
+    """
     pairs = {}
     for key, before in base.items():
         after = trial[key]
@@ -172,11 +188,12 @@ def comparison(base, trial):
                           "before": before["output"], "after": after["output"]}
             continue
         extra = [v for v in b["violations"] if v not in a["violations"]]
-        rank = {"invalid": 0, "edit": 1, "ready": 2}
         old, new = readiness(a), readiness(b)
         pairs[key] = {"delta": b["score"] - a["score"], "new_violations": extra,
+                      "resolved_violations": [v for v in a["violations"] if v not in b["violations"]],
                       "readiness_before": old, "readiness_after": new,
-                      "readiness_regressed": rank[new] < rank[old],
+                      "readiness_regressed": READINESS_RANK[new] < READINESS_RANK[old],
+                      "unmet_before": _unmet(a), "unmet_after": _unmet(b),
                       "before": before["output"], "after": after["output"]}
     complete = all("delta" in p for p in pairs.values())
     quality = sum(p.get("delta", 0) for p in pairs.values()) / len(pairs)
@@ -184,10 +201,24 @@ def comparison(base, trial):
     calls = candidate_metrics["task_calls"]
     trace_complete = all("trace" in run for runs in (base, trial) for run in runs.values())
     fewer_calls = trace_complete and calls < baseline_metrics["task_calls"]
-    eligible = complete and all(p["delta"] >= 0 and not p["new_violations"] and not p["readiness_regressed"] for p in pairs.values())
+    safe = complete and all(p["delta"] >= 0 and not p["new_violations"] and not p["readiness_regressed"] for p in pairs.values())
+    changed = [p for p in pairs.values() if "delta" in p and not same_output(p["before"], p["after"])]
+    readiness_gain = sum(READINESS_RANK[p["readiness_after"]] - READINESS_RANK[p["readiness_before"]] for p in changed)
+    resolved = sum(len(p["resolved_violations"]) for p in changed)
+    criteria_gain = sum(p["unmet_before"] - p["unmet_after"] for p in changed)
+    improvements = [name for name, gained in (("score", quality > 0), ("readiness", readiness_gain > 0),
+                                              ("violations", resolved > 0), ("criteria", criteria_gain > 0),
+                                              ("fewer_calls", fewer_calls)) if gained] if safe else []
     return {"pairs": pairs, "mean_gain": quality if complete else None, "task_calls": calls,
             "baseline_metrics": baseline_metrics, "candidate_metrics": candidate_metrics,
-            "eligible": eligible and (quality > 0 or fewer_calls)}
+            "readiness_gain": readiness_gain, "resolved_violations": resolved, "criteria_gain": criteria_gain,
+            "improvements": improvements, "eligible": bool(improvements)}
+
+
+def selection_rank(key, result):
+    """Order eligible candidates: mean score first, then the tie signals, then fewer model calls."""
+    return (result["mean_gain"], result.get("readiness_gain", 0), result.get("resolved_violations", 0),
+            result.get("criteria_gain", 0), -result["task_calls"], key)
 
 
 async def rescore_outputs(call, spec, dev, arms):
@@ -737,8 +768,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if joint:
             selected = max(eligible, key=lambda k: joint_rank(k, results[k]["comparison"]), default=None)
         else:
-            selected = max(eligible, key=lambda k: (results[k]["comparison"]["mean_gain"],
-                                                    -results[k]["comparison"]["task_calls"], k), default=None)
+            selected = max(eligible, key=lambda k: selection_rank(k, results[k]["comparison"]), default=None)
         chosen = cp if withheld else results.get(selected, base)
         number = len(cp["rounds"]) + 1
         rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"),
@@ -776,16 +806,18 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                         and any(item.get("step") == probe["repair_step"] and item.get("validity", {}).get("status") == "confirmed"
                                 for item in row["items"])):
                     pending.append(key)
-        # The project's metric improved this round only if the selected candidate raised the mean score
-        # of the pipeline the round started from. After a rubric revision every comparison is against the
-        # initial pipeline and the incumbent is itself a candidate, so measure against the rescored incumbent.
-        gain = None
+        # The round improved the pipeline only if the selected candidate is better in quality than the pipeline
+        # the round started from: a higher score, or at equal score a readier case, a resolved violation or more
+        # criteria met. Fewer calls alone is progress in cost, not in quality. After a rubric revision every
+        # comparison is against the initial pipeline and the incumbent is itself a candidate, so measure against
+        # the rescored incumbent.
+        signals = []
         if not withheld and selected is not None and chosen["pipeline"] != cp["pipeline"]:
-            gain = results[selected]["comparison"].get("mean_gain")
+            signals = results[selected]["comparison"].get("improvements", [])
             if revised:
                 shared = {key: run for key, run in cp["runs"].items() if key in chosen["runs"]}
-                gain = comparison(shared, chosen["runs"])["mean_gain"] if shared else None
-        rounds[-1]["improved"] = (gain or 0) > 0
+                signals = comparison(shared, chosen["runs"])["improvements"] if shared else []
+        rounds[-1]["improved"] = bool(set(QUALITY_SIGNALS) & set(signals))
         streak = next((count for count, rd in enumerate(reversed(rounds)) if rd.get("improved")), len(rounds))
         # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
         stalled = (not withheld and streak >= patience

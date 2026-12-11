@@ -257,7 +257,21 @@ def _evalgen_observations(spec, grade, source, output):
     return results
 
 
-async def grade_output(call, spec, case, output):
+def grading_evidence(run):
+    """Project a runtime trace onto the task data the semantic judge may see."""
+    if "trace" not in run:
+        return None
+    return [
+        {"id": row["id"], "op": row["op"], "sources": row.get("source_order", list(row.get("inputs", {}))),
+         "output": row["output"], **({"reused": True} if row.get("reused") else {})}
+        for row in run["trace"]
+        if "output" in row and "error" not in row and not row.get("skipped") and row.get("calls") != 0
+        and not (row.get("each") and row["output"] == [])
+        and not (row.get("reused") and row.get("when") and "skipped" not in row)
+    ]
+
+
+async def grade_output(call, spec, case, output, *, evidence=None):
     if spec["metric"] == "exact":
         equal = same_output(output, case["expected"])
         grade = {"score": int(equal), "reason": "exact match" if equal else "output differs",
@@ -266,8 +280,11 @@ async def grade_output(call, spec, case, output):
             grade["evalgen"] = _evalgen_observations(spec, grade, case["input"], output)
         return grade
     validate_full_score_exception(spec)
-    reply = await call("R9", {"spec": semantic_spec(spec), "input": case["input"],
-                              "expected": case.get("expected"), "output": output})
+    payload = {"spec": semantic_spec(spec), "input": case["input"],
+               "expected": case.get("expected"), "output": output}
+    if evidence is not None:
+        payload["execution"] = evidence
+    reply = await call("R9", payload)
     has_sheet = "scoring_sheet" in spec
     grade = reply
     if has_sheet and isinstance(reply, dict):
@@ -343,13 +360,17 @@ async def verify_pair(call, spec, case, before, after):
     if any("execution_error" in row for row in (before, after)):
         return {"status": "stable", "reason": "The execution failure was recorded by the runtime."}
     left, right = before["output"], after["output"]
-    if same_output(left, right):
+    left_evidence, right_evidence = grading_evidence(before), grading_evidence(after)
+    if same_output(left, right) and same_output(left_evidence, right_evidence):
         status = repeat_status(*grades)
         return {"status": status, "reason": "Compared the recorded grades of identical outputs."}
 
-    async def judge(a, b, a_key, b_key):
-        reply = await call("R9", {"mode": "pair", "spec": semantic_spec(spec), "input": case["input"],
-                                  "expected": case.get("expected"), "A": a, "B": b})
+    async def judge(a, b, a_evidence, b_evidence, a_key, b_key):
+        payload = {"mode": "pair", "spec": semantic_spec(spec), "input": case["input"],
+                   "expected": case.get("expected"), "A": a, "B": b}
+        if a_evidence is not None or b_evidence is not None:
+            payload["execution"] = {"A": a_evidence, "B": b_evidence}
+        reply = await call("R9", payload)
         if (not isinstance(reply, dict) or reply.get("winner") not in ("A", "B", "tie", "indeterminate")
                 or any(reply.get(key) not in READINESS for key in ("A", "B"))
                 or not isinstance(reply.get("reason"), str) or not reply["reason"].strip()):
@@ -357,8 +378,10 @@ async def verify_pair(call, spec, case, before, after):
         return {"winner": {"A": a_key, "B": b_key, "tie": "tie", "indeterminate": "indeterminate"}[reply["winner"]],
                 a_key: reply["A"], b_key: reply["B"], "reason": reply["reason"]}
 
-    forward, reverse = await asyncio.gather(judge(left, right, "before", "after"),
-                                            judge(right, left, "after", "before"), return_exceptions=True)
+    forward, reverse = await asyncio.gather(
+        judge(left, right, left_evidence, right_evidence, "before", "after"),
+        judge(right, left, right_evidence, left_evidence, "after", "before"),
+        return_exceptions=True)
     orders = {order: {"error": str(row)} if isinstance(row, Exception) else row
               for order, row in (("forward", forward), ("reverse", reverse))}
     if any("error" in row for row in orders.values()):

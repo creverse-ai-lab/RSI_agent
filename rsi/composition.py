@@ -137,6 +137,7 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
             row = source["case"]
             audit = await review_repair(call, cp["spec"], cases[case_id], source["parent"], plan,
                                         source["before_output"], run["output"], row,
+                                        after_trace=run.get("trace", ()),
                                         **({"regression_checks": regression_checks} if regression_checks else {}))
             audits[source_id] = audit
             guards = row.get("diagnostic_guards")

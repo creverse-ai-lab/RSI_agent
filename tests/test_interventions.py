@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock
 
-from rsi.cases import change_candidate, previous_patch_writer, prior_repairs, repair_record, review_repair
+from rsi.cases import change_candidate, previous_patch_writer, prior_repairs, repair_record, review_repair, verified_prefix
 from rsi.pipeline import execute
 
 
@@ -55,6 +55,7 @@ class InterventionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payloads["R7"][0]["prior_repairs"][0]["side_effects"], ["the parent edit moved (d)"])
         self.assertNotIn("expected", payloads["R7"][0])
         self.assertEqual(row["intervention"], payloads["R8"][0]["intervention"])
+        self.assertEqual(payloads["R8"][0]["step_context"]["frozen_upstream_steps"], ["draft"])
 
     async def test_failed_preservation_overrides_positive_model_verdict(self):
         row, _ = await self.exercise({"text": "Ann saw her (d)<u>car</u>", "answer": 2})
@@ -131,6 +132,36 @@ class InterventionTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Frozen trace"):
             await execute(call, composed, {"request": "different input"}, reuse_prefix=baseline["trace"])
         call.assert_not_awaited()
+
+    async def test_downstream_edit_reuses_original_item_and_solver_result_only_in_local_probe(self):
+        plan = {"steps": [
+            {"id": "draft", "op": "llm", "sources": ["input"], "arg": "Write a question"},
+            {"id": "solve", "op": "llm", "sources": ["draft"], "arg": "Solve the public question"},
+            {"id": "item", "op": "select", "sources": ["solve"], "arg": "key"},
+        ]}
+        model = AsyncMock(side_effect=[{"output": "robot"}, {"output": {"key": "A", "valid": False}},
+                                       {"output": "feeder"}, {"output": {"key": "B", "valid": True}}])
+        baseline = await execute(model, plan, self.case["input"])
+        candidate = {"steps": [*plan["steps"][:2], {**plan["steps"][2], "arg": "valid"}]}
+        prefix = verified_prefix(plan, candidate, baseline)
+        probe = await execute(model, candidate, self.case["input"], reuse_prefix=prefix)
+        self.assertEqual([r["id"] for r in probe["trace"] if r.get("reused")], ["draft", "solve"])
+        self.assertEqual(probe["trace"][-1]["inputs"], baseline["trace"][-1]["inputs"])
+        self.assertIs(probe["output"], False)
+        self.assertEqual(model.await_count, 2)
+        fresh = await execute(model, candidate, self.case["input"])
+        self.assertIs(fresh["output"], True)
+        self.assertEqual(fresh["trace"][0]["output"], "feeder")
+        with self.assertRaisesRegex(ValueError, "upstream trace"):
+            verified_prefix(plan, candidate, {**baseline, "trace": baseline["trace"][:1]})
+
+    async def test_removing_last_step_can_reuse_the_whole_remaining_pipeline(self):
+        parent = {"steps": [*self.base["steps"], self.edit["after"]]}
+        model = AsyncMock(side_effect=[{"output": self.output}, {"output": "marked"}])
+        baseline = await execute(model, parent, self.case["input"])
+        probe = await execute(model, self.base, self.case["input"], reuse_prefix=verified_prefix(parent, self.base, baseline))
+        self.assertEqual(probe["output"], self.output)
+        self.assertEqual(probe["usage"]["calls"], 0)
 
     async def test_frozen_prefix_preserves_order_after_json_checkpoint(self):
         steps = [{"id": name, "op": "select", "arg": name, "sources": ["input"]} for name in ("z", "a")]

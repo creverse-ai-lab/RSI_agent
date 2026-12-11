@@ -192,8 +192,8 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
     usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0,
              "estimated_cost_range_usd": {"min": 0.0, "max": 0.0}}
     started = time.monotonic()
-    if len(reuse_prefix) >= len(pipeline["steps"]):
-        raise ValueError("A frozen prefix must leave a new step to execute")
+    if len(reuse_prefix) > len(pipeline["steps"]):
+        raise ValueError("A frozen prefix cannot exceed the candidate pipeline")
     for index, step in enumerate(pipeline["steps"]):
         op, arg = step["op"], step["arg"]
         sources = {name: values[name] for name in step["sources"]}
@@ -220,7 +220,10 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
                 raise ValueError(f"Frozen trace does not match step {step['id']}")
             value = saved["output"]
             values[step["id"]] = value
-            trace.append({**entry, "output": value, "reused": True, "elapsed_seconds": 0.0})
+            flags = {key: saved[key] for key in ("skipped", "calls") if key in saved}
+            if "when" in step and not saved.get("reused"):
+                flags.setdefault("skipped", False)
+            trace.append({**entry, **flags, "output": value, "reused": True, "elapsed_seconds": 0.0})
             continue
 
         def fail(reason, cause=None):

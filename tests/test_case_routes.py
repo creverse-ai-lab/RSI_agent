@@ -13,7 +13,7 @@ class CaseRoutesTest(unittest.IsolatedAsyncioTestCase):
         self.spec = {"metric": "semantic", "guide": "trim outer spaces", "requirements": [], "preferences": []}
         self.case = {"id": "leading", "input": " hi", "expected": "hi"}
         self.base = {"steps": [{"id": "draft", "op": "llm", "sources": ["input"], "arg": "trim"}]}
-        self.run = {"trace": [], "output": " hi",
+        self.run = {"trace": [{**self.base["steps"][0], "inputs": {"input": " hi"}, "output": " hi"}], "output": " hi",
                     "grade": {"score": 0, "readiness": "edit", "reason": "leading space", "violations": ["G1"]}}
 
     async def run_route(self, route, patch=None, run_pipeline=None, **details):
@@ -42,16 +42,16 @@ class CaseRoutesTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["incomplete"])
         self.assertTrue(log["repair_attempted"])
         self.assertEqual(log["repair_stage"], "probe")
-        self.assertEqual(log["probe_mode"], "end_to_end")
+        self.assertEqual(log["probe_mode"], "frozen_parent")
         self.assertEqual(log["probe_error"]["step"], "trim")
         self.assertEqual(log["probe_error"]["trace"], trace)
         self.assertNotIn("after_output", log)
 
-    async def test_deferred_repair_is_not_counted_as_failed_repair(self):
+    async def test_eligible_repair_proceeds_after_hold_and_records_the_actual_outcome(self):
         deferred = await self.run_route("keep")
-        self.assertEqual(deferred["route"], "defer")
-        self.assertFalse(deferred["repair_attempted"])
-        self.assertEqual(deferred["items"][0]["reason"], "await audit")
+        self.assertEqual(deferred["route"], "change")
+        self.assertTrue(deferred["repair_attempted"])
+        self.assertEqual(deferred["verified_ids"], ["i1"])
         for proposal, expected in ((BudgetExceeded("no requests"), "unattempted"),
                                    ({"edits": [], "reason": "no reusable rule", "check": "spaces"}, "attempted_no_candidate")):
             patch = AsyncMock(side_effect=[proposal])
@@ -63,7 +63,7 @@ class CaseRoutesTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed["repair_outcome"], "candidate")
 
     async def test_rubric_question_goes_to_source_audit(self):
-        result = await self.run_route("rubric_gap", rubric_question="Which boundaries count as spaces?")
+        result = await self.run_route("rubric_gap", ids=["i1"], rubric_question="Which boundaries count as spaces?")
         self.assertFalse(result["repair_attempted"])
         judge = AsyncMock(return_value={"proposals": [], "unresolved": [], "reason": "existing clause"})
         await audit(judge, self.spec, [], [self.case], {"leading": self.run}, {}, [result])

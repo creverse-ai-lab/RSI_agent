@@ -157,6 +157,40 @@ class SequentialRepairTest(unittest.IsolatedAsyncioTestCase):
         focused = [p for role, p in model.calls if role == "R6" and p.get("mode") == "plan_confirmed_items"]
         self.assertEqual([[item["id"] for item in p["checklist"]] for p in focused], [["i1", "i2"]])
 
+    async def test_primary_observation_holds_only_the_named_finding(self):
+        class ObserveDash(PunctuationRoles):
+            async def __call__(self, role, payload):
+                if role == "R6" and not payload.get("mode"):
+                    return {"route": "observe", "ids": ["i1"], "reason": "Replay the dash finding",
+                            "hypothesis": "Dash varies by run", "falsifier": "Stable dash",
+                            "deferred_reasons": {"i2": "Lower priority than the dash"}}
+                return await super().__call__(role, payload)
+
+        row, _ = await self.run_graph(ObserveDash(second="dots"))
+        self.assertIn("observation", row)
+        self.assertEqual(row["verified_ids"], ["i2"])
+        self.assertFalse(row["items"][0]["repair_attempted"])
+        self.assertEqual(row["probe"]["output"], "a--b.")
+
+    async def test_ineligible_finding_in_same_change_does_not_block_verified_sibling(self):
+        class RejectDot(PunctuationRoles):
+            async def __call__(self, role, payload):
+                if role == "R4" and payload["item"]["id"] == "i2":
+                    return {"status": "rejected", "reason": "Dot finding contradicts the source"}
+                return await super().__call__(role, payload)
+
+        row, _ = await self.run_graph(RejectDot())
+        self.assertEqual(row["verified_ids"], ["i1"])
+        self.assertFalse(row["items"][1]["repair_attempted"])
+        self.assertEqual(row["items"][1]["validity"]["status"], "rejected")
+        self.assertEqual(row["probe"]["output"], "a-b..")
+
+    async def test_case_wide_observation_keeps_all_eligible_repairs(self):
+        row, _ = await self.run_graph(PunctuationRoles(initial_route="observe"))
+        self.assertIn("observation", row)
+        self.assert_steps(row, ["i1", "i2"], ["verified", "verified"])
+        self.assertFalse(row["diagnostic_gaps"])
+
     async def test_out_of_scope_proposal_gets_one_retry_with_unchanged_authorization(self):
         for repeat in (True, False):
             with self.subTest(repeat=repeat):

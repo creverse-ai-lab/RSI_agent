@@ -4,6 +4,7 @@ import json
 
 from . import choice_context
 from .judgment import judge_evidence
+from .replanning import repair_step_id
 
 
 def _has_text(value):
@@ -66,8 +67,8 @@ def diagnostic_rules(spec):
 def diagnostic_for(spec, item, criterion_id=None):
     """Resolve an explicit R6 selection against the frozen, project-owned rubric."""
     config = spec.get("frozen_diagnostic")
-    step = item.get("step")
-    if config is not None and step == config["repair_step"]:
+    step = repair_step_id(item)
+    if config is not None and config["repair_step"] in (item.get("step"), step):
         return config if criterion_id is None or criterion_id in config.get("depends_on", []) else None
     guide = spec.get("guide")
     if (spec.get("metric") != "semantic" or not _has_text(guide) or not _has_text(step) or step == "input"

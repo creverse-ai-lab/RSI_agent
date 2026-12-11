@@ -43,6 +43,8 @@ def review(record, full=False, fact_labels=None):
         summary["rsi_model_search"] = cp["rsi_model_search"]
     if cp.get("human_attention"):
         summary["human_attention"] = cp["human_attention"]
+    if cp.get("stop_reason"):
+        summary["stop_reason"] = cp["stop_reason"]
     if "regression_checks" in cp:
         summary["regression_checks"] = cp["regression_checks"]
     if cp.get("final", {}).get("exposure"):

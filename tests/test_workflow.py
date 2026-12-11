@@ -120,7 +120,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             for role, p in call.calls:
                 if role == "R9":
                     fields = {"mode", "A", "B"} if p.get("mode") == "pair" else {"output"}
-                    self.assertEqual(set(p), {"input", "expected", "spec"} | fields)
+                    self.assertEqual(set(p), {"input", "expected", "spec", "execution"} | fields)
                 else:
                     self.assertNotIn("Red  Room", json.dumps(p))
                 if role == "R9_reference":
@@ -177,7 +177,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         class Observer(RoleFixture):
             async def __call__(self, role, payload):
                 if role == "R6" and not payload.get("mode"):
-                    return {"route": "observe", "ids": [], "reason": "repeat probe",
+                    return {"route": "observe", "ids": [i["id"] for i in payload["checklist"]], "reason": "repeat probe",
                             "hypothesis": "intermittent issue", "falsifier": "stable output"}
                 return await super().__call__(role, payload)
 
@@ -202,7 +202,7 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
         class Observer(RoleFixture):
             async def __call__(self, role, payload):
                 if role == "R6" and not payload.get("mode"):
-                    return {"route": "observe", "ids": [], "reason": "repeat probe",
+                    return {"route": "observe", "ids": [i["id"] for i in payload["checklist"]], "reason": "repeat probe",
                             "hypothesis": "intermittent issue", "falsifier": "stable output"}
                 return await super().__call__(role, payload)
 

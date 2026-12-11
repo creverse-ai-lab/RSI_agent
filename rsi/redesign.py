@@ -183,8 +183,8 @@ async def redesign_candidate(call, cp, manifest, active, evaluate, digest, compa
     per_trial = len(active) * per_case
 
     def affordable(extra=0):
-        remaining = left(call)
-        return MAX_ALTERNATIVES if remaining is None else (remaining - reserve - 1 - extra) // per_trial
+        remaining = left(call, reserve=reserve)
+        return MAX_ALTERNATIVES if remaining is None else (remaining - 1 - extra) // per_trial
 
     limit = min(config["candidates"], affordable())
     if limit < 1:

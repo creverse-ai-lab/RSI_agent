@@ -24,7 +24,7 @@ class PlanReviewTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_all_confirmed_planned_before_hold_and_independently_reviewed(self):
         model = AsyncMock(side_effect=[{"repair_plans": self.plans}, {"items": self.reviews},
-                                       {"route": "observe", "ids": [], "reason": "Need another observation",
+                                       {"route": "observe", "ids": ["i1"], "reason": "Need another observation",
                                         "hypothesis": "Intermittent error", "falsifier": "Same output again"}])
         result = {"items": self.items, "candidate": None}
         await route_case(model, self.spec, self.case, self.base, self.run, [], AsyncMock(return_value=self.run),

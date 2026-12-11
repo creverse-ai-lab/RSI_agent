@@ -88,8 +88,8 @@ async def few_shot_candidate(call, cp, manifest, active, evaluate, digest, compa
     width = case_cost(spec, pipeline)
     key = digest(pipeline)
     known = cache is not None and cache["pipeline_id"] == key
-    needed = (len(active) + (0 if known else len(design))) * width + final_reserve(manifest, width)
-    if left(call, needed) < needed:
+    needed = (len(active) + (0 if known else len(design))) * width
+    if left(call, needed, reserve=final_reserve(manifest, width)) < needed:
         return {"status": "skipped", "reason": "Insufficient remaining requests for an example trial and final verification."}, {}, cache
     report = {"status": "withheld"}
     try:

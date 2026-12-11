@@ -90,7 +90,7 @@ class StructuralReplanTests(unittest.IsolatedAsyncioTestCase):
         item,result,calls,_=await self.run_repair(originally_blocked=True,rewire=True)
         self.assertEqual(item["replanning"]["blocker"]["stage"],"feasibility")
         self.assertEqual(result["candidate"]["steps"][-1]["sources"],["copy"])
-        self.assertEqual(result["probe_mode"],"end_to_end")
+        self.assertEqual(result["probe_mode"],"frozen_prefix")
         self.assertEqual(calls[-1][0],"R8")
 
     async def test_malformed_audit_rechecks_frozen_probe_and_honors_valid_veto(self):

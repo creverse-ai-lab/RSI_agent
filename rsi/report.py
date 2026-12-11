@@ -5,6 +5,7 @@ time from the database alone, by a local dashboard or by any other tool that rea
 """
 from datetime import datetime
 
+from .replanning import repair_step_id
 from .pipeline import step_shape
 from .reliability import is_ready, run_score
 from .workflow import DEFAULT_PATIENCE
@@ -213,7 +214,7 @@ def targets(checkpoint):
                 plan = item.get("repair_plan") or {}
                 rows.append({
                     "round": rd["round"], "case_id": case["case_id"], "id": item["id"], "claim": item.get("claim"),
-                    "step": item.get("step"), "need": item.get("need"),
+                    "step": item.get("step"), "repair_step": repair_step_id(item) if plan else None, "need": item.get("need"),
                     "validity": item.get("validity", {}).get("status"),
                     "feasibility": item.get("feasibility", {}).get("status"),
                     "plan_review": item.get("plan_review", {}).get("status"), "action": plan.get("action"),

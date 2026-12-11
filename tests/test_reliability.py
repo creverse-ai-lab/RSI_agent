@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from rsi.reliability import check_grade, readiness, repeat_status, verify_pair
 
@@ -96,6 +96,68 @@ class ReliabilityTest(unittest.IsolatedAsyncioTestCase):
         failed = {**before, "execution_error": "invalid pipeline output"}
         self.assertEqual((await verify_pair(call, self.spec, self.case, failed, after))["status"], "stable")
         call.assert_not_awaited()
+
+    async def test_pair_keeps_execution_aligned_when_deliverables_are_identical(self):
+        before = {**run("same", 0.7, "edit"), "trace": []}
+        solve = {"id": "solve", "op": "llm", "sources": ["input", "public"], "output": {"matrix": []}}
+        after = {**run("same", 1, "ready"), "trace": [
+            {"id": "solve", "op": "llm", "inputs": {"input": "private", "public": "question"},
+             "output": solve["output"], "arg": "internal instruction"}]}
+
+        def judge(role, payload):
+            labels = {arm: "ready" if payload["execution"][arm] else "edit" for arm in ("A", "B")}
+            return {**labels, "winner": next(arm for arm in labels if labels[arm] == "ready"),
+                    "reason": "The review ran."}
+
+        call = AsyncMock(side_effect=judge)
+        result = await verify_pair(call, self.spec, self.case, before, after)
+        self.assertEqual(result["status"], "stable")
+        self.assertEqual([args.args[1]["execution"] for args in call.await_args_list],
+                         [{"A": [], "B": [solve]}, {"A": [solve], "B": []}])
+
+    async def test_evaluation_and_rescore_pass_only_observed_execution_evidence(self):
+        from rsi.workflow import evaluate, rescore_outputs
+
+        solve = {"id": "solve", "op": "llm", "output": [[True]], "source_order": ["public"],
+                 "arg": "internal prompt", "grade": {"score": 0}}
+        item = {"id": "item", "op": "code", "output": "same", "source_order": ["public", "solve"],
+                "arg": "internal implementation"}
+        skipped = {"id": "optional", "op": "llm", "output": "fallback", "calls": 0, "skipped": True}
+        empty = {"id": "fanout", "op": "code", "output": [], "each": "empty"}
+        def fields(row):
+            return {**{k: row[k] for k in ("id", "op", "output")}, "sources": row["source_order"]}
+        result = {"output": "same", "trace": [skipped, solve, empty, item]}
+        call = AsyncMock(return_value=run("same", 1, "ready")["grade"])
+        with patch("rsi.workflow.execute", new=AsyncMock(return_value=result)):
+            evaluated = await evaluate(call, self.spec, {}, [self.case])
+        self.assertEqual(call.await_args.args[1]["execution"], [fields(solve), fields(item)])
+
+        call.reset_mock()
+        arms = {"original": {"pipeline": {}, "runs": evaluated},
+                "duplicate": {"pipeline": {}, "runs": evaluated},
+                "changed": {"pipeline": {}, "runs": {self.case["id"]: {**result, "trace": [item]}}}}
+        rescored = await rescore_outputs(call, self.spec, [self.case], arms)
+        self.assertEqual([args.args[1]["execution"] for args in call.await_args_list],
+                         [[fields(solve), fields(item)], [fields(item)]])
+        self.assertEqual(rescored["original"]["runs"], rescored["duplicate"]["runs"])
+
+    async def test_saved_conditional_steps_retain_execution_disposition(self):
+        from rsi.pipeline import execute
+        from rsi.reliability import grading_evidence
+
+        gate = {"id": "solve", "op": "llm", "sources": ["input"], "arg": "Check the input",
+                "when": {"on": "input", "test": "enabled", "else": "input"}}
+        tail = {"id": "item", "op": "select", "sources": ["solve"], "arg": "value"}
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                source = {"enabled": enabled, "value": "fallback"}
+                call = AsyncMock(return_value={"output": {"value": "reviewed"}})
+                saved = await execute(call, {"steps": [gate]}, source)
+                result = await execute(call, {"steps": [gate, tail]}, source, reuse_prefix=saved["trace"])
+                evidence = grading_evidence(result)
+                self.assertEqual([row["id"] for row in evidence], ["solve", "item"] if enabled else ["item"])
+                if enabled:
+                    self.assertTrue(evidence[0]["reused"])
 
     def test_validate_grade_and_handle_old_checkpoints(self):
         old = {"score": 1, "reason": "complete", "violations": []}

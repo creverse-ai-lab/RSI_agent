@@ -1,8 +1,14 @@
 """Try one independently reviewed alternative when a confirmed repair is blocked."""
 from copy import deepcopy
 
-from .pipeline import OPS, dependencies
-from .preservation import merge_preservation, reviewed_preservation
+from .pipeline import OPS, dependencies, structure_locked
+from .preservation import merge_preservation, path_identities, path_identity, reviewed_preservation
+
+
+def repair_step_id(item):
+    """Effective edit target, including older findings without a separate repair plan."""
+    plan = item.get("repair_plan") or {}
+    return plan.get("wiring", {}).get("step") or plan.get("step") or item.get("step")
 
 
 def checked_wiring(pipeline, wiring, *, allow_same=False):
@@ -35,7 +41,7 @@ def checked_wiring(pipeline, wiring, *, allow_same=False):
 
 def check_replanned_patch(before, after, plan):
     wiring = plan["wiring"]
-    index = checked_wiring(before, wiring, allow_same=bool(plan.get("release_paths")))
+    index = checked_wiring(before, wiring, allow_same=bool(plan.get("release_paths") or plan.get("instruction_only")))
     base, steps = before["steps"], after["steps"]
     append = index == len(base)
     if len(steps) != len(base) + int(append) or steps[:index] != base[:index] or steps[index+1:] != base[index+1:]:
@@ -65,7 +71,7 @@ async def alternative_route(call, spec, case, pipeline, run, item, route, contra
                               "blocker": blocker, "pipeline": pipeline, "input": case["input"],
                               "actual": execution_evidence(run), "current_preserve": contract["preserve"],
                               "prior_preserve": prior_rules, "verified_items": list(verified_items),
-                              "allowed_operation_ids": sorted(OPS)})
+                              "pipeline_form": spec.get("pipeline_form", "free"), "allowed_operation_ids": sorted(OPS)})
         if not isinstance(response, dict):
             raise ValueError("R6 must return a replacement decision")
         if response.get("decision") == "defer":
@@ -79,8 +85,19 @@ async def alternative_route(call, spec, case, pipeline, run, item, route, contra
         if plan.get("duplicate_of") or plan.get("existing_tool"):
             raise ValueError("A replacement requires a dedicated, reviewed patch")
         release = raw.get("release_paths", [])
+        released = path_identities(release, steps=ids)
         wiring = raw["wiring"]
-        index = checked_wiring(pipeline, wiring, allow_same=bool(release))
+        # Validate the wiring before distinguishing a structural edit from a prompt-only redirect.
+        index = checked_wiring(pipeline, wiring, allow_same=True)
+        target = pipeline["steps"][index] if index < len(ids) else None
+        same_wiring = target is not None and wiring["op"] == target["op"] and wiring["sources"] == target["sources"]
+        redirect = same_wiring and target["op"] == "llm" and target["id"] != repair_step_id(item)
+        if structure_locked(spec) and not (redirect or (release and same_wiring)):
+            raise ValueError("Replanning must preserve the locked pipeline structure")
+        if redirect:
+            plan.update(step=target["id"], instruction_only=True)
+        if same_wiring and not (release or redirect):
+            raise ValueError("The replacement repeats the blocked plan on the same step")
         plan.update(wiring=wiring, release_paths=release)
         if (index == len(ids)) != bool(plan.get("new_component_role")):
             raise ValueError("Authorize a new component exactly when proposing an append")
@@ -114,7 +131,8 @@ async def alternative_route(call, spec, case, pipeline, run, item, route, contra
                  "hypothesis": plan["action"], "expected_behavior": plan["expected_behavior"],
                  "falsifier": plan["falsifier"], "reason": review["reason"],
                  "component_roles": {} if index == len(ids) else {wiring["step"]: plan["action"]},
-                 "preserve": merge_preservation([r for r in route.get("preserve", []) if r["path"] not in release],
+                 "preserve": merge_preservation([r for r in route.get("preserve", [])
+                                                 if path_identity(r) not in released],
                                                 plan.get("preserve", []))}
         fresh.pop("existing_tools", None)
         fresh.pop("new_component_role", None)

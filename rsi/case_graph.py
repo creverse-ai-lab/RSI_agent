@@ -62,7 +62,9 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
     async def plan(state):
         result = state["result"]
         aligned = await stage_plan(call, state["spec"], state["case"], state["base"], state["baseline_run"], result)
-        return {"result": result, "aligned": aligned}
+        actionable = [i["id"] for i in result["items"] if i["validity"]["status"] == "confirmed"
+                      and i["feasibility"]["status"] == "possible"]
+        return {"result": result, "aligned": aligned, "actionable_ids": actionable}
 
     async def route(state):
         result = state["result"]

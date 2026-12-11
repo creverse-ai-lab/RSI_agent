@@ -9,6 +9,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter
+from contextvars import ContextVar
 from pathlib import Path
 
 from .reliability import semantic_spec
@@ -68,6 +69,9 @@ def load_strategy(path=None):
 
 class BudgetExceeded(RuntimeError):
     """No attempted requests remain in this run."""
+
+
+request_reserve = ContextVar("request_reserve", default=0)
 
 
 class RoleResult(dict):
@@ -296,7 +300,7 @@ class AzureModel:
         ledger = []
         for attempt in range(1, attempt_limit + 1):
             async with self._slots:
-                if self.remaining <= 0:
+                if self.remaining <= request_reserve.get():
                     raise BudgetExceeded("Azure request budget exhausted")
                 ticket = None
                 if self.on_profile_attempt is not None:
@@ -335,6 +339,6 @@ class AzureModel:
                     return result
                 finally:
                     self._elapsed += time.monotonic() - started
-            if self.remaining <= 0:
+            if self.remaining <= request_reserve.get():
                 raise BudgetExceeded("Azure request budget exhausted")
             await asyncio.sleep(delay)

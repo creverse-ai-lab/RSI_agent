@@ -3,7 +3,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
-from rsi.cases import change_candidate, intervention_contract, read_item_plan, review_repair, reviewed_route
+from rsi.cases import audit_contract, change_candidate, intervention_contract, read_item_plan, review_repair, reviewed_route
 from rsi.pipeline import execute
 from rsi.preservation import reviewed_preservation
 
@@ -28,6 +28,52 @@ class PreservationProvenanceTest(unittest.IsolatedAsyncioTestCase):
 
     def contract(self, route=None):
         return intervention_contract(self.route if route is None else route, [self.item], self.pipeline, "case", self.run)
+
+    async def test_scoped_paths_use_the_named_runtime_output(self):
+        prior = [{"id": "plan", "output": {"style": "factual"}},
+                 {"id": "draft", "output": {"rows": [{"usage": "present"}]}},
+                 {"id": "solve", "output": {"matrix": [[True, False]]}},
+                 {"id": "item", "output": {"matrix": [[False, True]]}}]
+        pipeline = {"steps": [{"id": row["id"]} for row in prior]}
+        rules = [{"step": "plan", "path": ["style"], "reason": "preserve style"},
+                 {"step": "draft", "path": ["rows", 0, "usage"], "reason": "retain intended usage"},
+                 {"step": "solve", "path": ["matrix"], "reason": "preserve independent review"},
+                 {"path": ["matrix"], "reason": "retain final matrix"}]
+        route = {**self.route, "preserve": rules, "component_roles": {"solve": "review"}}
+        contract = intervention_contract(route, [self.item], pipeline, "case",
+                                         {"output": prior[-1]["output"], "trace": prior})
+        self.assertEqual([r["frozen_value"] for r in contract["preserve"]],
+                         ["factual", "present", [[True, False]], [[False, True]]])
+        audit_case = {"intervention": contract, "items": [self.item], "experiment": route}
+        judge = AsyncMock(return_value={"items": [{"id": "i1", "status": "reflected", "reason": "OK"}],
+                                        "side_effects": []})
+        for trace, expected in ((prior, [True, True, True, True]),
+                                (prior[:2] + prior[3:], [True, True, False, True]),
+                                ([*prior[:2], {"id": "solve", "output": {"matrix": [[True, True]]}}, prior[-1]],
+                                 [True, True, False, True])):
+            report = await review_repair(judge, {}, {"input": {}}, pipeline, pipeline, prior[-1]["output"],
+                                         prior[-1]["output"], audit_case, before_trace=prior, after_trace=trace)
+            self.assertEqual([c["passed"] for c in report["preservation_checks"]], expected)
+            self.assertEqual(report["preservation_checks"][2]["step"], "solve")
+            self.assertEqual(report["passed"], all(expected))
+
+    def test_scoped_releases_match_step_and_path(self):
+        release = {"step": "plan", "path": ["position"]}
+        own = {**self.route["preserve"][0], **release, "owner_item": "i1", "frozen_value": "front"}
+        review = {**self.review, "released_paths": [release]}
+        other = {**own, "step": "solve", "owner_item": "i2"}
+        legacy = {k: v for k, v in other.items() if k != "step"}
+        self.assertEqual(reviewed_preservation([own, other, legacy], [release], review, "i1"), [other, legacy])
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            reviewed_preservation([own], [release], review, "i1", [{**own, "path": []}])
+        with self.assertRaisesRegex(ValueError, "Independent"):
+            reviewed_preservation([own], [release], self.review, "i1")
+        temporary = {**own, "until_item": "i2"}
+        contracts = {"i1": {"preserve": [temporary]}}
+        self.assertEqual(audit_contract(contracts, ["i2"], reviewed_paths={"i2": [release]})["preserve"], [])
+        for ref in (["position"], {"step": "solve", "path": ["position"]}):
+            result = audit_contract(contracts, ["i2"], reviewed_paths={"i2": [ref]})
+            self.assertEqual(result["preserve"], [temporary])
 
     def test_reviewed_item_freezes_survive_fallback_and_bind_narrower_router(self):
         experiment = deepcopy(self.route["preserve"][0])

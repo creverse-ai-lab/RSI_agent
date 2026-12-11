@@ -10,6 +10,7 @@ Opt-in repair reuse also retains structural arguments from eligible deterministi
 """
 import re
 
+from .replanning import repair_step_id
 from .pipeline import _expression, step_shape
 
 TEXT_LIMIT = 300
@@ -79,13 +80,13 @@ def repair_template(edits, item, scope, contract):
     before, after = edit["before"], edit["after"]
     if not _safe_repair(before, after) or not item.get("need") or item["need"] == "unknown":
         return None
-    if before["id"] != item.get("step") or before["id"] not in contract.get("component_roles", {}):
+    if before["id"] != repair_step_id(item) or before["id"] not in contract.get("component_roles", {}):
         return None
     return {"version": 1, "scope": scope, "op": after["op"], "before_arg": before["arg"], "after_arg": after["arg"]}
 
 
 def reused_proposal(experience, plan, item, case, contract):
-    target = next(((index, step) for index, step in enumerate(plan["steps"]) if step["id"] == item.get("step")), None)
+    target = next(((index, step) for index, step in enumerate(plan["steps"]) if step["id"] == repair_step_id(item)), None)
     if target is None:
         return None
     index, before = target

@@ -2,6 +2,7 @@
 import hashlib
 import json
 
+from .model import BudgetExceeded
 from .reliability import build_scoring_sheet, semantic_spec
 from .scope import diagnostic_impact
 
@@ -216,5 +217,6 @@ async def audit(call, spec, design, dev, base_runs, candidate_runs, cases):
         report.update(status="revised", version_after=version + 1, added_ids=[p["id"] for p in additions])
         return revised, report
     except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
-        report.update(status="error", reason=f"R10 감사 미완료: {error}")
+        report.update(status="budget_exhausted" if isinstance(error, BudgetExceeded) else "error",
+                      reason=f"R10 감사 미완료: {error}")
         return spec, report

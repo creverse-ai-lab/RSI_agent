@@ -4,3 +4,5 @@ Return a JSON object with status, reason, citations, and request_verification. s
 
 In assess mode, set request_verification to false when the evidence is clear. Set request_verification to true when an independent interpretation could reasonably change the decision, and also return a provisional supported or not_supported status with its supporting citations. If the information necessary to decide is missing, return inconclusive with request_verification=false.
 In verify mode, form an independent judgment from the same evidence and criterion. Return request_verification=false. Return inconclusive if uncertainty still prevents a decision.
+
+When a gate rejected a draft, execution_error records the gate’s observed reason and observed_step contains the named intermediate output if available. Use these for claims about that draft. An intermediate draft alone cannot establish that the final deliverable passed or was produced.

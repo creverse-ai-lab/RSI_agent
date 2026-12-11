@@ -62,13 +62,29 @@ class AgenticDiagnosticsTest(unittest.IsolatedAsyncioTestCase):
                                       "citations": [{"path": ["observations", "/input/n"], "value": 14},
                                                     {"path": ["observations", "/output/n"], "value": 41}]})
         result = await run_frozen_diagnostic(call, config, {"n": 41, "private": "note"},
-                                             case_input={"n": 14, "customer": "name"})
+                                             case_input={"n": 14, "customer": "name"}, run={"execution_error": "private"})
         self.assertEqual(result["status"], "supported")
         self.assertEqual(call.await_args.args[1]["evidence"], {"observations": {"/input/n": 14, "/output/n": 41}})
         result = await run_frozen_diagnostic(call, config, {}, case_input={"n": 14})
         self.assertTrue(result["incomplete"])
         self.assertEqual(result["status"], "inconclusive")
         call.assert_awaited_once()
+
+    async def test_failed_gate_exposes_rejected_draft_with_no_final_output(self):
+        reason = "student: Completed passage has 141 words"
+        draft = {"paragraphs": ["original text"]}
+        run = {"execution_error": reason, "trace": [{"id": "plan", "output": "private"},
+               {"id": "draft", "output": draft}, {"id": "student", "error": reason}]}
+        config = {"id": "words", "kind": "evidence_review", "depends_on": ["length"],
+                  "repair_step": "draft", "description": "Check passage length."}
+        call = AsyncMock(return_value={"status": "supported", "reason": reason, "request_verification": False,
+                                      "citations": [{"path": ["execution_error"], "value": reason}]})
+        result = await run_frozen_diagnostic(call, config, None, case_input="prompt", run=run)
+        self.assertEqual(result["status"], "supported")
+        self.assertEqual(call.await_args.args[1]["evidence"], {
+            "input": "prompt", "output": None, "execution_error": reason,
+            "observed_step": {"id": "draft", "output": draft}})
+        self.assertNotEqual(result["frozen_evidence_sha256"], result["frozen_output_sha256"])
 
     async def test_normal_graph_diagnoses_and_repairs_without_project_configuration(self):
         manifest = json.loads((Path(__file__).resolve().parents[1] / "examples/trim.json").read_text())

@@ -4,6 +4,7 @@ A step applies one op to its sources. Three optional fields change how the op is
 `when` runs it only if a condition holds (otherwise an earlier value passes through),
 `each` applies it to every element of one list source, and `samples` repeats an llm step.
 An llm step may also carry `examples`: worked inputs and outputs of that same step.
+A scalar llm step may declare `revise_on_rejection` for one retry after a code check rejects its output.
 """
 import asyncio
 import json
@@ -13,12 +14,12 @@ from functools import lru_cache
 import jmespath
 from jmespath.exceptions import JMESPathError
 
-from .model import step_parameters
+from .model import BudgetExceeded, step_parameters
 from .sandbox import check_source, check_tests, run_calls
 
 
 OPS = {"llm", "select", "strip", "join", "replace", "expr", "code"}
-STEP_OPTIONS = {"parameters", "when", "each", "samples", "tests", "examples"}
+STEP_OPTIONS = {"parameters", "when", "each", "samples", "tests", "examples", "revise_on_rejection"}
 MAX_FANOUT = 24
 MAX_SAMPLES = 5
 MAX_EXAMPLES = 5
@@ -63,6 +64,9 @@ def validate_pipeline(pipeline):
     if not isinstance(steps, list) or not 1 <= len(steps) <= 12:
         raise ValueError("pipeline must have 1 to 12 steps")
     available = {"input"}
+    writer = None
+    writer_descendants = set()
+    steps_by_id = {}
     for step in steps:
         if not isinstance(step, dict) or set(step) - STEP_OPTIONS != {"id", "op", "arg", "sources"}:
             raise ValueError("each step must have id, op, arg and sources")
@@ -122,7 +126,25 @@ def validate_pipeline(pipeline):
                 json.dumps(examples, allow_nan=False)
             except (TypeError, ValueError):
                 raise ValueError(f"step {step_id}: examples must be JSON values") from None
+        if "revise_on_rejection" in step:
+            checks = step["revise_on_rejection"]
+            if writer is not None or op != "llm" or "each" in step or "samples" in step:
+                raise ValueError("revise_on_rejection applies to one scalar llm step")
+            if (not isinstance(checks, list) or not checks
+                    or any(not isinstance(check, str) for check in checks)
+                    or len(set(checks)) != len(checks)):
+                raise ValueError("revise_on_rejection needs a nonempty list of distinct check ids")
+            writer = step
+        elif writer is not None and (writer["id"] in sources or writer_descendants.intersection(sources)):
+            writer_descendants.add(step_id)
         available.add(step_id)
+        steps_by_id[step_id] = step
+    if writer is not None:
+        for check in writer["revise_on_rejection"]:
+            if (check not in writer_descendants or steps_by_id[check]["op"] != "code"
+                    or "each" in steps_by_id[check]):
+                raise ValueError(f"revise_on_rejection check {check!r} must be a downstream scalar code step "
+                                 "that depends on the writer through sources")
     return pipeline
 
 
@@ -134,11 +156,11 @@ def dependencies(step):
 
 def step_shape(step):
     """A step as its op and scheduling fields, with none of the project's text: "code + when, tests"."""
-    extras = [key for key in ("when", "each", "samples", "examples", "tests") if key in step]
+    extras = [key for key in (*STRUCTURE_FIELDS, "examples", "tests") if key in step]
     return step["op"] + (" + " + ", ".join(extras) if extras else "")
 
 
-STRUCTURE_FIELDS = ("when", "each", "samples")
+STRUCTURE_FIELDS = ("when", "each", "samples", "revise_on_rejection")
 
 
 def pipeline_structure(pipeline):
@@ -158,6 +180,18 @@ def structure_locked(spec):
 def llm_calls(step):
     """Lower bound of TASK requests one execution of this step makes."""
     return step.get("samples", 1) if step["op"] == "llm" else 0
+
+
+def trace_task_calls(trace):
+    calls = 0
+    for step in trace:
+        if step.get("reused"):
+            continue
+        if step.get("op") == "llm":
+            calls += step.get("calls", 1)
+        if "revision" in step:
+            calls += trace_task_calls(step["revision"]["previous_trace"])
+    return calls
 
 
 def _tool(op, arg, values):
@@ -192,9 +226,15 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
     usage = {"calls": 0, "input_tokens": 0, "output_tokens": 0,
              "estimated_cost_range_usd": {"min": 0.0, "max": 0.0}}
     started = time.monotonic()
-    if len(reuse_prefix) > len(pipeline["steps"]):
+    steps = pipeline["steps"]
+    if len(reuse_prefix) > len(steps):
         raise ValueError("A frozen prefix cannot exceed the candidate pipeline")
-    for index, step in enumerate(pipeline["steps"]):
+    writer_index = next((i for i, step in enumerate(steps) if "revise_on_rejection" in step), None)
+    revision = None
+    previous_trace = None
+    index = 0
+    while index < len(steps):
+        step = steps[index]
         op, arg = step["op"], step["arg"]
         sources = {name: values[name] for name in step["sources"]}
         step_start = time.monotonic()
@@ -203,7 +243,7 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
             entry["parameters"] = step["parameters"]
         elif op == "llm" and isinstance(getattr(call, "default_parameters", None), dict):
             entry["effective_parameters"] = getattr(call, "role_parameters", {}).get("TASK", call.default_parameters)
-        for key in ("when", "each", "samples"):
+        for key in STRUCTURE_FIELDS:
             if key in step:
                 entry[key] = step[key]
         if "examples" in step:
@@ -216,15 +256,19 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
             if ("error" in saved or "output" not in saved or order != list(sources) or
                     ("effective_parameters" in saved and saved["effective_parameters"] != entry.get("effective_parameters")) or
                     any(json.dumps(saved.get(key), sort_keys=True) != json.dumps(entry.get(key), sort_keys=True)
-                        for key in ("id", "op", "arg", "inputs", "parameters", "when", "each", "samples", "example_count"))):
+                        for key in ("id", "op", "arg", "inputs", "parameters", *STRUCTURE_FIELDS, "example_count"))):
                 raise ValueError(f"Frozen trace does not match step {step['id']}")
             value = saved["output"]
             values[step["id"]] = value
-            flags = {key: saved[key] for key in ("skipped", "calls") if key in saved}
+            flags = {key: saved[key] for key in ("skipped", "calls", "revision") if key in saved}
             if "when" in step and not saved.get("reused"):
                 flags.setdefault("skipped", False)
             trace.append({**entry, **flags, "output": value, "reused": True, "elapsed_seconds": 0.0})
+            index += 1
             continue
+
+        if revision is not None and index == writer_index:
+            entry["revision"] = {**revision, "previous_trace": previous_trace}
 
         def fail(reason, cause=None):
             entry.update(error=reason, elapsed_seconds=round(time.monotonic() - step_start, 6))
@@ -233,6 +277,8 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
 
         async def ask(inputs, sample=None):
             payload = {"instruction": arg, "sources": inputs}
+            if "revision" in entry:
+                payload["revision"] = revision
             if sample is not None:
                 payload["sample"] = sample
             if "examples" in step:
@@ -271,6 +317,7 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
                 entry.update(output=value, skipped=True, calls=0,
                              elapsed_seconds=round(time.monotonic() - step_start, 6))
                 trace.append(entry)
+                index += 1
                 continue
 
         batches = [sources]
@@ -281,10 +328,17 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
             batches = [{**sources, step["each"]: element} for element in elements]
         if op == "llm":
             repeats = step.get("samples")
-            if repeats:
-                replies = await asyncio.gather(*(ask(sources, number + 1) for number in range(repeats)))
-            else:
-                replies = await asyncio.gather(*(ask(inputs) for inputs in batches))
+            requests = ([ask(sources, number + 1) for number in range(repeats)] if repeats
+                        else [ask(inputs) for inputs in batches])
+            try:
+                replies = await asyncio.gather(*requests)
+            except BudgetExceeded as err:
+                if revision is not None:
+                    entry.update(error=str(err), calls=0, elapsed_seconds=round(time.monotonic() - step_start, 6))
+                    err.trace = [*trace, entry]
+                    err.usage = usage
+                    err.elapsed_seconds = round(time.monotonic() - started, 6)
+                raise
             outputs = [account(reply) for reply in replies]
             if "each" in step or repeats:
                 entry["calls"] = len(replies)
@@ -294,6 +348,20 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
                     rows = await run_calls(arg, [list(inputs.values()) for inputs in batches]) if batches else []
                     failed = next((row["error"] for row in rows if "error" in row), None)
                     if failed is not None:
+                        if (revision is None and writer_index is not None and writer_index >= len(reuse_prefix)
+                                and index > writer_index and not trace[writer_index].get("skipped")
+                                and step["id"] in steps[writer_index]["revise_on_rejection"]
+                                and failed.startswith(("ValueError: ", "KeyError: "))):
+                            reason = f"code failed: {failed}"
+                            entry.update(error=reason, elapsed_seconds=round(time.monotonic() - step_start, 6))
+                            previous_trace = [*trace[writer_index:], entry]
+                            revision = {"previous_output": trace[writer_index]["output"],
+                                        "check": step["id"], "reason": reason}
+                            for previous in trace[writer_index:]:
+                                del values[previous["id"]]
+                            del trace[writer_index:]
+                            index = writer_index
+                            continue
                         raise ValueError(f"code failed: {failed}")
                     outputs = [row["ok"] for row in rows]
                 else:
@@ -307,5 +375,6 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
         values[step["id"]] = value
         entry.update(output=value, elapsed_seconds=round(time.monotonic() - step_start, 6))
         trace.append(entry)
+        index += 1
     return {"output": value, "trace": trace, "usage": usage,
             "elapsed_seconds": round(time.monotonic() - started, 6)}

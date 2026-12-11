@@ -29,7 +29,7 @@ PRESERVE_PROMPT_FORM = ("Keep the form of every existing prompt as intact as pos
 # spending requests on changes the code would reject.
 PIPELINE_FORMS = ("free", "preserve")
 PRESERVE_PIPELINE_FORM = ("The pipeline structure is locked: do not add, remove, reorder or rewire steps, and do not change "
-                          "a step's op, sources, when, each or samples. Repair only inside existing steps, by changing a "
+                          "a step's op, sources, when, each, samples or revise_on_rejection. Repair only inside existing steps, by changing a "
                           "step's arg or examples. Do not choose the restructure route.")
 
 

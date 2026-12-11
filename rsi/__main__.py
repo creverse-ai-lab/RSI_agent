@@ -4,6 +4,7 @@ import asyncio
 import json
 import sqlite3
 import sys
+from functools import partial
 from pathlib import Path
 
 from langsmith import tracing_context
@@ -22,7 +23,7 @@ from .usage import price_rates
 from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
-from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, build_graph, checkpoint_pool, digest, validate_manifest
+from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, validate_manifest
 
 
 def load(path):
@@ -285,6 +286,8 @@ async def run(args, store):
         manifest["focus_axis"] = args.focus_axis
     if getattr(args, "pipeline_form", "free") == "preserve":
         manifest["pipeline_form"] = "preserve"
+    if getattr(args, "revise_on_rejection", None) is not None:
+        manifest["revise_on_rejection"] = args.revise_on_rejection
     validate_manifest(manifest)
     if "spec_from" in manifest:
         # Checked before a run version is created, so a wrong run ID or guide does not leave a failed version.
@@ -331,8 +334,10 @@ async def run(args, store):
         minimum = minimum_trials(role_search) + layer_budget(manifest) + 2
         if args.max_calls < minimum:
             raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
-    record = store.begin(manifest["project"], manifest, cfg)
+    validate_baseline = partial(baseline_pipeline, manifest) if "revise_on_rejection" in manifest else None
+    record = store.begin(manifest["project"], manifest, cfg, validate_baseline=validate_baseline)
     if record["status"] == "running":
+        manifest = record["manifest"]
         run_id = record["id"]
         print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
         left = args.max_calls - store.attempts(run_id)
@@ -379,6 +384,8 @@ def main():
     run_cmd.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
     run_cmd.add_argument("--pipeline-form", choices=PIPELINE_FORMS, default="free",
                          help="preserve는 단계 수·순서·연결·연산·실행 조건을 바꾸지 않고 기존 단계의 지시문·코드·예시만 수정")
+    run_cmd.add_argument("--revise-on-rejection", nargs="+", metavar="STEP_ID",
+                         help="작성 단계 ID와 하나 이상의 검증 단계 ID를 지정해 검증에서 거부되면 한 번 수정")
     run_cmd.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
                          help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
     run_cmd.add_argument("--parameters", action="append", type=Path, default=[],

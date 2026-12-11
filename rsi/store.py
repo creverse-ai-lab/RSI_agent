@@ -143,7 +143,7 @@ class Store:
         if handle is not None:
             handle.close()
 
-    def begin(self, project: str, manifest: dict, config: dict) -> dict:
+    def begin(self, project: str, manifest: dict, config: dict, *, validate_baseline=None) -> dict:
         if not isinstance(project, str) or not project.strip():
             raise ValueError("Project name is required")
         manifest_json, config_json = _encode(manifest), _encode(config)
@@ -155,15 +155,20 @@ class Store:
                 WHERE p.name = ?
             """, (project,)).fetchone()
             if current and (manifest_hash, config_hash) == (current["manifest_hash"], current["config_hash"]):
+                record = self.get(current["id"])
                 if current["status"] == "running":
+                    if validate_baseline is not None:
+                        validate_baseline(record["approved_pipeline"])
                     self._claim(current["id"])
-                return self.get(current["id"])
+                return record
 
+            baseline = self.approved(project)
+            if validate_baseline is not None:
+                validate_baseline(baseline)
             run_id = uuid.uuid4().hex
             version = current["version"] + 1 if current else 1
             if current and current["status"] in ("running", "pending", "held"):
                 self.db.execute("UPDATE runs SET status = 'superseded' WHERE id = ?", (current["id"],))
-            baseline = self.approved(project)
             self.db.execute("""
                 INSERT INTO runs(id, project, version, manifest_hash, config_hash,
                                  manifest, config, baseline, status, started_at)

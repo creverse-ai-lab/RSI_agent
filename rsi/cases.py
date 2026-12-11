@@ -6,7 +6,7 @@ import re
 from collections import deque
 from copy import deepcopy
 
-from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, run_frozen_diagnostic
+from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, rejection_evidence, run_frozen_diagnostic
 from .memory import reused_proposal, select_lessons
 from .redesign import restructure_request
 from .replanning import alternative_route, check_replanned_patch, repair_step_id
@@ -939,6 +939,8 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                           "step_context": {"active_item": key, "prior_verified_ids": [*verified, *covered],
                                            "frozen_upstream_steps": [r["id"] for r in prefix or ()],
                                            "step_before_pipeline": current_plan, "step_before_output": current_run["output"]}}
+            if current_run.get("execution_error"):
+                audit_case["step_context"]["before_rejection"] = rejection_evidence(current_run, repair_step_id(item))
             report = await review_repair(call, spec, case, base, plan, baseline_run["output"], probe["output"],
                                          audit_case, before_trace=baseline_run["trace"], after_trace=probe["trace"],
                                          regression_checks=regression_checks)
@@ -1021,6 +1023,8 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
                 trial["probe_error"] = {"type": type(error).__name__, "reason": str(error)}
                 if isinstance(error, PipelineExecutionError):
                     trial["probe_error"].update(step=error.step_id, trace=error.trace)
+                elif budget and getattr(error, "trace", None):
+                    trial["probe_error"].update(step=error.trace[-1]["id"], trace=error.trace)
                 entry["probe_error"] = trial["probe_error"]
         if trial.get("incomplete"):
             result["incomplete"] = entry["incomplete"] = True
@@ -1532,7 +1536,7 @@ async def diagnose_frozen_hold(call, spec, case, base, baseline_run, previous_ca
         raise ValueError("Diagnostic matched an unconfirmed or unrelated component")
     if isinstance(remaining, int) and remaining < needed:
         return {**row, "reason": "Insufficient budget for the frozen diagnostic.", "incomplete": True}
-    probe = await run_frozen_diagnostic(call, config, baseline_run["output"], case_input=case["input"])
+    probe = await run_frozen_diagnostic(call, config, baseline_run["output"], case_input=case["input"], run=baseline_run)
     decision = {"supported": "test_repair", "not_supported": "retain", "inconclusive": "inconclusive"}[probe["status"]]
     return {**row, "route": "diagnostic", "diagnostic_config": config, "frozen_diagnostic": probe,
             "diagnostic_decision": decision, "incomplete": decision == "inconclusive" or bool(probe.get("incomplete")),

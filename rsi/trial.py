@@ -2,6 +2,7 @@
 costs in requests, and how a trial pipeline is measured against the round's baseline."""
 from .joint_search import llm_steps
 from .model import BudgetExceeded, request_reserve
+from .pipeline import llm_calls
 
 LOCKED = {"status": "skipped", "reason": "A held rubric or frozen diagnostic fixes the pipeline under study."}
 
@@ -16,8 +17,15 @@ def has_selectable(cp):
 
 
 def case_cost(spec, pipeline, *, spare=0, floor=0):
-    """Requests one case costs: model steps (at least `floor`, plus `spare` for steps a trial may add) and a semantic grade."""
-    return max(llm_steps(pipeline), floor) + spare + int(spec.get("metric") == "semantic")
+    """Nominal requests for one case, including one repair attempt and a semantic grade."""
+    steps = pipeline["steps"]
+    retry = 0
+    for index, writer in enumerate(steps):
+        if gates := writer.get("revise_on_rejection"):
+            last_gate = max(i for i, step in enumerate(steps) if step["id"] in gates)
+            retry = sum(llm_calls(step) for step in steps[index:last_gate + 1])
+            break
+    return max(llm_steps(pipeline), floor) + retry + spare + int(spec.get("metric") == "semantic")
 
 
 def final_reserve(manifest, per_case):

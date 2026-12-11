@@ -134,7 +134,18 @@ def _evidence(config, output, case_input):
     return {"observations": entries}
 
 
-async def run_frozen_diagnostic(call, config, output, *, case_input=None):
+def rejection_evidence(run, step):
+    if not run or not run.get("execution_error"):
+        return {}
+    evidence = {"execution_error": run["execution_error"]}
+    for row in run.get("trace", []):
+        if row["id"] == step and "output" in row and not row.get("skipped"):
+            evidence["observed_step"] = {"id": step, "output": row["output"]}
+            break
+    return evidence
+
+
+async def run_frozen_diagnostic(call, config, output, *, case_input=None, run=None):
     """Safeguards constrain judgments. The same criterion applies before and after a repair."""
     if config["kind"] == "choice_context":
         report = await choice_context.collect(call, config, output)
@@ -153,6 +164,11 @@ async def run_frozen_diagnostic(call, config, output, *, case_input=None):
             evidence = _evidence(config, output, case_input)
         except ValueError as error:
             return {**report, "status": "inconclusive", "reason": str(error), "incomplete": True}
+        if run and run.get("execution_error") and "evidence_paths" not in config:
+            # A failed output gate can still provide direct evidence about an earlier draft.
+            evidence.update(rejection_evidence(run, config["repair_step"]))
+            report["frozen_evidence_sha256"] = hashlib.sha256(json.dumps(
+                evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
     else:
         raise ValueError("Unsupported frozen diagnostic kind")
     criterion = config.get("judgment", {}).get("criterion", config["description"])

@@ -6,7 +6,7 @@ time from the database alone, by a local dashboard or by any other tool that rea
 from datetime import datetime
 
 from .replanning import repair_step_id
-from .pipeline import step_shape
+from .pipeline import step_shape, trace_task_calls
 from .reliability import is_ready, run_score
 from .workflow import DEFAULT_PATIENCE
 
@@ -24,8 +24,7 @@ def arm_metrics(runs):
         "mean_score": sum(scored) / len(scored) if scored else None,
         "ready": sum(is_ready(row) for row in rows),
         "errors": sum(bool(row.get("execution_error") or "error" in row) for row in rows),
-        "task_calls": sum(step.get("calls", 1) for row in rows for step in row.get("trace", [])
-                          if step.get("op") == "llm" and not step.get("reused")),
+        "task_calls": sum(trace_task_calls(row.get("trace", [])) for row in rows),
         "input_tokens": sum(row.get("input_tokens", 0) for row in usage),
         "output_tokens": sum(row.get("output_tokens", 0) for row in usage),
         "mean_ms": 1000 * sum(seconds) / len(seconds) if seconds else None,

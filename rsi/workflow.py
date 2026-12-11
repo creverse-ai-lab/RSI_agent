@@ -14,7 +14,7 @@ from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, e
 from .composition import compose_candidate
 from .fewshot import few_shot_candidate, few_shot_config
 from .memory import memory_config, recall, remember, select_lessons
-from .model import request_reserve
+from .model import BudgetExceeded, request_reserve
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
@@ -23,7 +23,7 @@ from .optimization_layers import layer_enabled, resolve_layers
 from .profile_guard import guard_task_profiles
 from .regression_checks import learn_regression_checks, regression_failures
 from .role_search import validate_role_search
-from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, validate_pipeline
+from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, trace_task_calls, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
@@ -58,6 +58,26 @@ def research_features(manifest):
         raise ValueError("research_features overrides must be boolean")
     return {name: settings.get(name, False if name in OPT_IN_FEATURES else settings.get("default", True))
             for name in RESEARCH_FEATURES}
+
+
+def baseline_pipeline(manifest, approved):
+    pipeline = approved or manifest.get("pipeline")
+    route = manifest.get("revise_on_rejection")
+    if "revise_on_rejection" not in manifest:
+        return pipeline
+    if (not isinstance(route, list) or len(route) < 2
+            or any(not isinstance(step_id, str) or not step_id.strip() for step_id in route)):
+        raise ValueError("revise_on_rejection requires a writer step ID and at least one gate step ID")
+    if pipeline is None:
+        raise ValueError("revise_on_rejection requires a supplied or approved pipeline")
+    writer, *gates = route
+    validate_pipeline(pipeline)
+    if not any(step["id"] == writer for step in pipeline["steps"]):
+        raise ValueError(f"revise_on_rejection writer {writer!r} is missing from the baseline pipeline")
+    return validate_pipeline({"steps": [
+        {**step, "revise_on_rejection": gates} if step["id"] == writer else step
+        for step in pipeline["steps"]
+    ]})
 
 
 def validate_manifest(data):
@@ -138,6 +158,10 @@ async def evaluate(call, spec, pipeline, cases):
             return {"output": None, "trace": err.trace, "usage": err.usage, "elapsed_seconds": err.elapsed_seconds,
                     "execution_error": str(err), "grade": {"score": 0, "reason": str(err),
                                                            "violations": ["execution_failed"]}}
+        except BudgetExceeded as err:
+            if not hasattr(err, "trace"):
+                raise
+            return {"error": str(err), "trace": err.trace, "usage": err.usage, "elapsed_seconds": err.elapsed_seconds}
         try:
             grade = await grade_output(call, spec, case, result["output"], evidence=grading_evidence(result))
         except Exception as error:
@@ -152,8 +176,7 @@ def metrics(runs):
     completed = [r for r in runs.values() if r.get("grade", {}).get("score") is not None]
     return {"graded": len(completed), "total": len(runs),
             "mean_score": sum(r["grade"]["score"] for r in completed) / len(completed) if completed else None,
-            "task_calls": sum(step.get("calls", 1) for r in completed for step in r.get("trace", [])
-                              if step["op"] == "llm" and not step.get("reused", False)),
+            "task_calls": sum(trace_task_calls(run.get("trace", [])) for run in completed),
             "task_attempts": sum(r["usage"]["calls"] for r in completed),
             "input_tokens": sum(r["usage"]["input_tokens"] for r in completed),
             "output_tokens": sum(r["usage"]["output_tokens"] for r in completed),
@@ -369,6 +392,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         return cp
 
     async def specify(state):
+        pipeline = baseline_pipeline(manifest, approved)
         guide, examples = manifest.get("guide", ""), manifest.get("design", [])
         features = research_features(manifest)
         r1_input = {"guide": guide}
@@ -421,7 +445,6 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 spec["evalgen_error"] = str(error)
         if "focus_axis" in manifest:
             pick_focus(axis_scores(spec, {}), manifest["focus_axis"])
-        pipeline = approved or manifest.get("pipeline")
         designed = pipeline is None
         if designed:
             proposal = await call("R7", {"mode": "initial", "spec": spec, "examples": examples})

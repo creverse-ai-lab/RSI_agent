@@ -8,7 +8,7 @@ from .rubric import _contains_quote, human_sources
 
 CHECKS = ("alignment", "boundary", "observable")
 ACTIONS = {"refine": (1, 1), "split": (1, 1), "merge": (2, None)}
-CARRIED = ("rubric_additions", "evalgen_verifications", "axis_review")
+CARRIED = ("rubric_additions", "evalgen_verifications", "axis_review", "weights")
 
 
 def _text(row, name):

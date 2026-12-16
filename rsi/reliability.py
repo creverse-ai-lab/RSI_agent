@@ -215,6 +215,63 @@ def _assessed_violations(grade, spec):
     return [item["id"] for item in sheet if item["id"] in unmet]
 
 
+def check_weights(rows, sheet):
+    """Accept one finite, nonnegative weight for every scoring sheet ID, summing to 1."""
+    ids = [item["id"] for item in sheet]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("weights must list an id and a weight for each scoring sheet criterion")
+    keys = [row.get("id") for row in rows]
+    if (any(not isinstance(k, str) for k in keys) or len(keys) != len(set(keys))
+            or len(ids) != len(keys) or set(keys) != set(ids)):
+        raise ValueError("weights must name every scoring sheet ID exactly once")
+    values = [row.get("weight") for row in rows]
+    if any(type(v) not in (int, float) or not 0 <= v <= 1 for v in values):
+        raise ValueError("each weight must be a finite nonnegative number")
+    if not math.isclose(sum(values), 1, abs_tol=1e-6):
+        raise ValueError("weights must sum to 1")
+    return dict(zip(keys, values))
+
+
+async def item_weights(call, spec, explicit, examples):
+    """Freeze the weights once: the person's own mapping when given, otherwise the design agent's proposal."""
+    sheet = spec["scoring_sheet"]
+    if explicit is not None:
+        rows = [{"id": key, "weight": value} for key, value in explicit.items()] if isinstance(explicit, dict) else None
+    else:
+        criteria = [{key: item.get(key) for key in ("id", "kind", "question", "scoring_rule", "scope")} for item in sheet]
+        reply = await call("WEIGHTS", {"guide": spec["guide"], "examples": examples, "criteria": criteria})
+        rows = reply.get("weights") if isinstance(reply, dict) else None
+    return check_weights(rows, sheet)
+
+
+def apply_weights(grade, weights):
+    """Replace the grader's number with the weighted share of applicable criteria that were met.
+
+    A criterion ruled not applicable leaves the denominator. One that could not be assessed is never
+    counted as met: the score stays undetermined and its question is carried as a gap.
+    """
+    status = {row["id"]: row for row in grade["assessments"]}
+    applicable = [key for key in weights if status[key]["status"] != "not_applicable"]
+    grade["applicable"] = applicable
+    if grade["score"] is None:
+        return grade
+    total = sum(weights[key] for key in applicable)
+    for key in applicable:
+        row = status[key]
+        if row["status"] == "cannot_assess":
+            field = "evidence_gaps" if row["cause"] == "evidence" else "rubric_gaps"
+            if row["question"] not in grade[field]:
+                grade[field].append(row["question"])
+    if total <= 0 and not (grade["rubric_gaps"] or grade["evidence_gaps"]):
+        grade["rubric_gaps"].append("No weighted criterion applies to this input.")
+    if grade["rubric_gaps"] or grade["evidence_gaps"]:
+        grade["score"] = None
+        grade["readiness"] = "unscorable"
+    else:
+        grade["score"] = sum(weights[key] for key in applicable if status[key]["status"] == "met") / total
+    return grade
+
+
 def same_output(left, right):
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
@@ -223,7 +280,7 @@ def semantic_spec(spec):
     # The grader must not learn which diagnostic lenses ran or which facts R3 flagged.
     private = ("research_features", "required_facts", "required_facts_error", "reference_input_path",
                "evalgen_error", "evalgen_verifications", "frozen_diagnostic", "axis_review", "frozen_from",
-               "pipeline_form")
+               "pipeline_form", "weights")
     clean = {key: value for key, value in spec.items() if key not in private}
     if not spec.get("research_features", {}).get("evalgen"):
         return clean
@@ -296,6 +353,8 @@ async def grade_output(call, spec, case, output, *, evidence=None):
             raise ValueError("R9 must give an explicit absolute readiness verdict")
         if has_sheet:
             grade["violations"] = _assessed_violations(grade, spec)
+            if "weights" in spec:
+                apply_weights(grade, spec["weights"])
     except ValueError as exc:
         if not has_sheet:
             raise
@@ -402,7 +461,14 @@ async def verify_pair(call, spec, case, before, after):
     # judge that calls the discarded output "edit" where the single grade said "invalid" is not a conflict.
     readiness_conflicts = [key for key in expected
                            if any((row[key] == "ready") != (expected[key] == "ready") for row in orders.values())]
-    score_conflict = any(row["winner"] != scored_winner for row in orders.values())
+    supported = {scored_winner}
+    if "weights" in spec and delta == 0 and not same_output(left, right):
+        # A zero-weight requirement can still decide readiness at the same numeric score.
+        old, new = (set(grade["violations"]) for grade in grades)
+        readiness_gain = READINESS.index(expected["after"]) < READINESS.index(expected["before"])
+        if new <= old and (readiness_gain or new < old):
+            supported.add("after")
+    score_conflict = any(row["winner"] not in supported for row in orders.values())
     unstable = winner_flipped or readiness_conflicts or score_conflict
     return {"status": "unstable" if unstable else "stable",
             "reason": "Blind judgments disagree with each other or with single-output grading."

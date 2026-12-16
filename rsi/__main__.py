@@ -23,6 +23,7 @@ from .usage import price_rates
 from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
+from .v2 import MAX_PHASE_ROUNDS, MAX_PHASES, run_v2, validate_v2
 from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, validate_manifest
 
 
@@ -50,6 +51,12 @@ def review(record, full=False, fact_labels=None):
         summary["regression_checks"] = cp["regression_checks"]
     if cp.get("final", {}).get("exposure"):
         summary["final_exposure"] = cp["final"]["exposure"]
+    if "v2" in cp:
+        summary["v2"] = {
+            "selection_version": cp["v2"]["policy"]["version"],
+            "phases": [{k: v for k, v in row.items() if k != "round_log"} for row in cp["v2"]["phases"]],
+            "changes": [{k: v for k, v in row.items() if k not in ("before_source", "after_source")}
+                        for row in cp["v2"]["changes"]]}
     if full:
         return {**summary, "checkpoint": cp}
     final = cp.get("final", {})
@@ -143,7 +150,7 @@ def optimizer_version():
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
                "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
-               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
+               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "v2.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({p.name: p.read_text() for p in files})
@@ -365,6 +372,37 @@ async def run(args, store):
             "requests_by_role": store.requests_by_role(record["id"])}
 
 
+async def run_two_layer(args, store):
+    manifest = resolve_layers(load(args.manifest))
+    tasks = [resolve_layers(load(path)) for path in args.meta_task]
+    validate_v2(manifest, tasks, args.phases, args.rounds)
+    if args.patience < 1 or args.meta_max_calls < 1:
+        raise ValueError("--patience and --meta-max-calls must be positive")
+    cfg = {"model": args.model, "rounds": args.rounds, "max_calls": args.max_calls, "concurrency": args.concurrency,
+           "optimizer_version": optimizer_version(), "patience": args.patience,
+           "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls}}
+    record = store.begin(manifest["project"], manifest, cfg)
+    if record["status"] == "running":
+        run_id = record["id"]
+        print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
+        model = AzureModel(env_file=args.env_file, model=args.model, concurrency=args.concurrency,
+                           max_calls=max(0, args.max_calls - store.attempts(run_id)),
+                           on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
+                           on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts))
+
+        def bench_call():
+            # Every benchmark arm gets its own client, so both selection functions have the same request budget.
+            return AzureModel(env_file=args.env_file, model=args.model, concurrency=args.concurrency,
+                              max_calls=args.meta_max_calls)
+
+        with tracing_context(enabled=False):
+            async with open_checkpointer(store.path) as saver:
+                record = await run_v2(model, record["manifest"], store, record, phases=args.phases, rounds=args.rounds,
+                                      tasks=tasks, bench_call=bench_call, patience=args.patience, checkpointer=saver)
+    return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
+            "requests_by_role": store.requests_by_role(record["id"])}
+
+
 def main():
     parser = argparse.ArgumentParser(description="범용 RSI 실험 및 승인")
     parser.add_argument("--db", type=Path, default=Path(".rsi/runs.sqlite"))
@@ -390,6 +428,19 @@ def main():
                          help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
     run_cmd.add_argument("--parameters", action="append", type=Path, default=[],
                          help="배포별 단가, 역할별 모델 설정 또는 calibrate-parameters 결과 JSON")
+    two = sub.add_parser("run-v2", help="v2: 개발 사례만으로 Phase를 반복하고 Phase 사이에 RSI 선택 코드를 한 번 검증해 교체")
+    two.add_argument("manifest", type=Path)
+    two.add_argument("--phases", type=int, choices=range(1, MAX_PHASES + 1), default=2, metavar=f"1..{MAX_PHASES}")
+    two.add_argument("--rounds", type=int, choices=range(1, MAX_PHASE_ROUNDS + 1), default=MAX_PHASE_ROUNDS,
+                     metavar=f"1..{MAX_PHASE_ROUNDS}", help="Phase당 회차 수의 상한")
+    two.add_argument("--patience", type=int, default=DEFAULT_PATIENCE, metavar="N")
+    two.add_argument("--max-calls", type=int, default=300, help="대상 과제의 전체 요청 예산 (모든 Phase와 최종 확인 포함)")
+    two.add_argument("--meta-task", action="append", type=Path, default=[], metavar="MANIFEST",
+                     help="선택 코드 비교에 쓰는 독립 과제 (초기 파이프라인 포함). 없으면 코드 변경을 건너뜀")
+    two.add_argument("--meta-max-calls", type=int, default=150, help="비교 실행 하나(과제×코드 버전)의 요청 예산")
+    two.add_argument("--concurrency", type=int, default=4)
+    two.add_argument("--env-file", type=Path)
+    two.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
     tune = sub.add_parser("calibrate-parameters", help="같은 개발 예제에서 품질 기준을 충족하는 최저 추정비용 설정 선택")
     tune.add_argument("file", type=Path)
     tune.add_argument("--env-file", type=Path)
@@ -449,10 +500,14 @@ def main():
             data = asyncio.run(check_pool(args))
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return
-        if args.command != "run" and not args.db.expanduser().is_file():
+        if args.command not in ("run", "run-v2") and not args.db.expanduser().is_file():
             raise ValueError(f"Run database not found: {args.db}")
-        with Store(args.db, read_only=args.command not in {"run", "decide"}) as store:
-            if args.command == "run":
+        with Store(args.db, read_only=args.command not in {"run", "run-v2", "decide"}) as store:
+            if args.command == "run-v2":
+                if min(args.max_calls, args.concurrency) < 1:
+                    raise ValueError("max-calls and concurrency must be positive")
+                data = asyncio.run(run_two_layer(args, store))
+            elif args.command == "run":
                 if min(args.max_calls, args.concurrency) < 1:
                     raise ValueError("max-calls and concurrency must be positive")
                 data = asyncio.run(run(args, store))

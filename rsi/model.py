@@ -17,7 +17,7 @@ from .usage import cost_bounds, meter, reasoning_count, token_counts
 
 MODEL = "gpt-6.1-sol"
 PROMPT_DIR = Path(__file__).parent / "prompts"
-ROLES = frozenset(["TASK", "CONTROL", "R9_reference", "DIAGNOSTIC_JUDGE", "PLAN_REVIEW", "STEP_REWARD", "META", "IMPORT", "AXIS_REVIEW"] + [f"R{i}" for i in range(1, 11)])
+ROLES = frozenset(["TASK", "CONTROL", "R9_reference", "DIAGNOSTIC_JUDGE", "PLAN_REVIEW", "STEP_REWARD", "META", "IMPORT", "AXIS_REVIEW", "WEIGHTS", "POLICY"] + [f"R{i}" for i in range(1, 11)])
 
 
 # A run parameter decides whether the roles that plan and write pipeline prompts receive this one sentence.

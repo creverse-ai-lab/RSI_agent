@@ -25,10 +25,10 @@ from .regression_checks import learn_regression_checks, regression_failures
 from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, trace_task_calls, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
-from .sandbox import verify_new_code
+from .sandbox import CodeStepError, run_calls, verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, grading_evidence,
-                          is_ready, readiness, run_score, same_output, validate_full_score_exception, verify_pair)
+                          is_ready, item_weights, readiness, run_score, same_output, validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import independent_frozen_diagnostic, scoped_hold
 from .trial import ReservedCalls, case_cost, final_evaluation_cost, left
@@ -212,6 +212,16 @@ def comparison(base, trial):
                           "evidence_gaps": [*a.get("evidence_gaps", []), *b.get("evidence_gaps", [])],
                           "before": before["output"], "after": after["output"]}
             continue
+        if "applicable" in a and "applicable" in b and set(a["applicable"]) != set(b["applicable"]):
+            # Weighted scores of one input are comparable only over the same criteria.
+            pairs[key] = {"rubric_gaps": ["The grader applied different criteria to two outputs of the same input."],
+                          "evidence_gaps": [], "before": before["output"], "after": after["output"]}
+            continue
+        if ("applicable" in a and "applicable" in b and a["score"] != b["score"]
+                and same_output(before["output"], after["output"])):
+            pairs[key] = {"rubric_gaps": ["An unchanged output received different weighted scores."],
+                          "evidence_gaps": [], "before": before["output"], "after": after["output"]}
+            continue
         extra = [v for v in b["violations"] if v not in a["violations"]]
         old, new = readiness(a), readiness(b)
         pairs[key] = {"delta": b["score"] - a["score"], "new_violations": extra,
@@ -244,6 +254,36 @@ def selection_rank(key, result):
     """Order eligible candidates: mean score first, then the tie signals, then fewer model calls."""
     return (result["mean_gain"], result.get("readiness_gain", 0), result.get("resolved_violations", 0),
             result.get("criteria_gain", 0), -result["task_calls"], key)
+
+
+# The optimizer's replaceable selection code (v2). It runs in the code-step sandbox, sees only these numbers for
+# the candidates that already passed every eligibility check, and may answer only with one of their IDs.
+POLICY_FIELDS = ("mean_gain", "readiness_gain", "resolved_violations", "criteria_gain", "task_calls")
+DEFAULT_POLICY = """def run(candidates):
+    best = max(candidates, key=lambda c: (c["mean_gain"], c["readiness_gain"], c["resolved_violations"],
+                                          c["criteria_gain"], -c["task_calls"], c["id"]))
+    return best["id"]
+"""
+
+
+def policy_rows(keys, results):
+    rows = []
+    for key in sorted(keys):
+        result = results[key]["comparison"]
+        rows.append({"id": key, **{field: result.get(field, 0) for field in POLICY_FIELDS},
+                     "improvements": result["improvements"],
+                     "improved_cases": sum(pair.get("delta", 0) > 0 for pair in result["pairs"].values()),
+                     "pipeline_chars": len(json.dumps(results[key]["pipeline"], ensure_ascii=False, sort_keys=True))})
+    return rows
+
+
+async def policy_choice(source, rows):
+    [reply] = await run_calls(source, [[rows]])
+    if "error" in reply:
+        raise CodeStepError(f"selection code failed: {reply['error']}")
+    if not isinstance(reply["ok"], str) or reply["ok"] not in [row["id"] for row in rows]:
+        raise CodeStepError("selection code must return the id of one offered candidate")
+    return reply["ok"]
 
 
 async def rescore_outputs(call, spec, dev, arms):
@@ -354,8 +394,12 @@ MAX_ROUNDS = 10
 DEFAULT_PATIENCE = 2
 
 
-def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None, patience=DEFAULT_PATIENCE):
+def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None, patience=DEFAULT_PATIENCE,
+                select_policy=None, dev_only=False, weighted=False):
     """Each completed node commits its entire boundary before scheduling the next.
+
+    The last three options belong to v2 (rsi.v2): `select_policy` is selection code run in the sandbox,
+    `dev_only` ends the graph where final verification would start, and `weighted` freezes criterion weights.
 
     With a checkpointer the graph ends in an approval node that pauses for a person's decision
     (interrupt) and is resumed with Command(resume="approve" | "hold" | "reject") on the same thread.
@@ -438,6 +482,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                     case_facts[case["id"]] = result
         if spec["metric"] == "semantic":
             spec["scoring_sheet"] = build_scoring_sheet(spec)
+            if weighted:
+                if "weights" in spec and manifest.get("weights", spec["weights"]) != spec["weights"]:
+                    raise ValueError("Explicit weights conflict with the frozen evaluation specification")
+                spec["weights"] = await item_weights(call, spec, spec.get("weights", manifest.get("weights")), examples)
         elif features["evalgen"]:
             try:
                 spec["scoring_sheet"] = build_scoring_sheet(spec)
@@ -537,7 +585,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         """One Send per scheduled case; a round with no scheduled case goes straight to collection."""
         cp, context = state["checkpoint"], state["round_context"]
         if cp["phase"] == "finalize":
-            return "finalize"
+            return final_stage
         # What earlier rounds measured is the same for every case; only the case's own row differs.
         earlier = []
         for previous in cp["rounds"]:
@@ -716,6 +764,12 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                       "unresolved": issues, "reason": "공통 파이프라인의 미해결 채점 기준을 유지합니다.",
                       "version_after": cp["spec"].get("rubric_version", 1)}
             new_spec = cp["spec"]
+        if report["status"] == "revised" and "weights" in cp["spec"]:
+            # Frozen weights cover exactly the initial criteria, so a new criterion waits for a person.
+            report = {**report, "status": "unresolved", "proposed_version": report["version_after"],
+                      "version_after": report["version_before"], "unresolved": report.get("unresolved", []),
+                      "reason": "The weighted evaluation specification is frozen; the proposed criterion needs a person's decision."}
+            new_spec = cp["spec"]
         phase = "rescore" if report["status"] == "revised" else "verify_evaluator"
         return commit(cp, phase, rubric_audit=report, proposed_spec=new_spec)
 
@@ -845,10 +899,19 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if pair_issues and not eligible:
             judge_issues.extend(f"{key[:12]}/{reason}" for key, reason in pair_issues.items())
         withheld = unresolved or budget_stopped or bool(judge_issues)
+        policy_record = None
         if joint:
             selected = max(eligible, key=lambda k: joint_rank(k, results[k]["comparison"]), default=None)
         else:
             selected = max(eligible, key=lambda k: selection_rank(k, results[k]["comparison"]), default=None)
+            if select_policy is not None and len(eligible) > 1:
+                policy_record = {"offered": policy_rows(eligible, results)}
+                try:
+                    selected = await policy_choice(select_policy, policy_record["offered"])
+                except CodeStepError as error:
+                    # The built-in order stands, and the failure counts against this selection code.
+                    policy_record["error"] = str(error)
+                policy_record["chosen"] = selected
         chosen = cp if withheld else results.get(selected, base)
         number = len(cp["rounds"]) + 1
         rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"),
@@ -860,6 +923,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                                   "selected": None if withheld else digest(chosen["pipeline"]),
                                   "rubric_audit": report, "rubric_version": cp["spec"].get("rubric_version", 1),
                                   "provisional_comparisons": provisional}]
+        if policy_record:
+            rounds[-1]["selection_policy"] = policy_record
         if joint:
             winner = results[selected]["comparison"] if selected is not None and not withheld else {}
             rounds[-1]["joint_search"] = {**cp.get("joint_round", {}), "selected": rounds[-1]["selected"],
@@ -901,13 +966,15 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         streak = next((count for count, rd in enumerate(reversed(rounds)) if rd.get("improved")), len(rounds))
         # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
         stalled = (not withheld and streak >= patience
-                   and any(not is_ready(run) for run in chosen["runs"].values()))
+                   and (weighted or any(not is_ready(run) for run in chosen["runs"].values())))
         # With an exact metric, once every development case matches its reference another round can only
         # re-diagnose solved cases. A semantic rubric can still be amended by a later audit, and a cost search
         # may still look for a cheaper setting, so both keep their own stopping rules.
-        solved = (not withheld and not joint and cp["spec"]["metric"] == "exact" and bool(chosen["runs"])
+        solved = (not withheld and not joint and (weighted or cp["spec"]["metric"] == "exact") and bool(chosen["runs"])
                   and all(is_ready(run) and run_score(run) == 1 for run in chosen["runs"].values()))
         rounds[-1]["solved"] = solved
+        if solved:
+            stalled = False
         stop = ((withheld and not held_scopes) or number >= max_rounds or stalled or solved or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
@@ -1129,16 +1196,18 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         graph.add_node(name, reserve_final(fn, preserve_audit=name in before_audit) if name in exploration else fn)
     graph.add_node("case", case)
     graph.add_node("collect", collect)
+    final_stage = END if dev_only else "finalize"
+
     def next_stage(state):
         phase = state["checkpoint"].get("phase", "specify")
         # A run saved before step search was removed resumes at the stage that followed it.
-        return "audit_rubric" if phase == "step_search" else phase
-    graph.add_conditional_edges(START, next_stage, {k: k for k in stages})
+        return "audit_rubric" if phase == "step_search" else final_stage if phase == "finalize" else phase
+    graph.add_conditional_edges(START, next_stage, {**{k: k for k in stages}, END: END})
     graph.add_conditional_edges("specify", next_stage, {k: k for k in ("axis_review", "baseline")})
     graph.add_edge("axis_review", "baseline")
     graph.add_conditional_edges("baseline", next_stage, {k: k for k in ("learn_checks", "swarm")})
     graph.add_edge("learn_checks", "swarm")
-    graph.add_conditional_edges("swarm", fan_out, ["case", "collect", "finalize"])
+    graph.add_conditional_edges("swarm", fan_out, ["case", "collect", final_stage])
     graph.add_edge("case", "collect")
     graph.add_edge("collect", "compare")
     graph.add_edge("compare", "compose")
@@ -1148,8 +1217,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     graph.add_conditional_edges("audit_rubric", next_stage, {k: k for k in ("rescore", "verify_evaluator")})
     graph.add_edge("rescore", "verify_evaluator")
     graph.add_edge("verify_evaluator", "select")
-    graph.add_conditional_edges("select", next_stage, {k: k for k in ("swarm", "held_diagnostics", "finalize")})
-    graph.add_conditional_edges("held_diagnostics", next_stage, {k: k for k in ("held_diagnostics", "finalize")})
+    graph.add_conditional_edges("select", next_stage, {k: k for k in ("swarm", "held_diagnostics", final_stage)})
+    graph.add_conditional_edges("held_diagnostics", next_stage, {k: k for k in ("held_diagnostics", final_stage)})
     graph.add_edge("finalize", "freeze_pool")
     graph.add_edge("freeze_pool", "pool_select")
     graph.add_conditional_edges("pool_select", next_stage, {k: k for k in ("generate_controls", "pool_audit")})

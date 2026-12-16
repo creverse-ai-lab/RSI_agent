@@ -2,6 +2,28 @@
 
 v2의 목표는 같은 초기 파이프라인과 예산에서 RSI가 이전 버전보다 더 좋은 수정 결과를 내는지 검증하는 것이다. 개발은 `v2`에서 진행한다. `archive/v1`의 7b95daf를 비교 기준으로 두고 안정화 후에만 `main`에 통합한다.
 
+## 개발판 실행
+
+저장소 루트에서 아래 테스트로 모델 호출 없이 두 Phase의 정책 채택과 기각을 재현할 수 있다. 실제 모델의 성능 향상은 아직 측정하지 않았다.
+
+```bash
+.venv/bin/python -m unittest tests.test_v2
+```
+
+Azure 설정이 있는 환경에서 다음 명령은 실제 모델을 호출한다. 기존 실행 기록과 분리하려면 별도 DB를 지정한다.
+
+```bash
+.venv/bin/python -m rsi --db .rsi/v2.sqlite run-v2 examples/trim.json \
+  --meta-task examples/code-step.json --phases 2 --rounds 5 --patience 2 \
+  --max-calls 300 --meta-max-calls 150
+.venv/bin/python -m rsi --db .rsi/v2.sqlite review RUN_ID --full
+```
+
+- `--phases`는 1~3, `--rounds`는 1~5다. 사용자 과제의 전체 요청 한도와 META 과제별 각 정책의 요청 한도는 별개다. 이 예제의 상한은 사용자 과제 300회와 독립 과제 2개 정책 각 150회를 합한 600회다. META 모델 사용량은 완료된 비교의 `v2.changes[].benchmark[].usage`에 별도로 기록한다.
+- 위 예제는 정확 일치 채점과 CLI 동작 확인용이다. 의미 채점은 매니페스트에 `"metric": "semantic"`을 지정한다. 최초 설계 시 R1과 R2가 정한 항목에 WEIGHTS가 가중치를 배분한다. 직접 지정하려면 채점표의 모든 항목 ID를 포함한 `"weights": {"G1": 0.7, "P1": 0.3}` 같은 매핑을 제공한다. 잘못된 가중치는 오류로 처리한다.
+- 정책 비교는 다음 Phase가 남고, 현재 Phase에서 적격 후보가 둘 이상인 선택이 있었으며, `--meta-task`로 독립 과제를 제공했을 때만 진행한다. 단순 과제는 첫 Phase에서 해결될 수 있다. 독립 과제를 추가하려면 옵션을 반복한다. `joint_search`와 `rsi_model_search`는 v2에서 함께 사용할 수 없다.
+- 교체 대상은 적격 후보의 순위를 결정하는 Python 함수 하나다. 채택된 코드는 해당 실행의 다음 Phase부터 쓰고 설치된 소스 파일은 덮어쓰지 않는다. 검증이 중단된 상태로 재개하면 중복 호출을 피하기 위해 기존 정책을 유지한다. 최종 파이프라인은 기존 `review`와 `decide` 절차로 승인한다.
+
 ## 한 번의 실행
 
 1. **평가 설계** — 최초 에이전트가 가이드와 설계 사례에서 평가 항목, 적용 범위, 채점 방법, 가중치, 필수 여부를 정한다. 사용자가 명시한 제약과 가중치를 우선한다. 개발 출력이나 최종 데이터는 보지 않는다.

@@ -1,0 +1,26 @@
+{
+  "project": "flight-tags",
+  "metric": "exact",
+  "research_features": "baseline",
+  "pipeline_form": "preserve",
+  "case_slots_per_round": 2,
+  "guide": "Return a normalized flight tag. First replace every non-overlapping double slash with one slash. Then replace every non-overlapping double vertical bar with one vertical bar. Do not change any other characters, spaces, leading zeros or case. Return the normalized tag as one string.",
+  "pipeline": {"steps": [
+    {"id": "raw", "op": "select", "sources": ["input"], "arg": "tag"},
+    {"id": "slash", "op": "replace", "sources": ["raw"], "arg": "[\"//\", \"//\"]"},
+    {"id": "pipe", "op": "replace", "sources": ["slash"], "arg": "[\"||\", \"||\"]"}
+  ]},
+  "design": [{"id": "ex-0", "input": {"tag": "AB//2||S"}, "expected": "AB/2|S"}],
+  "dev": [
+    {"id": "dev-0", "input": {"tag": "B//Y"}, "expected": "B/Y"},
+    {"id": "dev-1", "input": {"tag": "g||T"}, "expected": "g|T"},
+    {"id": "dev-2", "input": {"tag": "A/B|C"}, "expected": "A/B|C"}
+  ],
+  "final": [
+    {"id": "held-0", "input": {"tag": "QQ//07||T"}, "expected": "QQ/07|T"},
+    {"id": "held-1", "input": {"tag": "T||U//V"}, "expected": "T|U/V"},
+    {"id": "held-2", "input": {"tag": "A/B|x"}, "expected": "A/B|x"},
+    {"id": "held-3", "input": {"tag": "X//p||1//s||3"}, "expected": "X/p|1/s|3"}
+  ],
+  "meta_modules": ["composition"]
+}

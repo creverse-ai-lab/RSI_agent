@@ -16,6 +16,7 @@ from .optimization_layers import layer_budget, layer_enabled, resolve_layers, va
 from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
 from .parameters import calibrate, read_profiles
+from .policy_memory import MAX_SOURCES, load_policy_memory
 from .role_search import minimum_trials, search_roles, validate_role_search
 from .pipeline import execute
 from .store import Store
@@ -23,7 +24,7 @@ from .usage import price_rates
 from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
-from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, replay_v2, run_v2, validate_v2
+from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, provenance, replay_v2, run_v2, validate_v2
 from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, validate_manifest
 
 
@@ -59,7 +60,8 @@ def review(record, full=False, fact_labels=None):
             "versions": {name: row["version"] for name, row in policies.items()},
             "phases": [{k: v for k, v in row.items() if k != "round_log"} for row in cp["v2"]["phases"]],
             "changes": [{k: v for k, v in row.items() if k not in ("before_source", "after_source", "diff")}
-                        for row in cp["v2"]["changes"]]}
+                        for row in cp["v2"]["changes"]],
+            **({"policy_memory": cp["v2"]["policy_memory"]} if "policy_memory" in cp["v2"] else {})}
     if full:
         return {**summary, "checkpoint": cp}
     final = cp.get("final", {})
@@ -153,7 +155,7 @@ def optimizer_version():
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
                "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
-               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "v2.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
+               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "v2.py", "policy_memory.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({str(p.relative_to(PROMPT_DIR.parent.parent)): p.read_text() for p in files})
@@ -381,10 +383,19 @@ async def run_two_layer(args, store):
     validate_v2(manifest, tasks, args.phases, args.rounds, args.meta_cost_repeats)
     if args.patience < 1 or args.meta_max_calls < 1:
         raise ValueError("--patience and --meta-max-calls must be positive")
+    memory = None
+    if run_ids := getattr(args, "policy_memory_from", None):
+        # Checked before a run version is created, so a wrong source neither starts nor supersedes a run.
+        memory = await load_policy_memory(store, run_ids, manifest, tasks)
+        for latest in store.runs(manifest["project"], 1):
+            used = store.get(latest["id"])["config"].get("v2", {}).get("policy_memory", [])
+            if [row["run_id"] for row in used] == sorted(run_ids) and used != memory["sources"]:
+                raise ValueError("The evidence of a policy memory source changed since this run was started")
     cfg = {"model": args.model, "rounds": args.rounds, "max_calls": args.max_calls, "concurrency": args.concurrency,
            "optimizer_version": optimizer_version(), "patience": args.patience,
            "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls,
-                  "meta_cost_repeats": args.meta_cost_repeats}}
+                  "meta_cost_repeats": args.meta_cost_repeats, "provenance": digest(provenance(manifest, tasks, memory)),
+                  **({"policy_memory": memory["sources"]} if memory else {})}}
     record = store.begin(manifest["project"], manifest, cfg)
     if record["status"] == "running":
         run_id = record["id"]
@@ -402,7 +413,7 @@ async def run_two_layer(args, store):
             async with open_checkpointer(store.path) as saver:
                 record = await run_v2(model, record["manifest"], store, record, phases=args.phases, rounds=args.rounds,
                                       tasks=tasks, bench_call=bench_call, patience=args.patience, checkpointer=saver,
-                                      cost_repeats=args.meta_cost_repeats)
+                                      cost_repeats=args.meta_cost_repeats, memory=memory)
     return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
             "requests_by_role": store.requests_by_role(record["id"])}
 
@@ -444,6 +455,9 @@ def main():
     two.add_argument("--meta-max-calls", type=int, default=150, help="비교 실행 하나(과제×코드 버전)의 요청 예산")
     two.add_argument("--meta-cost-repeats", type=int, choices=COST_REPEATS, default=0,
                      help="품질이 같고 비용만 줄었을 때 전체 비교를 추가로 반복할 횟수. 0이면 비용만으로는 채택하지 않고 보류")
+    two.add_argument("--policy-memory-from", action="append", default=[], metavar="RUN_ID",
+                     help=f"같은 DB의 다른 과제에서 검증한 코드 변경을 제안의 참고 근거로 쓸 실행 (반복 지정, 최대 {MAX_SOURCES}개). "
+                          "채택하려면 이 실행의 독립 과제에서 다시 검증해야 함")
     two.add_argument("--concurrency", type=int, default=4)
     two.add_argument("--env-file", type=Path)
     two.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")

@@ -1,0 +1,27 @@
+{
+  "project": "voucher-cleanup",
+  "metric": "exact",
+  "research_features": "baseline",
+  "pipeline_form": "preserve",
+  "case_slots_per_round": 2,
+  "guide": "Normalize the voucher string in three named steps. Dash collapses each doubled hyphen to one hyphen, star collapses each doubled asterisk to one asterisk, and tilde collapses each doubled tilde to one tilde. Replace non-overlapping pairs once. Preserve spacing, case, all single separators and every other character. Return the normalized string.",
+  "pipeline": {"steps": [
+    {"id": "raw", "op": "select", "sources": ["input"], "arg": "voucher"},
+    {"id": "dash", "op": "replace", "sources": ["raw"], "arg": "[\"--\", \"--\"]"},
+    {"id": "star", "op": "replace", "sources": ["dash"], "arg": "[\"**\", \"**\"]"},
+    {"id": "tilde", "op": "replace", "sources": ["star"], "arg": "[\"~~\", \"~~\"]"}
+  ]},
+  "design": [{"id": "ex-0", "input": {"voucher": "J--K**Z~~12"}, "expected": "J-K*Z~12"}],
+  "dev": [
+    {"id": "dev-0", "input": {"voucher": "A--51"}, "expected": "A-51"},
+    {"id": "dev-1", "input": {"voucher": "D9**RD"}, "expected": "D9*RD"},
+    {"id": "dev-2", "input": {"voucher": "GX~~8"}, "expected": "GX~8"},
+    {"id": "dev-3", "input": {"voucher": "P0*Q-01"}, "expected": "P0*Q-01"}
+  ],
+  "final": [
+    {"id": "held-0", "input": {"voucher": "p--Q**x~~n"}, "expected": "p-Q*x~n"},
+    {"id": "held-1", "input": {"voucher": "R**S~~T"}, "expected": "R*S~T"},
+    {"id": "held-2", "input": {"voucher": "A--B--C"}, "expected": "A-B-C"},
+    {"id": "held-3", "input": {"voucher": "x-y*z~9"}, "expected": "x-y*z~9"}
+  ]
+}

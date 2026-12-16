@@ -473,11 +473,11 @@ class PolicySourceTest(unittest.IsolatedAsyncioTestCase):
                 shutil.copy(ROOT / name, d)
             with mock.patch("rsi.__main__.PROMPT_DIR", Path(d, "rsi/prompts")):
                 seen = {optimizer_version()}
-                for name in (*(f"policies/{module}.py" for module in MODULES), "composition.py", "v2.py", "prompts/V2_R6.md"):
+                for name in (*(f"policies/{module}.py" for module in MODULES), "composition.py", "v2.py", "policy_memory.py", "prompts/V2_R6.md"):
                     with Path(d, "rsi", name).open("a") as file:
                         file.write("# changed\n")
                     seen.add(optimizer_version())
-        self.assertEqual(len(seen), 7)
+        self.assertEqual(len(seen), 8)
 
 
 class PlanningRuleTest(unittest.IsolatedAsyncioTestCase):

@@ -215,6 +215,7 @@ class AzureModel:
                                    for role in ("R8", "PLAN_REVIEW")}
         # v2 states the format of a repair plan more exactly; v1 requests keep their instructions.
         self.planning_instructions = (PROMPT_DIR / "V2_R6.md").read_text(encoding="utf-8") if v2_planning else None
+        self.transfer_instructions = (PROMPT_DIR / "POLICY_TRANSFER.md").read_text(encoding="utf-8")
         self.strategy = load_strategy() if strategy is None else check_strategy(strategy)
         for role, rows in self.strategy["notes"].items():
             if rows:
@@ -294,6 +295,8 @@ class AzureModel:
         if ((role == "R8" and "composition_scope" in payload)
                 or (role == "PLAN_REVIEW" and any("composition_scope" in row for row in payload.get("items", ())))):
             instructions += "\n" + self.joint_instructions[role]
+        if role == "POLICY" and "transfer" in payload:
+            instructions += "\n" + self.transfer_instructions
         if self.planning_instructions and role == "R6" and payload.get("mode") in ("plan_confirmed_items", "replan_blocked_item"):
             instructions += "\n" + self.planning_instructions
             if payload["mode"] == "plan_confirmed_items" and payload.get("checklist"):

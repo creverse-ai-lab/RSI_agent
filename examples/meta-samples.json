@@ -1,0 +1,26 @@
+{
+  "project": "sample-reference",
+  "metric": "exact",
+  "research_features": "baseline",
+  "pipeline_form": "preserve",
+  "case_slots_per_round": 2,
+  "guide": "Clean a sample reference by collapsing each doubled number sign to one number sign in the hash step, and each doubled hyphen to one hyphen in the dash step. Make one pass per step over non-overlapping pairs. Keep spaces and letter case. Return only the corrected reference.",
+  "pipeline": {"steps": [
+    {"id": "raw", "op": "select", "sources": ["input"], "arg": "ref"},
+    {"id": "hash", "op": "replace", "sources": ["raw"], "arg": "[\"##\", \"##\"]"},
+    {"id": "dash", "op": "replace", "sources": ["hash"], "arg": "[\"--\", \"--\"]"}
+  ]},
+  "design": [{"id": "ex-0", "input": {"ref": "AA##2--Q"}, "expected": "AA#2-Q"}],
+  "dev": [
+    {"id": "dev-0", "input": {"ref": "A##Y"}, "expected": "A#Y"},
+    {"id": "dev-1", "input": {"ref": "K--07"}, "expected": "K-07"},
+    {"id": "dev-2", "input": {"ref": "J-Q#v"}, "expected": "J-Q#v"}
+  ],
+  "final": [
+    {"id": "held-0", "input": {"ref": "Q##80--u"}, "expected": "Q#80-u"},
+    {"id": "held-1", "input": {"ref": "S--n##K"}, "expected": "S-n#K"},
+    {"id": "held-2", "input": {"ref": "H#N-q"}, "expected": "H#N-q"},
+    {"id": "held-3", "input": {"ref": "X##8--1##I--M"}, "expected": "X#8-1#I-M"}
+  ],
+  "meta_modules": ["composition"]
+}

@@ -1,0 +1,27 @@
+{
+  "project": "music-tracks",
+  "metric": "exact",
+  "research_features": "baseline",
+  "pipeline_form": "preserve",
+  "case_slots_per_round": 2,
+  "guide": "Normalize a track name using three stages. The dot stage must replace doubled periods with single periods, the plus stage must replace doubled plus signs with single plus signs, and the colon stage must replace doubled colons with single colons. Each stage makes one pass over non-overlapping pairs. Return one string preserving case, spacing, leading zeros and all unrelated characters.",
+  "pipeline": {"steps": [
+    {"id": "raw", "op": "select", "sources": ["input"], "arg": "track"},
+    {"id": "dot", "op": "replace", "sources": ["raw"], "arg": "[\"..\", \"..\"]"},
+    {"id": "plus", "op": "replace", "sources": ["dot"], "arg": "[\"++\", \"++\"]"},
+    {"id": "colon", "op": "replace", "sources": ["plus"], "arg": "[\"::\", \"::\"]"}
+  ]},
+  "design": [{"id": "ex-0", "input": {"track": "i..j++k::l"}, "expected": "i.j+k:l"}],
+  "dev": [
+    {"id": "dev-0", "input": {"track": "AA..v02"}, "expected": "AA.v02"},
+    {"id": "dev-1", "input": {"track": "m++N"}, "expected": "m+N"},
+    {"id": "dev-2", "input": {"track": "L::RC"}, "expected": "L:RC"},
+    {"id": "dev-3", "input": {"track": "m.v+1:a"}, "expected": "m.v+1:a"}
+  ],
+  "final": [
+    {"id": "held-0", "input": {"track": "op..2++04::R"}, "expected": "op.2+04:R"},
+    {"id": "held-1", "input": {"track": "A++Q::R"}, "expected": "A+Q:R"},
+    {"id": "held-2", "input": {"track": "notes..K..3"}, "expected": "notes.K.3"},
+    {"id": "held-3", "input": {"track": "live.1:x+y"}, "expected": "live.1:x+y"}
+  ]
+}

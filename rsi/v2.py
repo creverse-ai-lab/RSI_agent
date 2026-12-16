@@ -8,9 +8,11 @@ a cited decision changes, the code in force and the proposal each run Layer 1 on
 tasks, from one shared state just before the module decides and with equal remaining requests. The module is replaced
 only when the held-back cases of those tasks improve, both arms answered the same input differently, and none
 regresses, or when repeated comparisons show equal quality at a lower cost. The comparison never starts another
-Layer 2. The proposed code runs only in the code-step sandbox; grading, weights, audits, protected paths, budgets, benchmark data and this promotion rule are outside what
-it can reach. The final cases of the task being optimized are evaluated once, after the last phase, by the unchanged
-v1 final stages.
+Layer 2. A run may name earlier runs of other tasks (rsi.policy_memory); their verified edits are tried on the current
+decisions and can be proposed again, but pass every check here like a new edit. The proposed code runs only in the
+code-step sandbox; grading, weights, audits, protected paths, budgets, benchmark data and this promotion rule are
+outside what it can reach. The final cases of the task being optimized are evaluated once, after the last phase, by the
+unchanged v1 final stages.
 """
 import ast
 import difflib
@@ -51,10 +53,12 @@ PASSING = (*EXERCISED, "unverified")
 USAGE = {"attempts", "input_tokens", "output_tokens"}
 MAX_INCIDENTS = 12  # per module, in one proposal request
 MAX_ALTERNATIVES = 3  # composition answers listed per incident
+MAX_TRANSFERS = 3  # earlier results shown per module, in one proposal request
 # What the proposal request may show of a decision.
 INCIDENT_FIELDS = ("id", "offered", "chosen", "alternatives", "outcome", "policy_failed")
 REASONS = ("hypothesis", "expected_effect", "regression_risk", "falsifier")
 PROPOSAL_FIELDS = {"module", "base_version", "base_sha256", "before", "after", "incidents", *REASONS}
+REUSE_FIELDS = PROPOSAL_FIELDS - {"before", "after"} | {"reuse_id"}
 
 
 def _repairs(*rows):
@@ -103,6 +107,28 @@ CONTRACT_INPUTS = {
         _candidates(*((n % 4 / 4, n % 3, n % 2, n % 5, 1 + n % 6) for n in range(16)))]}
 
 
+def fingerprint(project):
+    """What identifies a task, as digests: its name and the inputs and source IDs of every split."""
+    cases = [case for split in ("design", "dev", "final", "frozen_controls") for case in project.get(split, [])]
+    return {"project": digest(project["project"]), "inputs": sorted({digest(case["input"]) for case in cases}),
+            "source_ids": sorted({digest(case["source_id"]) for case in cases if "source_id" in case})}
+
+
+def overlaps(one, other):
+    return one["project"] == other["project"] or any(set(one[key]) & set(other[key]) for key in ("inputs", "source_ids"))
+
+
+def provenance(manifest, tasks, memory=None):
+    """The tasks that the module changes of a run can depend on, including those behind the edits it was offered."""
+    own = {"target": fingerprint(manifest), "meta": [fingerprint(task) for task in tasks], "inherited": []}
+    if memory:
+        # A caller of run_v2 may preload evidence and then change the tasks before starting the graph.
+        if memory.get("for_tasks") != digest(own):
+            raise ValueError("Policy memory must match the tasks it was started with")
+        own["inherited"] = memory["tasks"]
+    return own
+
+
 def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
     if type(phases) is not int or not 1 <= phases <= MAX_PHASES:
         raise ValueError(f"phases must be between 1 and {MAX_PHASES}")
@@ -111,17 +137,8 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
     if type(cost_repeats) is not int or cost_repeats not in COST_REPEATS:
         raise ValueError(f"cost repeats must be one of {COST_REPEATS}")
 
-    def inputs(data):
-        seen = set()
-        for split in ("design", "dev", "final", "frozen_controls"):
-            for case in data.get(split, []):
-                seen.add(("input", digest(case["input"])))
-                if "source_id" in case:
-                    seen.add(("source", digest(case["source_id"])))
-        return seen
-
     validate_manifest(manifest)
-    names, own = [manifest["project"]], inputs(manifest)
+    known = [fingerprint(manifest)]
     for task in tasks:
         validate_manifest(task)
         if task.get("pipeline") is None:
@@ -133,11 +150,10 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
             if (not isinstance(modules, list) or not modules or not all(isinstance(name, str) for name in modules)
                     or len(set(modules)) != len(modules) or not set(modules) <= MODULES.keys()):
                 raise ValueError(f"meta_modules must list distinct modules among: {', '.join(MODULES)}")
-        identities = inputs(task)
-        if task["project"] in names or identities & own:
+        identity = fingerprint(task)
+        if any(overlaps(identity, other) for other in known):
             raise ValueError("Benchmark tasks must be independent of the optimized task and of each other")
-        own.update(identities)
-        names.append(task["project"])
+        known.append(identity)
     if any("joint_search" in data or "rsi_model_search" in data for data in (manifest, *tasks)):
         raise ValueError("v2 does not combine with joint_search or rsi_model_search")
 
@@ -487,38 +503,48 @@ def _diff(file, before, after):
     return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
 
 
-def _proposal(reply, citable, policies):
-    """Check one reply against the evidence and source that were offered, and apply its edit to a copy."""
+def _proposal(reply, citable, policies, offers):
+    """Check one reply against the evidence, source and earlier edits that were offered, and apply its edit to a copy."""
     if not isinstance(reply, dict) or "module" not in reply:
         raise ValueError("POLICY must return a module")
     module = reply["module"]
     if not isinstance(module, str) or module not in citable:
         raise ValueError("the module has no decision with a testable alternative")
-    if set(reply) != PROPOSAL_FIELDS:
-        raise ValueError(f"missing or unsupported fields: {', '.join(sorted(set(reply) ^ PROPOSAL_FIELDS))}")
+    fields = REUSE_FIELDS if offers and "reuse_id" in reply else PROPOSAL_FIELDS
+    if set(reply) != fields:
+        raise ValueError(f"missing or unsupported fields: {', '.join(sorted(set(reply) ^ fields))}")
     for field in REASONS:
         if not isinstance(reply[field], str) or not reply[field].strip():
             raise ValueError(f"POLICY must state {field}")
     cited, known = reply["incidents"], {row["id"] for row in citable[module]}
+    if fields is REUSE_FIELDS:
+        offer = offers.get(reply["reuse_id"]) if isinstance(reply["reuse_id"], str) else None
+        if offer is None or offer["module"] != module:
+            raise ValueError(f"the reuse_id was not offered for {module}")
+        known = set(offer["incidents"])
     if (not isinstance(cited, list) or not cited or not all(isinstance(key, str) for key in cited)
             or len(set(cited)) != len(cited) or not set(cited) <= known):
         raise ValueError(f"the cited incidents must be offered decisions of {module}")
     version, source = policies[module]["version"], policies[module]["source"]
     if type(reply["base_version"]) is not int or (reply["base_version"], reply["base_sha256"]) != (version, _sha256(source)):
         raise ValueError(f"the edit is not based on the current {module} source")
-    before, after = reply["before"], reply["after"]
-    if not isinstance(before, str) or not before or not isinstance(after, str):
-        raise ValueError("before must be non-empty text and after must be text")
-    start = source.find(before)
-    if start < 0 or start != source.rfind(before):
-        raise ValueError("before must match exactly one place in the current source")
-    changed = source[:start] + after + source[start + len(before):]
+    if fields is REUSE_FIELDS:
+        changed = offer["after_source"]
+    else:
+        before, after = reply["before"], reply["after"]
+        if not isinstance(before, str) or not before or not isinstance(after, str):
+            raise ValueError("before must be non-empty text and after must be text")
+        start = source.find(before)
+        if start < 0 or start != source.rfind(before):
+            raise ValueError("before must match exactly one place in the current source")
+        changed = source[:start] + after + source[start + len(before):]
     if changed.strip() == source.strip():
         raise ValueError("the edit changes nothing")
     file = f"rsi/policies/{module}.py"
     return {"module": module, "file": file, "from_version": version, "before_sha256": _sha256(source),
             "after_sha256": _sha256(changed), "diff": _diff(file, source, changed), "before_source": source,
-            "after_source": changed, "incidents": cited, **{field: reply[field].strip() for field in REASONS}}
+            "after_source": changed, "incidents": cited, **{field: reply[field].strip() for field in REASONS},
+            **({"reuse_id": reply["reuse_id"]} if fields is REUSE_FIELDS else {})}
 
 
 def _check_edited(before, after):
@@ -541,6 +567,111 @@ async def _repeated(choose, source, offered):
     return answer
 
 
+async def _decide_both(module, before, after, incident):
+    """What the source in force and another one decide on one recorded input."""
+    choose = MODULES[module][1]
+    try:
+        now = await choose(before, incident["offered"])
+    except CodeStepError:
+        now = incident["chosen"]  # What the built-in decision did when this code failed.
+    return (_decision(module, incident, now),
+            _decision(module, incident, await _repeated(choose, after, incident["offered"])))
+
+
+def incident_pattern(module, incident):
+    """The structure that two incidents of different tasks must share before one can inform the other."""
+    offered, outcome = incident["offered"], incident["outcome"]
+    if module == "composition":
+        failed = [audit for audit in outcome["audits"] if not audit["passed"]]
+        return {"audit": incident["chosen"]["audit"], "status": outcome["status"],
+                "conflicts": any(row["conflicts_with"] for row in offered),
+                "failed_checks": [name for name, hit in (
+                    ("items", any(set(audit["items"]) - {"reflected"} for audit in failed)),
+                    ("side_effects", any(audit["side_effects"] for audit in failed)),
+                    ("protected_paths", any(audit["protected_paths_changed"] for audit in failed))) if hit]}
+    if module == "planning":
+        step = {row["id"]: row["edit_step_index"] for row in offered}
+        result = {row["id"]: row["outcome"] for row in outcome["repairs"]}
+        shared = [pair for pair in combinations(incident["chosen"], 2) if step[pair[0]] is not None and step[pair[0]] == step[pair[1]]]
+        return {"same_step": bool(shared), "dependencies": any(row["after"] for row in offered),
+                "accepted": "verified" in result.values(),
+                "lost_behind_accepted": any(result.get(first) == "verified" and result.get(second) not in ("verified", "covered")
+                                            for first, second in shared),
+                "rejected_at": sorted({str(row["stage"]) for row in outcome["repairs"] if row["outcome"] == "rejected"})}
+    chosen = next(row for row in offered if row["id"] == incident["chosen"])
+    quality = ("mean_gain", "readiness_gain", "resolved_violations", "criteria_gain")
+    return {"quality_differs": len({tuple(row[name] for name in quality) for row in offered}) > 1,
+            "largest_gain": chosen["mean_gain"] == max(row["mean_gain"] for row in offered),
+            "fewest_calls": chosen["task_calls"] == min(row["task_calls"] for row in offered),
+            "smallest": chosen["pipeline_chars"] == min(row["pipeline_chars"] for row in offered),
+            "improved": outcome["improved"]}
+
+
+async def _transfers(memory, citable, policies, changes):
+    """Try the edits of other runs on the current incidents they fit. Returns (rows to show, reusable edits by id, trace).
+
+    A row holds only counts and what the current input leads to; where an edit came from stays in the trace.
+    """
+    tried = {(row.get("module", "selection"), row["after_source"].strip()) for row in changes if "after_source" in row}
+    failed = {edit["after_sha256"] for edit in memory["edits"] if edit.get("rolled_back")}
+    groups, trace = {}, []
+    for edit in memory["edits"]:
+        module = edit["module"]
+        entry = {"run_id": edit["run_id"], "phase": edit["phase"], "module": module, "use": "excluded"}
+        trace.append(entry)
+        if edit["use"] == "excluded":
+            entry["reason"] = edit["reason"]
+            continue
+        rows = [row for row in citable.get(module, []) if incident_pattern(module, row) in edit["patterns"]]
+        before, after = policies[module]["source"], edit["after_source"]
+        if edit["before_sha256"] != _sha256(before):
+            entry["reason"] = "other_base_source"
+        elif (module, after.strip()) in tried:
+            entry["reason"] = "already_tried"
+        elif not rows:
+            entry["reason"] = "no_matching_incident"
+        else:
+            try:
+                _check_edited(before, after)
+                pairs = [(row, *await _decide_both(module, before, after, row)) for row in rows]
+            except (ValueError, OSError):
+                entry["reason"] = "not_executable"
+                continue
+            effects = [{"incident": row["id"], "pattern": incident_pattern(module, row), "current": now, "earlier_edit": new}
+                       for row, now, new in pairs if new != now]
+            if effects:
+                # Different edits with the same effect here are one piece of advice.
+                groups.setdefault((module, digest(effects)), (effects, []))[1].append((edit, entry))
+            else:
+                entry["reason"] = "same_decision"
+    shown, offers, ranked = [], {}, []
+    for (module, _), (effects, members) in groups.items():
+        # Tasks are counted once, however many runs or edits were compared on them.
+        counts = {name: len({key for edit, _ in members for key in edit[name]}) for name in ("improved", "regressed")}
+        row = {"module": module, "decisions": effects, "improved_tasks": counts["improved"],
+               "regressed_tasks": counts["regressed"], "rolled_back": sum(bool(edit.get("rolled_back")) for edit, _ in members)}
+        usable = [edit for edit, _ in members if edit["use"] == "reusable" and edit["after_sha256"] not in failed]
+        best = min(usable, key=lambda edit: (-len(edit["improved"]), edit["after_sha256"]), default=None)
+        ranked.append(((best is None, -counts["improved"], counts["regressed"]), row, best, members))
+    for _, row, best, members in sorted(ranked, key=lambda entry: entry[0]):
+        module, used = row["module"], {}
+        if sum(other["module"] == module for other in shown) >= MAX_TRANSFERS:
+            for _, entry in members:
+                entry["reason"] = "over_limit"
+            continue
+        if best:
+            incidents = [effect["incident"] for effect in row["decisions"]]
+            # Incident names repeat across projects. Bind the offer to what the module would actually receive.
+            inputs = {item["id"]: _decision_input_digest(item) for item in citable[module] if item["id"] in incidents}
+            used = {"reuse_id": digest([module, policies[module]["version"], best["before_sha256"],
+                                        best["after_sha256"], inputs])[:16]}
+            offers[used["reuse_id"]] = {"module": module, "incidents": incidents, "after_source": best["after_source"]}
+        shown.append({**row, **used})
+        for edit, entry in members:
+            entry.update(use="offered" if edit is best else "evidence", **used)
+    return shown, offers, trace
+
+
 def _decision_input_digest(incident):
     """Cover the policy input and the local context used to interpret a composition."""
     context = {"parent": incident["parent"], "offered": incident["offered"]}
@@ -551,8 +682,11 @@ def _decision_input_digest(incident):
 
 
 async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, patience, reserve, *, changes=(),
-                 cost_repeats=0, save=lambda change: None):
-    """At most one proposed change to one module. Returns its record; `to_version` is set only on adoption."""
+                 cost_repeats=0, save=lambda change: None, memory=None):
+    """At most one proposed change to one module. Returns its record; `to_version` is set only on adoption.
+
+    `memory` (rsi.policy_memory) holds verified changes of other runs. They only inform this one proposal.
+    """
     number = phase["phase"]
     found = decisions(number, rounds_log)
     citable = {name: rows for name, rows in ((name, [row for row in rows if row["alternatives"] and not row["uncertain"]])
@@ -581,6 +715,9 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("skipped", "no_benchmark", "No independent benchmark task was supplied.")
     # The latest decisions describe the policy's remaining problems best.
     citable = {name: rows[-MAX_INCIDENTS:] for name, rows in citable.items()}
+    shown, offers = [], {}
+    if memory:
+        shown, offers, change["transfer"] = await _transfers(memory, citable, policies, changes)
     token = request_reserve.set(reserve)
     try:
         reply = await call("POLICY", {
@@ -588,7 +725,8 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
                                "source_sha256": _sha256(policies[name]["source"]),
                                "incidents": [{k: row[k] for k in INCIDENT_FIELDS if k in row} for row in rows]}
                         for name, rows in citable.items()},
-            "stop": phase["stop"], "rounds": change["diagnosis"]["rounds"], "history": _history(changes)})
+            "stop": phase["stop"], "rounds": change["diagnosis"]["rounds"], "history": _history(changes),
+            **({"transfer": shown} if shown else {})})
     except (RuntimeError, OSError) as error:
         return close("skipped", "unavailable", f"The proposal request did not complete: {error}")
     except ValueError as error:
@@ -601,7 +739,7 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
                      else "The optimizer proposed no change.")
     try:
         begin("edit")
-        change.update(_proposal(reply, citable, policies))
+        change.update(_proposal(reply, citable, policies, offers))
         module, before, after = change["module"], change["before_source"], change["after_source"]
         tried = {row["after_source"].strip() for row in changes
                  if row.get("module", "selection") == module and "after_source" in row}
@@ -616,12 +754,7 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         begin("replay")
         # Replay the recorded inputs, not the recorded answers, under both versions.
         for incident in citable[module]:
-            try:
-                now = await choose(before, incident["offered"])
-            except CodeStepError:
-                now = incident["chosen"]  # What the built-in decision did when this code failed.
-            now = _decision(module, incident, now)
-            new = _decision(module, incident, await _repeated(choose, after, incident["offered"]))
+            now, new = await _decide_both(module, before, after, incident)
             replay.append({"incident": incident["id"], "cited": incident["id"] in change["incidents"],
                            "input_sha256": _decision_input_digest(incident),
                            "current": now, "proposed": new, "changed": new != now})
@@ -797,13 +930,26 @@ def _roll_back(state, rounds):
 
 
 async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUNDS, tasks=(), bench_call=None,
-                 patience=DEFAULT_PATIENCE, checkpointer=None, cost_repeats=0):
-    """Advance to review. bench_call is a fresh-client factory or one such factory per benchmark project."""
+                 patience=DEFAULT_PATIENCE, checkpointer=None, cost_repeats=0, memory=None):
+    """Advance to review. bench_call is a fresh-client factory or one such factory per benchmark project.
+
+    `memory` is the result of rsi.policy_memory.load_policy_memory for this manifest and these tasks.
+    """
     validate_v2(manifest, tasks, phases, rounds, cost_repeats)
     if tasks and phases > 1 and bench_call is None:
         raise ValueError("Benchmark tasks require a separate model client factory")
     run_id, cp = record["id"], record["checkpoint"]
     state = _restore_state(cp.get("v2"))
+    known = provenance(manifest, tasks, memory)
+    if "v2" not in cp:
+        # Later runs may learn from this one only if they can tell that their tasks are different.
+        state["provenance"] = known
+        if memory:
+            state["policy_memory"] = {"sources": memory["sources"], "edits": [
+                {key: value for key, value in edit.items() if key not in ("after_source", "patterns")} for edit in memory["edits"]]}
+    if (state.get("provenance", known) != known
+            or state.get("policy_memory", {}).get("sources") != (memory or {}).get("sources")):
+        raise ValueError("A run must continue with the tasks and policy memory it was started with")
     while state["stage"] != "final":
         if state["stage"] == "layer1":
             graph = build_graph(call, manifest, store, run_id, record["approved_pipeline"], rounds, patience=patience,
@@ -838,7 +984,7 @@ async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUN
                 reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
                 change = await layer2(call, state["policies"], state["phases"][-1], cp["rounds"], tasks, bench_call,
                                       rounds, patience, reserve, changes=state["changes"], cost_repeats=cost_repeats,
-                                      save=save)
+                                      save=save, memory=memory)
             state.pop("pending_change", None)
             state["changes"].append(change)
             if change["status"] == "adopted":

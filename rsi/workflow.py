@@ -14,8 +14,9 @@ from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, e
                     review_repair)
 from .composition import carry_repairs, compose_candidate
 from .fewshot import few_shot_candidate, few_shot_config
+from .history import iter_rounds, round_offset
 from .memory import memory_config, recall, remember, select_lessons
-from .model import BudgetExceeded, request_reserve
+from .model import BudgetExceeded, PIPELINE_FORMS, PROMPT_FORMS, request_reserve
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
@@ -81,6 +82,13 @@ def baseline_pipeline(manifest, approved):
     ]})
 
 
+def frozen_weights(manifest, spec):
+    """The weights that the specification or the person already fixed, or None when they are still to be designed."""
+    if "weights" in spec and manifest.get("weights", spec["weights"]) != spec["weights"]:
+        raise ValueError("Explicit weights conflict with the frozen evaluation specification")
+    return spec.get("weights", manifest.get("weights"))
+
+
 def validate_manifest(data):
     data = resolve_layers(data)
     if not isinstance(data, dict) or not isinstance(data.get("project"), str) or not data["project"].strip():
@@ -109,8 +117,9 @@ def validate_manifest(data):
     for name in ("spec_from", "focus_axis"):
         if name in data and (not isinstance(data[name], str) or not data[name].strip()):
             raise ValueError(f"{name} must be a nonempty string")
-    if data.get("pipeline_form", "free") not in ("free", "preserve"):
-        raise ValueError("pipeline_form must be free or preserve")
+    for name, forms in (("pipeline_form", PIPELINE_FORMS), ("prompt_form", PROMPT_FORMS)):
+        if data.get(name, "free") not in forms:
+            raise ValueError(f"{name} must be {' or '.join(forms)}")
     for name in ("axis_review", "compare_evaluators"):
         if type(data.get(name, False)) is not bool:
             raise ValueError(f"{name} must be true or false")
@@ -355,7 +364,7 @@ def quality_failures(split, runs):
 def checkpoint_pool(dev, cp):
     """Export observed dev outputs, including local probes that failed R8, for selector research."""
     arms = {"initial": {"runs": cp["initial_dev"]}}
-    for rd in cp["rounds"]:
+    for rd in iter_rounds(cp):
         for key, arm in rd["candidates"].items():
             arms[f"r{rd['round']}-candidate-{key}"] = arm
         withheld_outputs = (rd.get("composition") or {}).get("frozen_outputs", {})
@@ -479,9 +488,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if spec["metric"] == "semantic":
             spec["scoring_sheet"] = build_scoring_sheet(spec)
             if weighted:
-                if "weights" in spec and manifest.get("weights", spec["weights"]) != spec["weights"]:
-                    raise ValueError("Explicit weights conflict with the frozen evaluation specification")
-                spec["weights"] = await item_weights(call, spec, spec.get("weights", manifest.get("weights")), examples)
+                spec["weights"] = await item_weights(call, spec, frozen_weights(manifest, spec), examples)
         elif features["evalgen"]:
             try:
                 spec["scoring_sheet"] = build_scoring_sheet(spec)
@@ -674,7 +681,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             parents = [cp["pipeline"], *plans.values()]
             default = getattr(call, "role_parameters", {}).get("TASK", getattr(call, "default_parameters", None))
             seen = {effective_id(parent, default, digest) for parent in [cp["initial"], *parents]}
-            for rd in cp["rounds"]:
+            for rd in iter_rounds(cp):
                 seen.update(effective_id(arm["pipeline"], default, digest) for arm in rd["candidates"].values())
                 seen.update(origin["effective_id"] for origin in rd.get("joint_search", {}).get("variants", {}).values())
             limit = joint["max_candidates"]
@@ -973,31 +980,31 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         rounds[-1]["improved"] = bool(set(QUALITY_SIGNALS) & set(signals))
         streak = next((count for count, rd in enumerate(reversed(rounds)) if rd.get("improved")), len(rounds))
         # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
-        stalled = (not withheld and streak >= patience
+        perfect = bool(chosen["runs"]) and all(is_ready(run) and run_score(run) == 1 for run in chosen["runs"].values())
+        stalled = (not withheld and streak >= patience and not perfect
                    and (weighted or any(not is_ready(run) for run in chosen["runs"].values())))
         # With an exact metric, once every development case matches its reference another round can only
         # re-diagnose solved cases. A semantic rubric can still be amended by a later audit, and a cost search
         # may still look for a cheaper setting, so both keep their own stopping rules.
-        solved = (not withheld and not joint and (weighted or cp["spec"]["metric"] == "exact") and bool(chosen["runs"])
-                  and all(is_ready(run) and run_score(run) == 1 for run in chosen["runs"].values()))
+        solved = not withheld and not joint and (weighted or cp["spec"]["metric"] == "exact") and perfect
         rounds[-1]["solved"] = solved
-        if solved:
-            stalled = False
         stop = ((withheld and not held_scopes) or number >= max_rounds or stalled or solved or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
         clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
+        # Phases restart the count; what outlives a phase is numbered over the whole run.
+        shown = number + round_offset(cp)
         # Candidates that win a case but cannot be selected stay available to the next redesign.
         frontier = cp.get("frontier", []) if withheld else update_frontier(
-            cp.get("frontier"), chosen["runs"], results, selected=rounds[-1]["selected"], round_number=number,
+            cp.get("frontier"), chosen["runs"], results, selected=rounds[-1]["selected"], round_number=shown,
             rubric_version=cp["spec"].get("rubric_version", 1))
         rounds[-1]["frontier"] = [{k: row[k] for k in ("id", "round", "wins", "losses")} for row in frontier]
         # What this round tried and measured becomes a prior for later runs and other projects.
-        remember(store, run_id, manifest, rounds[-1], cp["spec"]["metric"], cp["pipeline"])
+        remember(store, run_id, manifest, {**rounds[-1], "round": shown}, cp["spec"]["metric"], cp["pipeline"])
         if stalled:
             clean["human_attention"] = {
-                "kind": "no_improvement", "rounds_without_improvement": streak, "patience": patience, "round": number,
-                "reason": f"지표({cp['spec']['metric']} 점수)가 {streak}회차 연속 개선되지 않아 {number}회차에서 멈췄습니다. "
+                "kind": "no_improvement", "rounds_without_improvement": streak, "patience": patience, "round": shown,
+                "reason": f"지표({cp['spec']['metric']} 점수)가 {streak}회차 연속 개선되지 않아 {shown}회차에서 멈췄습니다. "
                           "사람의 확인이 필요합니다."}
         phase = "finalize" if stop else "swarm"
         if budget_stopped or (not stop and not fits_round({**cp, "pipeline": chosen["pipeline"],

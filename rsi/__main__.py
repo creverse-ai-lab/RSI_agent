@@ -11,13 +11,14 @@ from langsmith import tracing_context
 
 from .cases import repair_record
 from .frozen_pool import compare_frozen_pool, validate_frozen_pool
+from .history import iter_rounds
 from .model import AzureModel, MODEL, PIPELINE_FORMS, PROMPT_DIR, PROMPT_FORMS
-from .optimization_layers import layer_budget, layer_enabled, resolve_layers, validate_role_changes
+from .optimization_layers import check_role_validation, configure_run_roles, layer_budget, layer_enabled, resolve_layers
 from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
 from .parameters import calibrate, read_profiles
 from .policy_memory import MAX_SOURCES, load_policy_memory
-from .role_search import minimum_trials, search_roles, validate_role_search
+from .role_search import minimum_trials, validate_role_search
 from .pipeline import execute
 from .store import Store
 from .usage import price_rates
@@ -25,7 +26,7 @@ from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
 from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, provenance, replay_v2, run_v2, validate_v2
-from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, validate_manifest
+from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, frozen_weights, validate_manifest
 
 
 def load(path):
@@ -68,7 +69,7 @@ def review(record, full=False, fact_labels=None):
     blocked = bool(cp.get("rubric_blocked") or cp.get("release_blocked"))
     reviewed = record["status"] in {"pending", "held", "approved", "rejected"}
     rows = []
-    for r in cp.get("rounds", []):
+    for r in iter_rounds(cp):
         cases = []
         for case in r["cases"]:
             row = {"id": case["case_id"], "route": case["route"], "reason": case.get("reason"),
@@ -114,7 +115,7 @@ def review(record, full=False, fact_labels=None):
                   for candidate, results in r.get("evaluator_checks", {}).items()}
         composition = r.get("composition") or {}
         labels = (fact_labels or {}).get(str(r["round"]))
-        rows.append({"round": r["round"], "cases": cases,
+        rows.append({**{k: r[k] for k in ("round", "phase", "phase_round") if k in r}, "cases": cases,
             **({"joint_search": r["joint_search"]} if "joint_search" in r else {}),
             "research_metrics": round_research_metrics(r, fact_labels=labels),
             "evaluator_checks": checks,
@@ -156,7 +157,7 @@ def optimizer_version():
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
                "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
-               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "v2.py", "policy_memory.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
+               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "history.py", "v2.py", "v2_cost.py", "policy_memory.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({str(p.relative_to(PROMPT_DIR.parent.parent)): p.read_text() for p in files})
@@ -167,7 +168,7 @@ def read_fact_labels(path, record):
     if not isinstance(data, dict) or data.get("run_id") != record["id"] or not isinstance(data.get("rounds"), dict):
         raise ValueError("Expected fact labels for this run_id keyed by round, case ID and fact ID")
     cp = record["checkpoint"]
-    rounds = {str(r["round"]): r for r in cp.get("rounds", [])}
+    rounds = {str(r["round"]): r for r in iter_rounds(cp)}
     for number, cases in data["rounds"].items():
         if number not in rounds or not isinstance(cases, dict):
             raise ValueError("Unknown fact-label round or invalid case mapping")
@@ -239,56 +240,15 @@ async def check_pool(args):
     return {**report, "requests": model.stats["attempts"] if model else 0}
 
 
-async def configure_run_roles(model, manifest, store, record, config):
-    cp = record["checkpoint"]
-    if "effective_role_parameters" in cp:
-        model.role_parameters.update(cp["effective_role_parameters"])
-        return cp
-    run_id = record["id"]
-    incumbent = {role: model.role_parameters.get(role, model.default_parameters) for role in config["roles"]}
-    progress = cp.get("role_search_observations", {})
-    report = cp.get("rsi_model_search")
-    if report is None:
-        reserved = layer_budget(manifest) + 2  # Keep Optimas validation and R1/R2 setup funded.
-        minimum = minimum_trials(config, progress) + reserved
-        if model.remaining < minimum:
-            raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
-        cp = {**cp, "phase": "rsi_model_search"}
-        store.save(run_id, cp)
+def prepare_run(args, store, *, weighted=False):
+    """Settings that run and run-v2 share. Whatever is invalid fails here, before a run version replaces an earlier one.
 
-        def save_progress(observations):
-            store.save(run_id, {**cp, "role_search_observations": observations})
-
-        report = await search_roles(config, incumbent, model.measure_role_profile, progress, save_progress,
-                                    max_new_trials=model.remaining - reserved)
-        cp = {k: v for k, v in cp.items() if k != "role_search_observations"}
-        cp["rsi_model_search"] = report
-        store.save(run_id, cp)
-    if set(config["roles"]) == set(report["role_parameters"]) and layer_enabled(manifest, "optimas"):
-        cp = {**cp, "phase": "role_validation"}
-        store.save(run_id, cp)
-
-        def save_validation(state):
-            store.save(run_id, {**cp, "role_validation": state})
-
-        report = await validate_role_changes(manifest, report, incumbent, model, save_validation,
-                                             cp.get("role_validation", {}))
-        cp.pop("role_validation", None)
-        cp["rsi_model_search"] = report
-    missing = [role for role in config["roles"] if role not in report["role_parameters"]]
-    if missing:
-        reason = "No eligible measured RSI model profile for " + ", ".join(missing)
-        cp.update(phase="rsi_model_search", release_blocked=True,
-                  final={"status": "role_search_failed", "release_reasons": [reason]})
-        store.fail_role_search(run_id, cp)
-        return cp
-    model.role_parameters.update(report["role_parameters"])
-    cp.update(phase="specify", effective_role_parameters=dict(model.role_parameters))
-    store.save(run_id, cp)
-    return cp
-
-
-async def run(args, store):
+    Returns (manifest, configuration, model client factory).
+    """
+    if any(type(number) is not int or number < 1 for number in (args.max_calls, args.concurrency)):
+        raise ValueError("max-calls and concurrency must be positive integers")
+    if type(args.rounds) is not int or not 1 <= args.rounds <= MAX_ROUNDS:
+        raise ValueError(f"rounds must be between 1 and {MAX_ROUNDS}")
     manifest = resolve_layers(load(args.manifest))
     # Recorded in the stored manifest, so a resumed run keeps the criteria choices it was started with.
     if getattr(args, "spec_from", None):
@@ -302,10 +262,13 @@ async def run(args, store):
     if getattr(args, "revise_on_rejection", None) is not None:
         manifest["revise_on_rejection"] = args.revise_on_rejection
     validate_manifest(manifest)
+    check_role_validation(manifest)
     if "spec_from" in manifest:
         # Checked before a run version is created, so a wrong run ID or guide does not leave a failed version.
-        frozen_criteria(store.get(manifest["spec_from"]), manifest.get("guide", ""),
-                        manifest.get("metric", "semantic"), manifest.get("design", []))
+        frozen = frozen_criteria(store.get(manifest["spec_from"]), manifest.get("guide", ""),
+                                 manifest.get("metric", "semantic"), manifest.get("design", []))
+        if weighted:
+            frozen_weights(manifest, frozen)
     deployment = getattr(args, "model", MODEL)
     rates = price_rates(getattr(args, "usd_per_million", None), getattr(args, "cache_write_usd_per_million", None))
     long_prices = getattr(args, "long_usd_per_million", None)
@@ -321,9 +284,11 @@ async def run(args, store):
     cfg = {"model": deployment, "rounds": args.rounds, "max_calls": args.max_calls,
            "concurrency": args.concurrency, "optimizer_version": optimizer_version()}
     patience = getattr(args, "patience", DEFAULT_PATIENCE)
-    if patience < 1:
+    if type(patience) is not int or patience < 1:
         raise ValueError("--patience must be at least 1")
     prompt_form = getattr(args, "prompt_form", "free")
+    if prompt_form == "free":
+        prompt_form = manifest.get("prompt_form", "free")
     if prompt_form != "free":
         # Recorded only when set, so earlier runs keep the configuration identity they were started with.
         cfg["prompt_form"] = prompt_form
@@ -341,49 +306,74 @@ async def run(args, store):
         cfg["role_parameters"] = settings
     if tariffs:
         cfg["model_tariffs"] = tariffs
-    role_search = None
     if "rsi_model_search" in manifest:
-        role_search = validate_role_search(manifest["rsi_model_search"])
-        minimum = minimum_trials(role_search) + layer_budget(manifest) + 2
+        minimum = minimum_trials(validate_role_search(manifest["rsi_model_search"])) + layer_budget(manifest) + 2
         if args.max_calls < minimum:
             raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
-    validate_baseline = partial(baseline_pipeline, manifest) if "revise_on_rejection" in manifest else None
-    record = store.begin(manifest["project"], manifest, cfg, validate_baseline=validate_baseline)
+    runtime_tariffs = dict(tariffs)
+    if rates is not None:
+        runtime_tariffs[deployment] = {"rates": rates, "long_context_above_input_tokens": threshold}
+    client = partial(AzureModel, env_file=args.env_file, model=deployment, concurrency=args.concurrency,
+                     model_tariffs=runtime_tariffs, role_parameters=settings)
+    return manifest, cfg, client
+
+
+def begin_run(client, args, store, manifest, cfg):
+    """Start or resume the run. Returns (record, client of the optimized task), without a client when the run is finished.
+
+    The client checks the model name, the endpoint and the key when it is created, without a request. It is created
+    before the new version, so a setting that fails there leaves the earlier run as it was.
+    """
+    run = {}
+
+    def prepare(approved):
+        baseline_pipeline(manifest, approved)
+        # Every request is reserved in the store first.
+        run["client"] = client(
+            max_calls=args.max_calls, prompt_form=cfg.get("prompt_form", "free"),
+            pipeline_form=manifest.get("pipeline_form", "free"),
+            on_profile_attempt=lambda role, params: store.reserve_attempt(run["id"], role, args.max_calls, params),
+            on_metered_usage=lambda ticket, *counts: store.record_usage(run["id"], ticket, *counts))
+
+    record = store.begin(manifest["project"], manifest, cfg, validate_baseline=prepare)
     if record["status"] == "running":
-        manifest = record["manifest"]
-        run_id = record["id"]
-        print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
-        left = args.max_calls - store.attempts(run_id)
-        runtime_tariffs = dict(tariffs)
-        if rates is not None:
-            runtime_tariffs[deployment] = {"rates": rates, "long_context_above_input_tokens": threshold}
-        model = AzureModel(env_file=args.env_file, model=deployment, concurrency=args.concurrency, max_calls=max(0, left),
-                           model_tariffs=runtime_tariffs, prompt_form=prompt_form,
-                           pipeline_form=manifest.get("pipeline_form", "free"),
-                           on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
-                           on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts),
-                           role_parameters=settings)
-        with tracing_context(enabled=False):
-            cp = record["checkpoint"]
-            if role_search is not None:
-                cp = await configure_run_roles(model, manifest, store, record, role_search)
-            if cp.get("phase") != "rsi_model_search":
-                # The graph pauses at its approval interrupt; `decide` resumes the same thread later.
-                async with open_checkpointer(store.path) as saver:
-                    graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds,
-                                        checkpointer=saver, patience=patience)
-                    await run_to_review(graph, run_id, cp, persistent=saver is not None)
-        record = store.get(run_id)
+        run["id"] = record["id"]
+        run["client"].max_calls = max(0, args.max_calls - store.attempts(record["id"]))
+    return record, run.get("client")
+
+
+def run_summary(record, store):
     return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
             "requests_by_role": store.requests_by_role(record["id"])}
 
 
+async def run(args, store):
+    manifest, cfg, client = prepare_run(args, store)
+    record, model = begin_run(client, args, store, manifest, cfg)
+    if record["status"] == "running":
+        manifest = record["manifest"]
+        run_id = record["id"]
+        print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
+        with tracing_context(enabled=False):
+            cp = record["checkpoint"]
+            if "rsi_model_search" in manifest:
+                cp = await configure_run_roles(model, manifest, store, record, validate_role_search(manifest["rsi_model_search"]))
+            if cp.get("phase") != "rsi_model_search":
+                # The graph pauses at its approval interrupt; `decide` resumes the same thread later.
+                async with open_checkpointer(store.path) as saver:
+                    graph = build_graph(model, manifest, store, run_id, record["approved_pipeline"], args.rounds,
+                                        checkpointer=saver, patience=getattr(args, "patience", DEFAULT_PATIENCE))
+                    await run_to_review(graph, run_id, cp, persistent=saver is not None)
+        record = store.get(run_id)
+    return run_summary(record, store)
+
+
 async def run_two_layer(args, store):
-    manifest = resolve_layers(load(args.manifest))
+    manifest, cfg, client = prepare_run(args, store, weighted=True)
     tasks = [resolve_layers(load(path)) for path in args.meta_task]
     validate_v2(manifest, tasks, args.phases, args.rounds, args.meta_cost_repeats)
-    if args.patience < 1 or args.meta_max_calls < 1:
-        raise ValueError("--patience and --meta-max-calls must be positive")
+    if type(args.meta_max_calls) is not int or args.meta_max_calls < 1:
+        raise ValueError("--meta-max-calls must be positive")
     memory = None
     if run_ids := getattr(args, "policy_memory_from", None):
         # Checked before a run version is created, so a wrong source neither starts nor supersedes a run.
@@ -392,31 +382,28 @@ async def run_two_layer(args, store):
             used = store.get(latest["id"])["config"].get("v2", {}).get("policy_memory", [])
             if [row["run_id"] for row in used] == sorted(run_ids) and used != memory["sources"]:
                 raise ValueError("The evidence of a policy memory source changed since this run was started")
-    cfg = {"model": args.model, "rounds": args.rounds, "max_calls": args.max_calls, "concurrency": args.concurrency,
-           "optimizer_version": optimizer_version(), "patience": args.patience,
+    cfg = {**cfg, "patience": args.patience,
            "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls,
                   "meta_cost_repeats": args.meta_cost_repeats, "provenance": digest(provenance(manifest, tasks, memory)),
                   **({"policy_memory": memory["sources"]} if memory else {})}}
-    record = store.begin(manifest["project"], manifest, cfg)
+    client = partial(client, v2_planning=True)
+    record, model = begin_run(client, args, store, manifest, cfg)
     if record["status"] == "running":
         run_id = record["id"]
         print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
-        client = partial(AzureModel, env_file=args.env_file, model=args.model, concurrency=args.concurrency, v2_planning=True)
-        model = client(pipeline_form=manifest.get("pipeline_form", "free"),
-                       max_calls=max(0, args.max_calls - store.attempts(run_id)),
-                       on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
-                       on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts))
-        # Each arm gets a fresh budget and the structure constraint of its own task.
-        bench_call = {task["project"]: partial(client, max_calls=args.meta_max_calls,
-                                               pipeline_form=task.get("pipeline_form", "free")) for task in tasks}
+        # Each arm gets a fresh budget and the prompt and structure constraints of its own task.
+        bench_call = {task["project"]: partial(
+            client, max_calls=args.meta_max_calls, prompt_form=task.get("prompt_form", "free"),
+            pipeline_form=task.get("pipeline_form", "free"),
+            on_profile_attempt=lambda role, params: store.reserve_meta_attempt(run_id, role, params),
+            on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts)) for task in tasks}
 
         with tracing_context(enabled=False):
             async with open_checkpointer(store.path) as saver:
                 record = await run_v2(model, record["manifest"], store, record, phases=args.phases, rounds=args.rounds,
                                       tasks=tasks, bench_call=bench_call, patience=args.patience, checkpointer=saver,
                                       cost_repeats=args.meta_cost_repeats, memory=memory)
-    return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
-            "requests_by_role": store.requests_by_role(record["id"])}
+    return run_summary(record, store)
 
 
 def main():
@@ -430,20 +417,6 @@ def main():
     run_cmd.add_argument("--patience", type=int, default=DEFAULT_PATIENCE, metavar="N",
                          help="지표가 N회차 연속 개선되지 않으면 멈추고 사람의 확인을 요청 (기본 2)")
     run_cmd.add_argument("--max-calls", type=int, default=300)
-    run_cmd.add_argument("--spec-from", metavar="RUN_ID", help="이전 실행의 평가 기준을 그대로 사용 (같은 가이드·지표만 허용)")
-    run_cmd.add_argument("--axis-review", action="store_true", help="채점표 자체의 품질을 한 번 검수해 보고 (채점표는 바꾸지 않음)")
-    run_cmd.add_argument("--focus-axis", metavar="auto|ID", help="회차마다 이 기준을 위반한 사례를 먼저 수정 (auto는 위반이 가장 많은 필수 기준)")
-    run_cmd.add_argument("--concurrency", type=int, default=4)
-    run_cmd.add_argument("--env-file", type=Path)
-    run_cmd.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
-    run_cmd.add_argument("--pipeline-form", choices=PIPELINE_FORMS, default="free",
-                         help="preserve는 단계 수·순서·연결·연산·실행 조건을 바꾸지 않고 기존 단계의 지시문·코드·예시만 수정")
-    run_cmd.add_argument("--revise-on-rejection", nargs="+", metavar="STEP_ID",
-                         help="작성 단계 ID와 하나 이상의 검증 단계 ID를 지정해 검증에서 거부되면 한 번 수정")
-    run_cmd.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
-                         help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
-    run_cmd.add_argument("--parameters", action="append", type=Path, default=[],
-                         help="배포별 단가, 역할별 모델 설정 또는 calibrate-parameters 결과 JSON")
     two = sub.add_parser("run-v2", help="v2: 개발 사례만으로 Phase를 반복하고 Phase 사이에 RSI의 합성·계획·선택 코드 중 하나를 한 번 검증해 교체")
     two.add_argument("manifest", type=Path)
     two.add_argument("--phases", type=int, choices=range(1, MAX_PHASES + 1), default=2, metavar=f"1..{MAX_PHASES}")
@@ -459,20 +432,32 @@ def main():
     two.add_argument("--policy-memory-from", action="append", default=[], metavar="RUN_ID",
                      help=f"같은 DB의 다른 과제에서 검증한 코드 변경을 제안의 참고 근거로 쓸 실행 (반복 지정, 최대 {MAX_SOURCES}개). "
                           "채택하려면 이 실행의 독립 과제에서 다시 검증해야 함")
-    two.add_argument("--concurrency", type=int, default=4)
-    two.add_argument("--env-file", type=Path)
-    two.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
+    for command in (run_cmd, two):
+        command.add_argument("--spec-from", metavar="RUN_ID", help="이전 실행의 평가 기준을 그대로 사용 (같은 가이드·지표만 허용)")
+        command.add_argument("--axis-review", action="store_true", help="채점표 자체의 품질을 한 번 검수해 보고 (채점표는 바꾸지 않음)")
+        command.add_argument("--focus-axis", metavar="auto|ID", help="회차마다 이 기준을 위반한 사례를 먼저 수정 (auto는 위반이 가장 많은 필수 기준)")
+        command.add_argument("--concurrency", type=int, default=4)
+        command.add_argument("--env-file", type=Path)
+        command.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")
+        command.add_argument("--pipeline-form", choices=PIPELINE_FORMS, default="free",
+                             help="preserve는 단계 수·순서·연결·연산·실행 조건을 바꾸지 않고 기존 단계의 지시문·코드·예시만 수정")
+        command.add_argument("--revise-on-rejection", nargs="+", metavar="STEP_ID",
+                             help="작성 단계 ID와 하나 이상의 검증 단계 ID를 지정해 검증에서 거부되면 한 번 수정")
+        command.add_argument("--prompt-form", choices=PROMPT_FORMS, default="free",
+                             help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
+        command.add_argument("--parameters", action="append", type=Path, default=[],
+                             help="배포별 단가, 역할별 모델 설정 또는 calibrate-parameters 결과 JSON")
+        command.add_argument("--usd-per-million", nargs=3, metavar=("INPUT", "CACHED", "OUTPUT"),
+                             help="이 배포에 적용되는 100만 토큰당 USD 단가 (일반 입력, 캐시 입력, 출력)")
+        command.add_argument("--long-context-above", type=int, metavar="TOKENS",
+                             help="한 요청의 입력 토큰이 이 수를 초과하면 장문 단가 적용")
+        command.add_argument("--long-usd-per-million", nargs=4, metavar=("INPUT", "CACHED", "OUTPUT", "WRITE"),
+                             help="장문 요청의 일반 입력, 캐시 입력, 출력, 캐시 쓰기 단가")
+        command.add_argument("--cache-write-usd-per-million", help="기본 캐시 쓰기의 100만 토큰당 USD 단가")
     tune = sub.add_parser("calibrate-parameters", help="같은 개발 예제에서 품질 기준을 충족하는 최저 추정비용 설정 선택")
     tune.add_argument("file", type=Path)
     tune.add_argument("--env-file", type=Path)
     tune.add_argument("--max-calls", type=int, default=60)
-    run_cmd.add_argument("--usd-per-million", nargs=3, metavar=("INPUT", "CACHED", "OUTPUT"),
-                         help="이 배포에 적용되는 100만 토큰당 USD 단가 (일반 입력, 캐시 입력, 출력)")
-    run_cmd.add_argument("--long-context-above", type=int, metavar="TOKENS",
-                         help="한 요청의 입력 토큰이 이 수를 초과하면 장문 단가 적용")
-    run_cmd.add_argument("--long-usd-per-million", nargs=4, metavar=("INPUT", "CACHED", "OUTPUT", "WRITE"),
-                         help="장문 요청의 일반 입력, 캐시 입력, 출력, 캐시 쓰기 단가")
-    run_cmd.add_argument("--cache-write-usd-per-million", help="기본 캐시 쓰기의 100만 토큰당 USD 단가")
     pool_export = sub.add_parser("pool-export", help="동결한 개발 출력과 평가 명세를 JSON으로 내보내기")
     pool_export.add_argument("run_id")
     pool_export.add_argument("--synthetic", action="store_true", help="합성 대조쌍만 독립 검수용으로 내보내기")
@@ -527,12 +512,8 @@ def main():
             raise ValueError(f"Run database not found: {args.db}")
         with Store(args.db, read_only=args.command not in {"run", "run-v2", "decide"}) as store:
             if args.command == "run-v2":
-                if min(args.max_calls, args.concurrency) < 1:
-                    raise ValueError("max-calls and concurrency must be positive")
                 data = asyncio.run(run_two_layer(args, store))
             elif args.command == "run":
-                if min(args.max_calls, args.concurrency) < 1:
-                    raise ValueError("max-calls and concurrency must be positive")
                 data = asyncio.run(run(args, store))
             elif args.command == "pool-export":
                 data = export_frozen_pool(store.get(args.run_id), synthetic=args.synthetic)
@@ -570,7 +551,7 @@ def main():
         print(json.dumps(data, ensure_ascii=False, indent=2))
         if args.command == "replay-v2" and any(row["result"] == "mismatch" for row in data["changes"]):
             parser.exit(2, "저장된 기록과 일치하지 않는 변경이 있습니다.\n")
-        if args.command == "run" and data["status"] == "search_failed":
+        if args.command in ("run", "run-v2") and data["status"] == "search_failed":
             parser.exit(2, "RSI role model search failed; see rsi_model_search and release_reasons.\n")
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         parser.exit(1, f"RSI: {exc}\n")

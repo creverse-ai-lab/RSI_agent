@@ -75,7 +75,7 @@ class GlobalValidationTests(unittest.IsolatedAsyncioTestCase):
             default_parameters = cfg("base")
             role_parameters = {}
 
-            async def validation_call(self, role, payload, profile):
+            async def validation_call(self, role, payload, profile, *, forms=None):
                 profiles_used.append((role, profile["model"]))
                 return await self(role, payload)
 

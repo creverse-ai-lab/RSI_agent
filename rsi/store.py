@@ -5,14 +5,16 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import re
 import sqlite3
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
 from .exposure import input_set, reuse_advisory
+from .history import iter_rounds, round_offset
 from .model import MODEL, call_parameters
-from .usage import usage_scope, usage_totals
+from .usage import meta_requests, usage_scope, usage_totals
 
 
 def _encode(data: dict) -> str:
@@ -222,7 +224,7 @@ class Store:
             if update.rowcount != 1:
                 raise ValueError(f"Run {run_id} is no longer the active run")
 
-        self._usage_scopes[run_id] = usage_scope(checkpoint.get("phase"), len(checkpoint.get("rounds", [])))
+        self._usage_scopes[run_id] = usage_scope(checkpoint)
 
     def save(self, run_id: str, checkpoint: dict):
         self._checkpoint(run_id, checkpoint, "running")
@@ -237,6 +239,30 @@ class Store:
 
     def reserve_attempt(self, run_id: str, role: str, limit: int, parameters=None) -> int:
         """Reserve before dispatch. Failed calls consume budget, including after restart."""
+        with self._reservation(run_id) as scope:
+            total = self.attempts(run_id)
+            if total >= limit:
+                raise ValueError(f"Run {run_id} exhausted its {limit}-request budget")
+            self.db.execute("""
+                INSERT INTO attempts(run_id, role, count) VALUES (?, ?, 1)
+                ON CONFLICT(run_id, role) DO UPDATE SET count = count + 1
+            """, (run_id, role))
+            return self._open_usage(run_id, total + 1, scope, role, parameters)
+
+    def reserve_meta_attempt(self, run_id: str, role: str, parameters=None) -> int:
+        """Log one benchmark request of a v2 policy comparison. Its client has its own budget, not the run's.
+
+        The ticket is negative, so the run's own attempts keep their numbers however the two kinds interleave.
+        """
+        with self._reservation(run_id) as scope:
+            ticket = self.db.execute("SELECT MIN(0, COALESCE(MIN(attempt), 0)) - 1 FROM request_usage WHERE run_id = ?",
+                                     (run_id,)).fetchone()[0]
+            name, _, phase = scope.partition(":")
+            return self._open_usage(run_id, ticket, f"meta:{phase}" if name == "policy" else "meta", role, parameters)
+
+    @contextmanager
+    def _reservation(self, run_id):
+        """A write that only the worker of the active run may make. Yields the scope of its next request."""
         if run_id not in self._locks:
             raise ValueError(f"No execution lease for run {run_id}")
         with self._write():
@@ -246,20 +272,15 @@ class Store:
             """, (run_id,)).fetchone()
             if current is None:
                 raise ValueError(f"Run {run_id} is no longer the active run")
-            total = self.attempts(run_id)
-            if total >= limit:
-                raise ValueError(f"Run {run_id} exhausted its {limit}-request budget")
-            self.db.execute("""
-                INSERT INTO attempts(run_id, role, count) VALUES (?, ?, 1)
-                ON CONFLICT(run_id, role) DO UPDATE SET count = count + 1
-            """, (run_id, role))
             if run_id not in self._usage_scopes:
                 cp = json.loads(self.db.execute("SELECT checkpoint FROM runs WHERE id = ?", (run_id,)).fetchone()[0])
-                self._usage_scopes[run_id] = usage_scope(cp.get("phase"), len(cp.get("rounds", [])))
-            self.db.execute("INSERT INTO request_usage(run_id, attempt, scope, role, parameters) VALUES (?, ?, ?, ?, ?)",
-                            (run_id, total + 1, self._usage_scopes[run_id], role,
-                             _encode(parameters) if parameters is not None else None))
-            return total + 1
+                self._usage_scopes[run_id] = usage_scope(cp)
+            yield self._usage_scopes[run_id]
+
+    def _open_usage(self, run_id, ticket, scope, role, parameters):
+        self.db.execute("INSERT INTO request_usage(run_id, attempt, scope, role, parameters) VALUES (?, ?, ?, ?, ?)",
+                        (run_id, ticket, scope, role, _encode(parameters) if parameters is not None else None))
+        return ticket
 
     def record_usage(self, run_id, attempt, inputs, cached, writes, outputs, reasoning=None):
         # The reservation survives interruption or HTTP failure. An absent response keeps its tokens unknown.
@@ -271,7 +292,9 @@ class Store:
             raise ValueError("Usage refers to an unknown request reservation")
 
     def usage_report(self, record):
-        run_id = record["id"]
+        """Usage of the run by stage. `total` is the run itself; `meta` is the benchmark requests of its v2 policy
+        comparisons, and `all` is both. Each request is in one of the first two."""
+        run_id, checkpoint = record["id"], record["checkpoint"]
         config = record["config"]
         parameters = config.get("role_parameters", {})
         tariffs = config.get("model_tariffs", {})
@@ -303,12 +326,28 @@ class Store:
                 GROUP BY scope, role, profile, cached_input_tokens IS NULL, cache_write_tokens IS NULL, u.input_tokens
             ), legacy AS (
                 SELECT a.role, a.count - COALESCE(SUM(m.attempts), 0) AS absent
-                FROM attempts a LEFT JOIN measured m ON m.role=a.role WHERE a.run_id=? GROUP BY a.role
+                FROM attempts a LEFT JOIN measured m ON m.role=a.role AND m.scope NOT LIKE 'meta%'
+                WHERE a.run_id=? GROUP BY a.role
             )
             SELECT * FROM measured UNION ALL
             SELECT 'unattributed', role, NULL, 0, absent, 0, 0, 0, 0, 0, absent, absent, absent, absent
             FROM legacy WHERE absent > 0
         """, (run_id, run_id))]
+        meta, located = {}, ("phase", "phase_round") if "v2" in checkpoint else ()
+        rounds = {row["round"]: {key: row[key] for key in located} for row in iter_rounds(checkpoint)}
+        if "v2" in checkpoint:
+            meta = self._meta_phases(checkpoint["v2"], groups)
+            for row in groups:
+                if row["role"] == "POLICY" and row["scope"] == "final":
+                    row["scope"] = "policy"  # Before v2.5 it was logged as the stage where Layer 1 stopped.
+                elif re.fullmatch(r"round:\d+", row["scope"]):
+                    # Before v2.5 every phase logged its own round numbers, so later phases overlap the first one.
+                    row["scope"] = "unattributed" if round_offset(checkpoint) else f"{row['scope']}:phase:1:{row['scope'][6:]}"
+        for row in groups:
+            kind, *where = row["scope"].split(":")
+            if kind == "round":
+                rounds.setdefault(int(where[0]), {"phase": int(where[2]), "phase_round": int(where[3])} if where[1:] else {})
+                row["scope"] = f"round:{where[0]}"
 
         for row in groups:
             if row["profile"] is None and row["role"] in parameters:
@@ -340,19 +379,60 @@ class Store:
                 role: summarize_role([r for r in rows if r["role"] == role])
                 for role in sorted({r["role"] for r in rows})}}
 
-        scopes = {r["scope"] for r in groups}
+        benchmark = [r for r in groups if r["scope"].startswith("meta")]
+        own = [r for r in groups if not r["scope"].startswith("meta")]
+        scopes = {r["scope"] for r in own}
 
         def scoped(scope):
-            rows = [r for r in groups if r["scope"] == scope]
+            rows = [r for r in own if r["scope"] == scope]
             return summarize(rows) if rows or "unattributed" not in scopes else None
 
-        rounds = {r["round"] for r in record["checkpoint"].get("rounds", [])}
-        rounds.update(int(s.split(":")[1]) for s in scopes if s.startswith("round:"))
+        def combined(rows):
+            """A summary that says whether every request in it was logged and measured."""
+            totals, logged = summarize(rows), None not in meta.values()
+            if not logged:
+                totals.update(estimated_cost_usd=None, estimated_cost_range_usd=None)
+            return {**totals, "complete": logged and not totals["attempts_without_usage"]}
+
+        policy = sorted(s for s in scopes if s.startswith("policy"))
+        extra = {"policy": [{"phase": int(s[7:]) if s[7:] else None, "usage": scoped(s)} for s in policy]} if policy else {}
+        # A run that ended in its role search has no v2 state yet, only the v2 configuration.
+        if "v2" in config or "v2" in checkpoint or benchmark:
+            by_phase = {**meta, **{r["scope"]: r["attempts"] for r in benchmark}}
+            extra["meta"] = {**combined(benchmark), "by_phase": [
+                {"phase": int(s[5:]) if s[5:] else None,
+                 "usage": summarize([r for r in benchmark if r["scope"] == s]) if count is not None else None}
+                for s, count in sorted(by_phase.items())]}
+            extra["all"] = combined(groups)
         return {"usd_per_million_tokens": rates, "long_context_above_input_tokens": threshold,
-                **({"model_tariffs": tariffs} if tariffs else {}), "total": summarize(groups),
+                **({"model_tariffs": tariffs} if tariffs else {}), "total": summarize(own), **extra,
                 **{key: scoped(key) for key in ("rsi_model_search", "role_validation") if key in scopes},
-                "setup": scoped("setup"), "rounds": [{"round": n, "usage": scoped(f"round:{n}")} for n in sorted(rounds)],
+                "setup": scoped("setup"), "rounds": [{"round": n, **rounds[n], "usage": scoped(f"round:{n}")} for n in sorted(rounds)],
                 "final": scoped("final"), "unattributed": scoped("unattributed")}
+
+    def _meta_phases(self, state, groups):
+        """Benchmark requests by scope. A phase that ran them without logging or counting them is None.
+
+        Requests that a change counted but that were never logged are added to `groups` as unmeasured.
+        """
+        phases = {}
+        for change in [*state.get("changes", []), *([state["pending_change"]] if state.get("pending_change") else [])]:
+            scope, count = f"meta:{change['phase']}", meta_requests(change)
+            if count != 0:
+                phases[scope] = None if None in (count, phases.get(scope, 0)) else phases.get(scope, 0) + count
+        for scope, count in phases.items():
+            logged = sum(row["attempts"] for row in groups if row["scope"] == scope)
+            absent = (count or 0) - logged
+            if absent > 0:
+                groups.append({"scope": scope, "role": "unattributed", "profile": None, "request_inputs": 0,
+                               **dict.fromkeys(("input_tokens", "cached_input_tokens", "cache_write_tokens",
+                                                "output_tokens", "reasoning_tokens"), 0),
+                               **dict.fromkeys(("attempts", "attempts_without_reasoning_breakdown", "attempts_without_usage",
+                                                "attempts_without_cache_breakdown",
+                                                "attempts_without_cache_write_breakdown"), absent)})
+            # An interrupted comparison never stored its count, but every request it sent was logged first.
+            phases[scope] = count if count is not None else logged or None
+        return phases
 
     def remember(self, run_id: str, round_number: int, project: str, lessons: list):
         """Replace this round's lessons, so a resumed round is written once."""

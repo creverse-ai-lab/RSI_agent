@@ -1,6 +1,8 @@
 """Report Azure token usage and price it only when the required quantities are known."""
 from decimal import Decimal, InvalidOperation
 
+from .history import current_phase, round_offset
+
 
 def token_counts(usage, *, cache_minimum=1):
     def count(value):
@@ -56,7 +58,12 @@ def price_rates(values, cache_write=None):
     return dict(zip(keys, map(str, rates)))
 
 
-def usage_scope(phase, completed_rounds):
+def usage_scope(checkpoint):
+    """Where the next request of a run belongs. A v2 round also names its phase and its number in that phase."""
+    phase, completed_rounds = checkpoint.get("phase"), len(checkpoint.get("rounds", []))
+    if (checkpoint.get("v2") or {}).get("stage") in ("layer2", "testing_policy"):
+        # The checkpoint still holds the stage at which Layer 1 stopped, which is the final one.
+        return f"policy:{current_phase(checkpoint)}"
     if phase in ("rsi_model_search", "role_validation"):
         return phase
     if phase in (None, "specify", "baseline"):
@@ -64,7 +71,23 @@ def usage_scope(phase, completed_rounds):
     if phase in ("finalize", "freeze_pool", "pool_select", "generate_controls", "score_controls",
                  "pool_audit", "review"):
         return "final"
-    return f"round:{completed_rounds + 1}"
+    number = round_offset(checkpoint) + completed_rounds + 1
+    if "v2" in checkpoint:
+        return f"round:{number}:phase:{current_phase(checkpoint)}:{completed_rounds + 1}"
+    return f"round:{number}"
+
+
+def meta_requests(change):
+    """How many benchmark requests a v2 change recorded, or None when it ran comparisons and kept no count."""
+    rows = [*change.get("benchmark", []), *(row for rows in change.get("cost_runs", []) for row in rows)]
+    if "meta_usage" in change:
+        return change["meta_usage"]["total"]["requests"]
+    if not rows:
+        started = any(stage["stage"] == "benchmark" for stage in change.get("verification", []))
+        return None if started and change.get("outcome") != "no_benchmark" else 0
+    if not all(row.get("usage") for row in rows):
+        return None
+    return sum(stats["attempts"] for row in rows for stats in row["usage"].values())
 
 
 def meter(

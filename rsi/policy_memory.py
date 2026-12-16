@@ -27,6 +27,7 @@ def _tasks(record):
     known = state["provenance"]
     if (digest(record["manifest"]) != record["manifest_hash"] or digest(record["config"]) != record["config_hash"]
             or known["target"] != fingerprint(record["manifest"]) or known["target"]["project"] != digest(record["project"])
+            or known.get("role_validation") != provenance(record["manifest"], []).get("role_validation")
             or record["config"].get("v2", {}).get("provenance", digest(known)) != digest(known)):
         raise ValueError("its task record does not match its manifest or configuration")
     return known
@@ -114,6 +115,16 @@ async def _edits(record, known):
     return edits
 
 
+def _direct(known):
+    """The tasks of one run itself, with the project that chose its roles."""
+    return [known["target"], *known["meta"], *([known["role_validation"]] if "role_validation" in known else [])]
+
+
+def _conflict(one, other):
+    """Two runs may choose their roles on the same project. Any other shared data would make them dependent."""
+    return overlaps(one, other) and not (one.get("roles_only") and other.get("roles_only"))
+
+
 async def load_policy_memory(store, run_ids, manifest, tasks):
     """Read the named runs, or raise ValueError when one of them cannot be trusted for this task and its benchmarks."""
     if not 1 <= len(run_ids) <= MAX_SOURCES or len(set(run_ids)) != len(run_ids):
@@ -124,9 +135,10 @@ async def load_policy_memory(store, run_ids, manifest, tasks):
         record = store.get(run_id)
         try:
             known = _tasks(record)
-            used = [known["target"], *known["meta"], *known["inherited"]]
-            if any(overlaps(task, other) for task in used for other in (own["target"], *own["meta"])):
-                raise ValueError("it shares a project, an input or a source_id with this task or its benchmark tasks")
+            used = [*_direct(known), *known["inherited"]]
+            if any(_conflict(task, other) for task in used for other in _direct(own)):
+                raise ValueError("it shares a project, an input or a source_id with this task, its benchmark tasks "
+                                 "or its role validation")
             memory["edits"].extend(await _edits(record, known))
         except (KeyError, TypeError, AttributeError, StopIteration) as error:
             raise ValueError(f"Run {run_id} cannot be a policy memory source: unreadable record ({type(error).__name__})") from None

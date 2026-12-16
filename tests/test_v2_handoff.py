@@ -52,7 +52,7 @@ class PhaseHandoffTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c["case_id"] for c in second["cases"] if c["route"] == "change"], ["dev-2", "dev-3"])
         report = second["composition"]
         [old] = report["carried"]
-        self.assertEqual(review(record)["rounds"][0]["composition"]["carried"], [old])
+        self.assertEqual(review(record)["rounds"][-1]["composition"]["carried"], [old])
         self.assertEqual(set(report["sources"]), {"1/dev-2", "1/dev-3", old})
         self.assertTrue(all(report["audits"][key]["passed"] for key in report["sources"]))
         self.assertEqual(report["pipeline_id"], second["selected"])
@@ -126,7 +126,7 @@ class PhaseHandoffTest(unittest.IsolatedAsyncioTestCase):
             control, calls, _ = await run(Metered, self.change, self.task, [BENCH], arm=Marks)
         Metered.cap = calls.used
         record, limited, _ = await run(Metered, self.change, self.task, [BENCH], arm=Marks)
-        rd = review(record)["rounds"][0]
+        rd = review(record)["rounds"][-1]
         self.assertEqual(rd["composition"]["carry_skipped"], "insufficient_budget")
         self.assertEqual(rd["selected"], rd["composition"]["pipeline_id"])
         self.assertEqual(rd["composition"]["sources"], ["1/dev-2", "1/dev-3"])

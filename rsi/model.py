@@ -33,6 +33,38 @@ PRESERVE_PIPELINE_FORM = ("The pipeline structure is locked: do not add, remove,
                           "step's arg or examples. Do not choose the restructure route.")
 
 
+# v2 sends an audit each repeated value once. The marker appears only where a field equals another field exactly.
+R8_REFERENCES = ('Inside experiment and step_context, {"same_as": "<path>"} stands for the value stored at that path of this '
+                 "payload. The two values are identical, so read the value there.")
+
+
+def _text(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True)
+
+
+def without_repeats(payload):
+    """Return an R8 payload whose exact repeats point to the copy that is kept. The input is not changed."""
+    def shared(row, key, kept, path):
+        marker = {"same_as": path}
+        same = key in row and _text(row[key]) == _text(kept) and len(_text(kept)) > len(_text(marker))
+        return {**row, key: marker} if same else row
+
+    # Calibration cases may leave out any of these fields.
+    if "experiment" in payload:
+        experiment, contract = payload["experiment"], payload.get("intervention", {})
+        for key in contract:
+            experiment = shared(experiment, key, contract[key], f"intervention.{key}")
+        for item in payload.get("checklist", []):
+            if "repair_plan" in item:
+                experiment = shared(experiment, "reviewed_plan", item["repair_plan"],
+                                    f"checklist[id={item['id']}].repair_plan")
+        payload = {**payload, "experiment": experiment}
+    if "step_context" in payload and "baseline_pipeline" in payload:
+        payload = {**payload, "step_context": shared(payload["step_context"], "step_before_pipeline",
+                                                     payload["baseline_pipeline"], "baseline_pipeline")}
+    return payload
+
+
 # The optimizer's own editable layer: notes adopted by the outer loop (rsi.meta) after a measured comparison.
 # Only the roles that diagnose, judge feasibility, route and design take notes; graders and audits never do.
 STRATEGY_ROLES = ("R3", "R5", "R6", "R7")
@@ -205,6 +237,7 @@ class AzureModel:
         self.on_metered_usage = on_metered_usage
         self._slots = asyncio.Semaphore(concurrency)
         self._attempts = Counter()
+        self._priced = []  # One row per measured request, with the rates of its model.
         self._input_tokens = self._output_tokens = self._cached_input_tokens = self._cache_write_tokens = 0
         self._attempts_with_usage = self._attempts_with_cache_breakdown = self._attempts_with_cache_writes = 0
         self._elapsed = 0.0
@@ -221,18 +254,21 @@ class AzureModel:
             if rows:
                 notes = "\n".join("- " + row["text"].strip() for row in rows)
                 self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + STRATEGY_HEADER + "\n" + notes + "\n"
-        if prompt_form not in PROMPT_FORMS:
-            raise ValueError(f"prompt_form must be one of: {', '.join(PROMPT_FORMS)}")
-        self.prompt_form = prompt_form
-        if prompt_form == "preserve":
-            for role in PROMPT_FORM_ROLES:
-                self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + PRESERVE_PROMPT_FORM + "\n"
-        if pipeline_form not in PIPELINE_FORMS:
-            raise ValueError(f"pipeline_form must be one of: {', '.join(PIPELINE_FORMS)}")
-        self.pipeline_form = pipeline_form
-        if pipeline_form == "preserve":
-            for role in PROMPT_FORM_ROLES:
-                self.prompts[role] = self.prompts[role].rstrip("\n") + "\n\n" + PRESERVE_PIPELINE_FORM + "\n"
+        self._shared_prompts = self.prompts
+        self.prompt_form, self.pipeline_form = prompt_form, pipeline_form
+        self.prompts = self._form_prompts(prompt_form, pipeline_form)
+
+    def _form_prompts(self, prompt_form, pipeline_form):
+        """The role prompts for a project with these two settings."""
+        prompts = dict(self._shared_prompts)
+        for name, form, forms, sentence in (("prompt_form", prompt_form, PROMPT_FORMS, PRESERVE_PROMPT_FORM),
+                                            ("pipeline_form", pipeline_form, PIPELINE_FORMS, PRESERVE_PIPELINE_FORM)):
+            if form not in forms:
+                raise ValueError(f"{name} must be one of: {', '.join(forms)}")
+            if form == "preserve":
+                for role in PROMPT_FORM_ROLES:
+                    prompts[role] = prompts[role].rstrip("\n") + "\n\n" + sentence + "\n"
+        return prompts
 
     @property
     def remaining(self):
@@ -240,11 +276,14 @@ class AzureModel:
 
     @property
     def stats(self):
+        unmeasured = sum(self._attempts.values()) - self._attempts_with_usage
+        # Present only with tariffs; None when a request was not measured or its price is unknown.
+        cost = {"estimated_cost_range_usd": None if unmeasured else cost_bounds(self._priced, {})} if self.model_tariffs else {}
         return {"attempts": sum(self._attempts.values()), "by_role": dict(self._attempts),
                 "input_tokens": self._input_tokens, "output_tokens": self._output_tokens,
                 "cached_input_tokens": self._cached_input_tokens, "cache_write_tokens": self._cache_write_tokens,
                 "attempts_without_cache_write_breakdown": sum(self._attempts.values()) - self._attempts_with_cache_writes,
-                "attempts_without_usage": sum(self._attempts.values()) - self._attempts_with_usage,
+                "attempts_without_usage": unmeasured, **cost,
                 "attempts_without_cache_breakdown": sum(self._attempts.values()) - self._attempts_with_cache_breakdown,
                 "elapsed_seconds": round(self._elapsed, 4)}
 
@@ -263,16 +302,21 @@ class AzureModel:
         if self.on_usage is not None:
             self.on_usage(ticket, inputs, cached, writes, outputs)
 
-        threshold = self.model_tariffs.get(model, {}).get("long_context_above_input_tokens")
-        return meter(inputs, cached, writes, outputs, reasoning_count(usage), threshold=threshold)
+        tariff = self.model_tariffs.get(model, {})
+        row = meter(inputs, cached, writes, outputs, reasoning_count(usage),
+                    threshold=tariff.get("long_context_above_input_tokens"))
+        self._priced.append({**row, "rates": tariff.get("rates")})
+        return row
 
     async def task_with_parameters(self, payload, parameters):
         return await self._call("TASK", payload, step_parameters(parameters))
 
-    async def validation_call(self, role, payload, profile):
+    async def validation_call(self, role, payload, profile, *, forms=None):
+        """One request with this profile. `forms` holds the (prompt, pipeline) form of a project other than the run's."""
         if role not in ROLES:
             raise ValueError("Unknown validation role")
-        return await self._call(role, payload, step_parameters(profile), attempt_limit=1)
+        return await self._call(role, payload, step_parameters(profile), attempt_limit=1,
+                                prompts=self._form_prompts(*forms) if forms else None)
 
     async def measure_role_profile(self, role, profile, payload):
         """One calibration observation against the production role prompt and shared ledger."""
@@ -287,11 +331,11 @@ class AzureModel:
             raise ValueError("Unknown RSI role")
         return await self._call(role, payload, self.role_parameters.get(role, self.default_parameters))
 
-    async def _call(self, role, payload, params, *, attempt_limit=3):
+    async def _call(self, role, payload, params, *, attempt_limit=3, prompts=None):
         if isinstance(payload.get("spec"), dict):
             # Modes receive their own evidence explicitly; other prompts need only the grading contract.
             payload = {**payload, "spec": semantic_spec(payload["spec"])}
-        instructions = self.prompts[role]
+        instructions = (prompts or self.prompts)[role]
         if ((role == "R8" and "composition_scope" in payload)
                 or (role == "PLAN_REVIEW" and any("composition_scope" in row for row in payload.get("items", ())))):
             instructions += "\n" + self.joint_instructions[role]
@@ -304,10 +348,17 @@ class AzureModel:
                         "expected_behavior": "<observation>", "falsifier": "<counterexample>"}
                 shape = {item["id"]: plan for item in payload["checklist"]}
                 payload = {**payload, "required_response_shape": {"repair_plans": shape}}
+        # The optimized pipeline must see the same text here as in production, so TASK requests keep their format.
+        compact = self.planning_instructions is not None and role != "TASK"
+        if compact and role == "R8":
+            shorter = without_repeats(payload)
+            if shorter != payload:
+                payload, instructions = shorter, instructions + "\n" + R8_REFERENCES
         request = {
             "model": params["model"], "store": False, "reasoning": {"effort": params["reasoning_effort"]},
             "max_output_tokens": params["max_output_tokens"], "instructions": instructions,
-            "input": "Return one JSON object.\n" + json.dumps(payload, ensure_ascii=False, allow_nan=False),
+            "input": "Return one JSON object.\n" + json.dumps(
+                payload, ensure_ascii=False, allow_nan=False, separators=(",", ":") if compact else None),
             "text": {"format": {"type": "json_object"}},
         }
         return await self.request(role, request, attempt_limit=attempt_limit)

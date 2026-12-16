@@ -14,6 +14,7 @@ from unittest import mock
 
 from rsi.__main__ import review, run_two_layer
 from rsi.model import AzureModel
+from rsi.optimization_layers import resolve_layers
 from rsi.policy_memory import load_policy_memory
 from rsi.store import Store
 from rsi.v2 import incident_pattern, run_v2
@@ -26,6 +27,17 @@ PLAN_TARGET = project("second-user", ["k--"], ["l--"])
 PLAN_BENCH = project("second-bench", ["m--"], ["n--"])
 MERGE_TARGET = project("second-marks", ["k--", "l..", "m!!"], ["n--..!!"])
 MERGE_BENCH = project("second-marks-bench", ["o--", "p.."], ["q--.."])
+
+
+ROLES_TASK = project("roles-task", ["y--"], ["z--"])
+
+
+def optimas(data, check=None):
+    """The task with a role search that is validated on `check`, or on the built-in project."""
+    if check is not None:  # Without a source_id the case IDs must differ too.
+        check = {**check, **{split: [{**case, "id": f"roles-{case['id']}"} for case in check[split]] for split in ("dev", "final")}}
+    return {**data, "rsi_model_search": ["one", "two"],
+            "optimization_layers": {"optimas": True if check is None else {"validation_project": check}}}
 
 
 class FirstIsRight(Orders):
@@ -306,6 +318,64 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "shares"):
                 await load_policy_memory(self.store, [old["id"]], target, tasks)
         self.assertEqual(len((await load_policy_memory(self.store, [old["id"]], PLAN_TARGET, [PLAN_BENCH]))["tasks"]), 2)
+
+    async def searched_source(self, manifest, tasks, sources=()):
+        """A run whose role search is settled without requests, so only its records matter."""
+        class Profiled(Orders):
+            role_parameters = {}
+
+        async def settled(_call, _manifest, _store, record, _config):
+            return {**record["checkpoint"], "effective_role_parameters": {}}
+        with mock.patch("rsi.v2.configure_run_roles", settled):
+            record = await self.run_v2(Profiled(propose("planning", LATEST)), manifest, tasks, sources=sources)
+        return record["id"]
+
+    async def test_role_validation_data_is_kept_apart_from_tasks_in_both_directions(self):
+        plain = await self.planning_source()
+        with_roles = await self.searched_source(optimas(project("user-2", ["e--"], ["f--"]), ROLES_TASK),
+                                                [project("bench-2", ["g--"], ["h--"])])
+        # This run validates no roles itself and inherits both kinds of data.
+        heir = await self.searched_source(project("user-3", ["i--"], ["j--"]), [project("bench-3", ["o--"], ["p--"])],
+                                          sources=[plain, with_roles])
+
+        async def load(source, target=PLAN_TARGET, tasks=(PLAN_BENCH,)):
+            return await load_policy_memory(self.store, [source], target, list(tasks))
+        renamed = {**ROLES_TASK, "project": "renamed"}
+        for name, source, target, tasks in (
+                ("its target validates roles", plain, optimas(PLAN_TARGET, ORDER_USER), [PLAN_BENCH]),
+                ("its benchmark validates roles", plain, optimas(PLAN_TARGET, {**ORDER_BENCH, "project": "renamed"}), [PLAN_BENCH]),
+                ("its validation is the target", with_roles, renamed, [PLAN_BENCH]),
+                ("its validation is a benchmark", with_roles, PLAN_TARGET, [renamed]),
+                ("inherited target validates roles", heir, optimas(PLAN_TARGET, ORDER_USER), [PLAN_BENCH]),
+                ("inherited validation is the target", heir, renamed, [PLAN_BENCH]),
+                ("inherited validation is a benchmark", heir, PLAN_TARGET, [ROLES_TASK])):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "shares"):
+                await load(source, target, tasks)
+        # Roles may be validated on the same project again.
+        for source in (with_roles, heir):
+            memory = await load(source, optimas(PLAN_TARGET, ROLES_TASK))
+            self.assertIn("reusable", {edit["use"] for edit in memory["edits"]})
+            self.assertNotRegex(json.dumps(memory["tasks"]), "roles-task|y--|z--")
+        # Evidence loaded for one validation project does not fit a run with another.
+        record = self.store.begin(PLAN_TARGET["project"], PLAN_TARGET, {})
+        with self.assertRaisesRegex(ValueError, "Policy memory must match"):
+            await run_v2(Orders(), optimas(PLAN_TARGET), self.store, record, phases=2, rounds=1, tasks=[PLAN_BENCH],
+                         bench_call=Orders, memory=memory)
+
+        saved = self.store.get(with_roles)["checkpoint"]
+        self.edit(with_roles, lambda cp: cp["v2"]["changes"][0]["benchmark"][0].update(project=ROLES_TASK["project"]))
+        [edit] = (await load(with_roles))["edits"]
+        self.assertEqual(edit["use"], "excluded")  # A gain on the validation project is no evidence.
+        self.edit(with_roles, lambda cp: (cp.clear(), cp.update(saved), cp["v2"]["provenance"].pop("role_validation")))
+        with self.assertRaisesRegex(ValueError, "task record"):
+            await load(with_roles)
+
+    async def test_the_built_in_role_validation_is_shared_by_runs_but_not_with_their_tasks(self):
+        builtin = resolve_layers(optimas(PLAN_TARGET))["optimization_layers"]["optimas"]["validation_project"]
+        source = await self.searched_source(optimas(ORDER_USER), [ORDER_BENCH])
+        self.assertTrue(await load_policy_memory(self.store, [source], optimas(PLAN_TARGET), [PLAN_BENCH]))
+        with self.assertRaisesRegex(ValueError, "shares"):
+            await load_policy_memory(self.store, [source], {**builtin, "project": "mine"}, [PLAN_BENCH])
 
     async def test_only_a_matched_verified_gain_is_reusable(self):
         source = await self.planning_source()

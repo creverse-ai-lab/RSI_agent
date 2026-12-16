@@ -25,6 +25,7 @@ from collections import Counter
 from pathlib import Path
 
 from .exposure import confirmation_exposure
+from .history import iter_rounds
 from .model import (MAX_NOTE_CHARS, MAX_NOTES_PER_ROLE, MODEL, PROMPT_DIR, STRATEGY_FILE, STRATEGY_ROLES, AzureModel,
                     check_strategy, load_strategy)
 from .reliability import is_ready
@@ -96,7 +97,9 @@ def run_digest(row, checkpoint, usage=None):
     usage = usage or {}
     rounds = []
     start = checkpoint.get("initial_dev", {})
-    for rd in checkpoint.get("rounds", []):
+    recorded = set()
+    for rd in iter_rounds(checkpoint):
+        recorded.add(f"round:{rd['round']}")
         repairs = []
         cases = [{"route": case["route"], "ready_at_start": is_ready(start.get(case["case_id"])),
                   "findings": [_finding(item) for item in case.get("items", [])]} for case in rd["cases"]]
@@ -128,7 +131,9 @@ def run_digest(row, checkpoint, usage=None):
         })
     return {"scenario": row["project"], "kind": row["kind"], "passed": row["passed"], "requests": row["requests"],
             "requests_by_role": row.get("requests_by_role", {}),
-            "requests_outside_rounds": {scope: roles for scope, roles in usage.items() if not scope.startswith("round:")},
+            # A v2 run that stopped within a round has requests but no record of that round.
+            "requests_outside_rounds": {scope: roles for scope, roles in usage.items() if not scope.startswith("round:")
+                                        or "v2" in checkpoint and scope not in recorded},
             "rounds": rounds,
             "final_status": row.get("final_status"), "release_reasons": [_clip(r) for r in row.get("release_reasons", [])],
             **({"error": _clip(row["error"])} if "error" in row else {})}
@@ -160,6 +165,15 @@ def project_digest(record, usage, requests_by_role):
     return digest
 
 
+def _v2_requests(report):
+    """{scope: {role: requests}} of a v2 run itself, without the benchmark requests of its policy comparisons."""
+    stages = {key: report.get(key) for key in ("rsi_model_search", "role_validation", "setup", "final", "unattributed")}
+    stages.update((f"round:{row['round']}", row["usage"]) for row in report["rounds"])
+    stages.update((f"policy:{row['phase']}" if row["phase"] else "policy", row["usage"]) for row in report.get("policy", []))
+    return {scope: {role: row["attempts"] for role, row in stage["by_role"].items()}
+            for scope, stage in stages.items() if stage and stage["by_role"]}
+
+
 def read_project_runs(db, project=None, limit=10):
     """Digests of finished runs in a run database, newest first: one project's versions when it is named."""
     from .store import Store
@@ -170,12 +184,15 @@ def read_project_runs(db, project=None, limit=10):
                 break
             if row["status"] == "running":
                 continue
-            usage = {}
-            for scope, role, count in store.db.execute(
-                    "SELECT scope, role, COUNT(*) FROM request_usage WHERE run_id = ? GROUP BY scope, role ORDER BY scope, role",
-                    (row["id"],)):
-                usage.setdefault(scope, {})[role] = count
-            digests.append(project_digest(store.get(row["id"]), usage, store.requests_by_role(row["id"])))
+            record, usage = store.get(row["id"]), {}
+            if "v2" in record["checkpoint"]:
+                usage = _v2_requests(store.usage_report(record))
+            else:
+                for scope, role, count in store.db.execute(
+                        "SELECT scope, role, COUNT(*) FROM request_usage WHERE run_id = ? GROUP BY scope, role ORDER BY scope, role",
+                        (row["id"],)):
+                    usage.setdefault(scope, {})[role] = count
+            digests.append(project_digest(record, usage, store.requests_by_role(row["id"])))
     return digests
 
 

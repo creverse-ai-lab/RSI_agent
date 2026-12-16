@@ -458,6 +458,45 @@ class ProjectLogTest(unittest.IsolatedAsyncioTestCase):
         for private in ("Blue Door", "Red  Room", "Home"):
             self.assertNotIn(private, text)
 
+    def test_v2_digests_cover_every_phase_and_count_each_request_of_the_run_once(self):
+        from rsi.store import Store
+
+        def rd(route):
+            return {"round": 1, "selected": None, "cases": [{"case_id": "c", "route": route, "items": [{"claim": "SECRET INPUT"}]}]}
+
+        def state(stage, archived=()):
+            return {"stage": stage, "changes": [], "phases": [{"phase": n, "round_log": [row]} for n, row in enumerate(archived, 1)]}
+        first, second = rd("change"), rd("keep")
+        with Store(self.db) as store:
+            rid = store.begin("two-phase", {"project": "two-phase"}, {"v2": {}})["id"]
+            store.save(rid, {"phase": "rsi_model_search"})
+            store.reserve_attempt(rid, "POLICY", 99)
+            for cp in ({"phase": "swarm", "rounds": [], "v2": state("layer1")},
+                       {"phase": "finalize", "rounds": [first], "v2": state("testing_policy")},
+                       {"phase": "swarm", "rounds": [], "v2": state("layer1", [first])},
+                       {"phase": "swarm", "rounds": [second], "v2": state("layer1", [first])}):
+                store.save(rid, cp)
+                if cp["v2"]["stage"] == "testing_policy":
+                    store.reserve_attempt(rid, "POLICY", 99)
+                    store.reserve_meta_attempt(rid, "R1")
+                else:
+                    store.reserve_attempt(rid, "R1", 99)
+            store.begin("two-phase", {"project": "two-phase", "new": 1}, {})  # It stopped within its third round.
+        digest, = read_project_runs(self.db, "two-phase")
+        self.assertEqual([(row["routes"], row["requests_by_role"]) for row in digest["rounds"]], [({"change": 1}, {"R1": 1}), ({"keep": 1}, {"R1": 1})])
+        outside = {"rsi_model_search": {"POLICY": 1}, "policy:1": {"POLICY": 1}, "round:3": {"R1": 1}}
+        self.assertEqual((digest["requests_outside_rounds"], digest["requests"], digest["requests_by_role"]),
+                         (outside, 5, {"POLICY": 2, "R1": 3}))
+        self.assertNotIn("SECRET", json.dumps(digest))
+        # Before v2.5 both phases logged their round as the first, so neither can claim the requests.
+        with sqlite3.connect(self.db) as database:
+            database.execute("UPDATE request_usage SET scope='round:1' WHERE scope LIKE 'round:%' AND run_id=?", (rid,))
+            database.execute("UPDATE request_usage SET scope='final' WHERE scope LIKE 'policy%' AND run_id=?", (rid,))
+        digest, = read_project_runs(self.db, "two-phase")
+        self.assertEqual([row["requests_by_role"] for row in digest["rounds"]], [{}, {}])
+        self.assertEqual(digest["requests_outside_rounds"],
+                         {"rsi_model_search": {"POLICY": 1}, "policy": {"POLICY": 1}, "unattributed": {"R1": 3}})
+
     async def test_inspect_reports_findings_and_leaves_proposals_untested(self):
         seen = {}
 

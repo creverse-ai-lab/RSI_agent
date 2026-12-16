@@ -27,12 +27,16 @@ from pathlib import Path
 from .cases import PLANNING_POLICY, planning_order
 from .composition import AUDITS, COMPOSITION_POLICY, audit_plan, composition_choice
 from .model import request_reserve
+from .optimization_layers import check_role_validation, configure_run_roles, layer_enabled, resolve_layers
+from .reliability import check_weights, is_ready, run_score
+from .role_search import validate_role_search
 from .sandbox import CodeStepError, check_source
 from .session import run_to_review
 from .store import Store
 from .trial import final_evaluation_cost
-from .workflow import (DEFAULT_PATIENCE, DEFAULT_POLICY, QUALITY_SIGNALS, build_graph, comparison, digest, evaluate,
-                       metrics, pair_checks, policy_choice, validate_manifest)
+from .v2_cost import _actual_usage, _meta_usage, _spent, cost_saving
+from .workflow import (DEFAULT_PATIENCE, DEFAULT_POLICY, QUALITY_SIGNALS, baseline_pipeline, build_graph, comparison, digest,
+                       evaluate, metrics, pair_checks, policy_choice, validate_manifest)
 
 MAX_PHASES = 3
 MAX_PHASE_ROUNDS = 5
@@ -50,7 +54,6 @@ FORKS = {"composition": "compose", "planning": "swarm", "selection": "select"}
 # Comparison results that let the remaining tasks run. "unverified" means that no changed decision was tested.
 EXERCISED = ("improved", "tie")
 PASSING = (*EXERCISED, "unverified")
-USAGE = {"attempts", "input_tokens", "output_tokens"}
 MAX_INCIDENTS = 12  # per module, in one proposal request
 MAX_ALTERNATIVES = 3  # composition answers listed per incident
 MAX_TRANSFERS = 3  # earlier results shown per module, in one proposal request
@@ -120,8 +123,15 @@ def overlaps(one, other):
 
 
 def provenance(manifest, tasks, memory=None):
-    """The tasks that the module changes of a run can depend on, including those behind the edits it was offered."""
+    """The tasks that the module changes of a run can depend on, including those behind the edits it was offered.
+
+    The project on which Optimas chose the roles is marked: it shaped the run but is no evidence for a change.
+    """
     own = {"target": fingerprint(manifest), "meta": [fingerprint(task) for task in tasks], "inherited": []}
+    manifest = resolve_layers(manifest)
+    if layer_enabled(manifest, "optimas"):
+        project = manifest["optimization_layers"]["optimas"]["validation_project"]
+        own["role_validation"] = {**fingerprint(project), "roles_only": True}
     if memory:
         # A caller of run_v2 may preload evidence and then change the tasks before starting the graph.
         if memory.get("for_tasks") != digest(own):
@@ -138,12 +148,26 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
     if type(cost_repeats) is not int or cost_repeats not in COST_REPEATS:
         raise ValueError(f"cost repeats must be one of {COST_REPEATS}")
 
-    validate_manifest(manifest)
+    manifest, tasks = resolve_layers(manifest), [resolve_layers(task) for task in tasks]
+    for data in (manifest, *tasks):
+        validate_manifest(data)
+        if data.get("weights") is not None and data.get("metric", "semantic") == "semantic":
+            if not isinstance(data["weights"], dict):
+                raise ValueError("weights must map scoring sheet IDs to numbers")
+            # Which IDs the sheet has is known only once it is built; their values can be checked now.
+            check_weights([{"id": key, "weight": value} for key, value in data["weights"].items()],
+                          [{"id": key} for key in data["weights"]])
+    check_role_validation(manifest)
     known = [fingerprint(manifest)]
+    if layer_enabled(manifest, "optimas"):
+        # The roles that work on every task are chosen on this project.
+        known.append(fingerprint(manifest["optimization_layers"]["optimas"]["validation_project"]))
     for task in tasks:
-        validate_manifest(task)
         if task.get("pipeline") is None:
             raise ValueError("A benchmark task needs its own starting pipeline")
+        baseline_pipeline(task, None)
+        if "joint_search" in task or "rsi_model_search" in task:
+            raise ValueError("Benchmark tasks cannot run a model search of their own")
         if "spec_from" in task:
             raise ValueError("Benchmark tasks must derive their own evaluation criteria")
         if "meta_modules" in task:
@@ -153,10 +177,8 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
                 raise ValueError(f"meta_modules must list distinct modules among: {', '.join(MODULES)}")
         identity = fingerprint(task)
         if any(overlaps(identity, other) for other in known):
-            raise ValueError("Benchmark tasks must be independent of the optimized task and of each other")
+            raise ValueError("Benchmark tasks must be independent of the optimized task, its role validation and each other")
         known.append(identity)
-    if any("joint_search" in data or "rsi_model_search" in data for data in (manifest, *tasks)):
-        raise ValueError("v2 does not combine with joint_search or rsi_model_search")
 
 
 def _sources(policies):
@@ -310,7 +332,8 @@ def stop_reason(cp, rounds):
         return "held"
     if cp.get("stop_reason"):
         return "budget"
-    if last.get("solved"):
+    # A joint search goes on within a phase to lower the cost, but solved cases leave a new policy nothing to improve.
+    if last.get("solved") or all(is_ready(run) and run_score(run) == 1 for run in cp["runs"].values()):
         return "goal_reached"
     if cp.get("human_attention"):
         return "no_improvement"
@@ -325,24 +348,6 @@ async def _arm(task, graph, call, store, run_id, rounds, start):
         raise ValueError("benchmark evaluation was held or ran out of requests")
     return cp, await evaluate(call, cp["spec"], cp["pipeline"], task["final"])
 
-
-
-def _spent(client, since=None):
-    """Requests and tokens of one client, or None when the metering is incomplete."""
-    stats = getattr(client, "stats", None)
-    if not stats or stats.get("attempts_without_usage", 1) or not USAGE <= stats.keys():
-        return None
-    now = {"requests": stats["attempts"], "tokens": stats["input_tokens"] + stats["output_tokens"]}
-    return {key: value - since[key] for key, value in now.items()} if since else now
-
-
-def _actual_usage(stats):
-    """Everything the clients really sent. Without complete metering the counts are lower bounds."""
-    known = [row for row in stats if row and USAGE <= row.keys()]
-    missing = sum(row.get("attempts_without_usage", row["attempts"]) for row in known)
-    return {"requests": sum(row["attempts"] for row in known),
-            "tokens": sum(row["input_tokens"] + row["output_tokens"] for row in known),
-            "requests_without_usage": missing, "complete": len(known) == len(stats) and not missing}
 
 
 def _paired_decisions(module, current, proposed):
@@ -449,21 +454,6 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
     return row
 
 
-def cost_saving(runs):
-    """Judge repeated comparisons of equal quality. Each run holds the benchmark rows of one repetition."""
-    if any(not (row.get("cost") or {}).get(arm) for rows in runs for row in rows for arm in ("current", "proposed")):
-        return {"saved": None, "reason": "Request or token metering is incomplete."}
-    total = {arm: {unit: [sum(row["cost"][arm][unit] for row in rows) for rows in runs]
-                   for unit in ("requests", "tokens")} for arm in ("current", "proposed")}
-    before, after = total["current"]["requests"], total["proposed"]["requests"]
-    # The smallest saving any pairing of repetitions could show, against how far repetitions differ by themselves.
-    reduction = min(before) - max(after)
-    variation = max(max(before) - min(before), max(after) - min(after))
-    tokens = all(b <= a for a, b in zip(total["current"]["tokens"], total["proposed"]["tokens"]))
-    return {"saved": reduction > variation and tokens, "reduction": reduction, "variation": variation,
-            "tokens_not_higher": tokens, "totals": total}
-
-
 async def _benchmark(tasks, *options):
     rows = []
     with tempfile.TemporaryDirectory() as directory:
@@ -474,17 +464,6 @@ async def _benchmark(tasks, *options):
             if status not in PASSING or (status == "unverified" and "meta_modules" in task):
                 break
     return rows
-
-
-def _meta_usage(change):
-    """What the comparisons of one change really spent, with the cost repetitions apart."""
-    def total(rows):
-        parts = [row["cost"]["total"] for row in rows]
-        return {**{key: sum(part[key] for part in parts) for key in ("requests", "tokens", "requests_without_usage")},
-                "complete": all(part["complete"] for part in parts)}
-
-    repeats = [row for rows in change.get("cost_runs", []) for row in rows]
-    return {"comparison": total(change["benchmark"]), "repeats": total(repeats), "total": total([*change["benchmark"], *repeats])}
 
 
 def _history(changes):
@@ -817,8 +796,9 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("held", "cost_unverified", verdict["reason"])
     if not verdict["saved"]:
         return close("rejected", "cost_not_repeated", "The saving did not exceed the variation between repetitions.")
-    return close("adopted", "cost_reduced", f"Equal quality with at least {verdict['reduction']} fewer requests in "
-                 f"{len(runs)} comparisons.", to_version=version)
+    saving = (f"a cost at least {verdict['reduction']:.6g} USD lower" if verdict.get("unit") == "usd"
+              else f"at least {verdict['reduction']} fewer requests")
+    return close("adopted", "cost_reduced", f"Equal quality with {saving} in {len(runs)} comparisons.", to_version=version)
 
 
 async def _replay_change(change, rounds, versions, phase_versions):
@@ -933,12 +913,22 @@ def _roll_back(state, rounds):
                 "reason": f"Version {policy['version']} of the {module} code failed during the phase."})
 
 
+def _with_profiles(factory, profiles):
+    """A benchmark client factory whose clients all use the role profiles chosen for the optimized task."""
+    def client():
+        made = factory()
+        made.role_parameters.update(profiles)
+        return made
+    return client
+
+
 async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUNDS, tasks=(), bench_call=None,
                  patience=DEFAULT_PATIENCE, checkpointer=None, cost_repeats=0, memory=None):
     """Advance to review. bench_call is a fresh-client factory or one such factory per benchmark project.
 
     `memory` is the result of rsi.policy_memory.load_policy_memory for this manifest and these tasks.
     """
+    manifest = resolve_layers(manifest)
     validate_v2(manifest, tasks, phases, rounds, cost_repeats)
     if tasks and phases > 1 and bench_call is None:
         raise ValueError("Benchmark tasks require a separate model client factory")
@@ -954,6 +944,16 @@ async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUN
     if (state.get("provenance", known) != known
             or state.get("policy_memory", {}).get("sources") != (memory or {}).get("sources")):
         raise ValueError("A run must continue with the tasks and policy memory it was started with")
+    if "rsi_model_search" in manifest:
+        # Chosen once, before the first phase. Both arms of every comparison and all later phases use the same profiles.
+        cp = await configure_run_roles(call, manifest, store, record, validate_role_search(manifest["rsi_model_search"]))
+        if cp.get("phase") == "rsi_model_search":
+            return store.get(run_id)
+        profiles = cp["effective_role_parameters"]
+        if isinstance(bench_call, dict):
+            bench_call = {name: _with_profiles(factory, profiles) for name, factory in bench_call.items()}
+        elif bench_call:
+            bench_call = _with_profiles(bench_call, profiles)
     while state["stage"] != "final":
         if state["stage"] == "layer1":
             graph = build_graph(call, manifest, store, run_id, record["approved_pipeline"], rounds, patience=patience,

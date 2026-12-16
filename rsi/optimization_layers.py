@@ -5,7 +5,7 @@ import json
 
 from .joint_search import validate_joint_search
 from .model import BudgetExceeded
-from .role_search import validate_role_search
+from .role_search import minimum_trials, search_roles, validate_role_search
 
 
 def _calibration_project():
@@ -61,6 +61,22 @@ def _validation(raw, target):
     return {"validation_project": project, "max_trials_per_role": n, "calls_per_trial": limit}
 
 
+def check_role_validation(manifest):
+    """Refuse a validation project that could not run as a task of its own.
+
+    Checked when a run starts and not in resolve_layers, so a run that is already stored can still be decided.
+    """
+    from .workflow import baseline_pipeline
+    if not layer_enabled(manifest, "optimas"):
+        return
+    project = manifest["optimization_layers"]["optimas"]["validation_project"]
+    if project["project"] == manifest["project"]:
+        raise ValueError("The Optimas validation_project needs a project name other than the target's")
+    if "spec_from" in project:
+        raise ValueError("The Optimas validation_project must derive its own evaluation criteria, without spec_from")
+    baseline_pipeline(project, None)
+
+
 def resolve_layers(manifest):
     """Compile explicit switches without changing legacy manifests or caller-owned data."""
     if not isinstance(manifest, dict) or "optimization_layers" not in manifest:
@@ -112,8 +128,10 @@ def layer_budget(manifest):
 
 
 class _ValidationClient:
-    def __init__(self, client, profiles, limit):
+    def __init__(self, client, project, profiles, limit):
         self.client = client
+        # The validation project is a task of its own, so the constraints of the target do not apply to it.
+        self.forms = project.get("prompt_form", "free"), project.get("pipeline_form", "free")
         self.default_parameters = client.default_parameters
         self.role_parameters = {**client.role_parameters, **profiles}
         self.limit = limit
@@ -130,7 +148,7 @@ class _ValidationClient:
             raise BudgetExceeded(self.failed[-1])
         self.called[role] += 1
         try:
-            return await self.client.validation_call(role, payload, profile)
+            return await self.client.validation_call(role, payload, profile, forms=self.forms)
         except (ValueError, RuntimeError, OSError) as error:
             self.failed.append(str(error))
             raise
@@ -162,7 +180,7 @@ class _ValidationCheckpoint:
 
 async def _global_trial(project, profiles, model, cap):
     from .workflow import build_graph
-    client = _ValidationClient(model, profiles, cap)
+    client = _ValidationClient(model, project, profiles, cap)
     store = _ValidationCheckpoint()
     try:
         graph = build_graph(client, project, store, "role-validation", None, 1)
@@ -203,3 +221,53 @@ async def validate_role_changes(manifest, report, incumbent, model, save_state, 
     aligned = await align_roles(report, incumbent, evaluate, cfg["max_trials_per_role"])
     return {**aligned, "global_validation": {"project": cfg["validation_project"]["project"],
             "metric": "exact", "runs": list(trials.values())}}
+
+
+async def configure_run_roles(model, manifest, store, record, config):
+    """Choose the RSI role profiles once per run. The phase stays rsi_model_search when no profile qualifies."""
+    cp = record["checkpoint"]
+    if "effective_role_parameters" in cp:
+        model.role_parameters.update(cp["effective_role_parameters"])
+        return cp
+    run_id = record["id"]
+    incumbent = {role: model.role_parameters.get(role, model.default_parameters) for role in config["roles"]}
+    progress = cp.get("role_search_observations", {})
+    report = cp.get("rsi_model_search")
+    if report is None:
+        reserved = layer_budget(manifest) + 2  # Keep Optimas validation and R1/R2 setup funded.
+        minimum = minimum_trials(config, progress) + reserved
+        if model.remaining < minimum:
+            raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
+        cp = {**cp, "phase": "rsi_model_search"}
+        store.save(run_id, cp)
+
+        def save_progress(observations):
+            store.save(run_id, {**cp, "role_search_observations": observations})
+
+        report = await search_roles(config, incumbent, model.measure_role_profile, progress, save_progress,
+                                    max_new_trials=model.remaining - reserved)
+        cp = {k: v for k, v in cp.items() if k != "role_search_observations"}
+        cp["rsi_model_search"] = report
+        store.save(run_id, cp)
+    if set(config["roles"]) == set(report["role_parameters"]) and layer_enabled(manifest, "optimas"):
+        cp = {**cp, "phase": "role_validation"}
+        store.save(run_id, cp)
+
+        def save_validation(state):
+            store.save(run_id, {**cp, "role_validation": state})
+
+        report = await validate_role_changes(manifest, report, incumbent, model, save_validation,
+                                             cp.get("role_validation", {}))
+        cp.pop("role_validation", None)
+        cp["rsi_model_search"] = report
+    missing = [role for role in config["roles"] if role not in report["role_parameters"]]
+    if missing:
+        reason = "No eligible measured RSI model profile for " + ", ".join(missing)
+        cp.update(phase="rsi_model_search", release_blocked=True,
+                  final={"status": "role_search_failed", "release_reasons": [reason]})
+        store.fail_role_search(run_id, cp)
+        return cp
+    model.role_parameters.update(report["role_parameters"])
+    cp.update(phase="specify", effective_role_parameters=dict(model.role_parameters))
+    store.save(run_id, cp)
+    return cp

@@ -1,0 +1,33 @@
+{
+  "project": "uri-component",
+  "guide": "Decode one URI component in four stages. The space stage converts all %20 to literal spaces, the plus stage converts %2B to +, the fragment stage converts %23 to #, and the slash stage converts %2F to /. Match uppercase escapes exactly, leave all other characters, literal plus signs and other escapes untouched. Return only the decoded string.",
+  "metric": "exact",
+  "pipeline_form": "preserve",
+  "case_slots_per_round": 2,
+  "research_features": "baseline",
+  "pipeline": {"steps": [
+    {"id": "raw", "op": "select", "arg": "component", "sources": ["input"]},
+    {"id": "space", "op": "replace", "arg": "[\"%20\", \"%20\"]", "sources": ["raw"]},
+    {"id": "plus", "op": "replace", "arg": "[\"%2B\", \"%2B\"]", "sources": ["space"]},
+    {"id": "fragment", "op": "replace", "arg": "[\"%23\", \"%23\"]", "sources": ["plus"]},
+    {"id": "slash", "op": "replace", "arg": "[\"%2F\", \"%2F\"]", "sources": ["fragment"]}
+  ]},
+  "design": [
+    {"id": "design-0", "input": {"component": "A%20B%2B%23C%2F01"}, "expected": "A B+#C/01"}
+  ],
+  "dev": [
+    {"id": "dev-0", "input": {"component": "q%20w"}, "expected": "q w"},
+    {"id": "dev-1", "input": {"component": "line%2B1"}, "expected": "line+1"},
+    {"id": "dev-2", "input": {"component": "%23tag"}, "expected": "#tag"},
+    {"id": "dev-3", "input": {"component": "a%2Fb"}, "expected": "a/b"},
+    {"id": "dev-4", "input": {"component": "keep+%2f~%50"}, "expected": "keep+%2f~%50"}
+  ],
+  "final": [
+    {"id": "test-0", "input": {"component": "a%2Fb%23c%20d%2Be"}, "expected": "a/b#c d+e"},
+    {"id": "test-1", "input": {"component": "X%23P%20Q"}, "expected": "X#P Q"},
+    {"id": "test-2", "input": {"component": "a%2Bb%2Fc%2Fd"}, "expected": "a+b/c/d"},
+    {"id": "test-3", "input": {"component": "safe+string%24%2f"}, "expected": "safe+string%24%2f"},
+    {"id": "test-4", "input": {"component": "%2Fv4"}, "expected": "/v4"},
+    {"id": "test-5", "input": {"component": "012%2B%20%20Z%23R%2F2"}, "expected": "012+  Z#R/2"}
+  ]
+}

@@ -12,7 +12,7 @@ from .axes import axis_regressions, axis_scores, fails_axis, frozen_criteria, pi
 from .case_graph import build_case_graph
 from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, extract_required_facts, new_case_result,
                     review_repair)
-from .composition import compose_candidate
+from .composition import carry_repairs, compose_candidate
 from .fewshot import few_shot_candidate, few_shot_config
 from .memory import memory_config, recall, remember, select_lessons
 from .model import BudgetExceeded, request_reserve
@@ -535,9 +535,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     def round_focus(cp):
         return pick_focus(axis_scores(cp["spec"], cp["runs"]), manifest.get("focus_axis"))
 
-    def round_queue(cp):
-        return exploration_queue(active_cases(cp), cp, manifest.get("case_slots_per_round", len(dev)),
-                                 round_focus(cp))
+    slots = manifest.get("case_slots_per_round", len(dev))
 
     def final_cost(cp, pipeline=None):
         return final_evaluation_cost(manifest, cp["spec"], cp["initial"], pipeline or cp["pipeline"])
@@ -545,9 +543,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     def exploration_reserve(cp):
         return final_cost(cp) + int(cp["spec"]["metric"] == "semantic")
 
-    def fits_round(cp):
+    def fits_round(cp, queued=None):
         # Each case needs at least an overview and a routing decision.
-        queued = len(round_queue(cp))
+        if queued is None:
+            queued = min(slots, len(active_cases(cp)))
         return bool(queued) and call.total_remaining >= exploration_reserve(cp) + 2 * queued
 
     def reserve_final(node, *, preserve_audit=False):
@@ -563,10 +562,17 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     async def swarm(state):
         """Prepare what the round's cases share. The cases themselves run as parallel subgraphs."""
         cp = state["checkpoint"]
-        if not fits_round(cp):
+        ranked = exploration_queue(active_cases(cp), cp, len(dev), round_focus(cp))
+        carried = carry_repairs(cp, ranked, slots) if policies else {}
+        queue = [c["id"] for c in ranked[:slots]]
+        if carried:
+            covered = {source["case"]["case_id"] for source in carried.values()}
+            # Fill a freed slot only with another failure. Do not add a diagnosis of a solved case.
+            extra = [c["id"] for c in ranked[slots:] if not is_ready(cp["runs"][c["id"]])]
+            queue = [key for key in queue if key not in covered] + extra[:len(covered)]
+        if not fits_round(cp, len(queue)):
             return {**commit(cp, "finalize", stop_reason="insufficient_exploration_budget"), "round_context": None}
         # Fit local step rewards to the trials measured so far (none exist in the first round).
-        queue = [case["id"] for case in round_queue(cp)]
         token = request_reserve.set(exploration_reserve(cp) + 2 * len(queue))
         try:
             rewards, reward_report = await learn_step_rewards(call, cp, manifest)
@@ -575,7 +581,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         scores = await score_traces(rewards, {key: cp["runs"][key] for key in queue}) if rewards else {}
         return {"case_results": None,
                 "round_context": {"experience": recall(store, run_id, manifest), "rewards": rewards,
-                                  "reward_report": reward_report, "step_scores": scores, "queue": queue}}
+                                  "reward_report": reward_report, "step_scores": scores, "queue": queue,
+                                  "carried": carried}}
 
     def fan_out(state):
         """One Send per scheduled case; a round with no scheduled case goes straight to collection."""
@@ -640,6 +647,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                                            "rubric_version": cp["spec"].get("rubric_version", 1)}
             outcomes.append(result)
         return {**commit(cp, "compare", cases=outcomes, step_rewards=context["rewards"],
+                         **({"carried_repairs": context["carried"]} if context.get("carried") else {}),
                          step_reward_report=context["reward_report"]), "case_results": None}
 
     async def compare(state):
@@ -717,12 +725,13 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         return commit(cp, "compose", candidates=results, joint_round=search)
 
     async def compose(state):
-        cp = state["checkpoint"]
+        cp = dict(state["checkpoint"])
+        carried = cp.pop("carried_repairs", None)
         if cp.get("held_scopes"):
             return commit(cp, "redesign", composition={"status": "skipped", "reason": "Shared rubric on hold"})
         report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, compare_outputs,
                                                 regression_checks=cp.get("regression_checks", {}).get("checks", ()),
-                                                policy=policies["composition"] if policies else None)
+                                                policy=policies["composition"] if policies else None, carried=carried)
         return commit(cp, "redesign", composition=report, candidates={**cp["candidates"], **extra})
 
     async def redesign(state):

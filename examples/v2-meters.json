@@ -1,0 +1,33 @@
+{
+  "project": "meter-report",
+  "guide": "Compute a report from four nonempty integer arrays. Each step reads only its namesake array. The peak step returns the maximum of peak, floor the minimum of floor, total the sum of total, count the number of elements in count. Each result is a decimal integer string. Join the four strings in that order with | and no spaces. Keep the report step unchanged.",
+  "metric": "exact",
+  "pipeline_form": "preserve",
+  "case_slots_per_round": 2,
+  "research_features": "baseline",
+  "pipeline": {"steps": [
+    {"id": "peak", "op": "expr", "sources": ["input"], "arg": "to_string(peak[0])"},
+    {"id": "floor", "op": "expr", "sources": ["input"], "arg": "to_string(floor[0])"},
+    {"id": "total", "op": "expr", "sources": ["input"], "arg": "to_string(total[0])"},
+    {"id": "count", "op": "expr", "sources": ["input"], "arg": "to_string(count[0])"},
+    {"id": "report", "op": "join", "sources": ["peak", "floor", "total", "count"], "arg": "|"}
+  ]},
+  "design": [
+    {"id": "design-0", "input": {"peak": [1, 9], "floor": [5, -2], "total": [7, 8], "count": [0, 1]}, "expected": "9|-2|15|2"}
+  ],
+  "dev": [
+    {"id": "dev-0", "input": {"peak": [1, 7], "floor": [2], "total": [9], "count": [1]}, "expected": "7|2|9|1"},
+    {"id": "dev-1", "input": {"peak": [7], "floor": [5, -3], "total": [4], "count": [1]}, "expected": "7|-3|4|1"},
+    {"id": "dev-2", "input": {"peak": [8], "floor": [6], "total": [7, 9], "count": [1]}, "expected": "8|6|16|1"},
+    {"id": "dev-3", "input": {"peak": [8], "floor": [5], "total": [2], "count": [6, 9, 2]}, "expected": "8|5|2|3"},
+    {"id": "dev-4", "input": {"peak": [9], "floor": [5], "total": [1], "count": [1]}, "expected": "9|5|1|1"}
+  ],
+  "final": [
+    {"id": "test-0", "input": {"peak": [2, 5, 4], "floor": [8, 1], "total": [2, 8], "count": [8, 9]}, "expected": "5|1|10|2"},
+    {"id": "test-1", "input": {"peak": [5, 7], "floor": [1], "total": [3, 4], "count": [1]}, "expected": "7|1|7|1"},
+    {"id": "test-2", "input": {"peak": [4], "floor": [3, 2], "total": [6], "count": [0, 0]}, "expected": "4|2|6|2"},
+    {"id": "test-3", "input": {"peak": [3], "floor": [2], "total": [9], "count": [1]}, "expected": "3|2|9|1"},
+    {"id": "test-4", "input": {"peak": [0], "floor": [1], "total": [5], "count": [6, 6, 6, 6]}, "expected": "0|1|5|4"},
+    {"id": "test-5", "input": {"peak": [0, 3], "floor": [9, 3], "total": [8, 3, 1], "count": [0, 3]}, "expected": "3|3|12|2"}
+  ]
+}

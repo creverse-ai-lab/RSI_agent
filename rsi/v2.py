@@ -61,9 +61,9 @@ PROPOSAL_FIELDS = {"module", "base_version", "base_sha256", "before", "after", "
 REUSE_FIELDS = PROPOSAL_FIELDS - {"before", "after"} | {"reuse_id"}
 
 
-def _repairs(*rows):
+def _repairs(*rows, carried=()):
     """Composition input from (round, case, gain, candidate, positions it conflicts with)."""
-    ids = [f"r{row[0]}c{row[1]}" for row in rows]
+    ids = [("p1" if i in carried else "") + f"r{row[0]}c{row[1]}" for i, row in enumerate(rows)]
     return [{"id": ids[n], "round": number, "gain": gain, "candidate": candidate, "regressed_cases": n % 2,
              "changed_steps": 1 + n % 3, "conflicts_with": [ids[other] for other in conflicts]}
             for n, (number, _, gain, candidate, conflicts) in enumerate(rows)]
@@ -92,6 +92,7 @@ def _candidates(*rows):
 CONTRACT_INPUTS = {
     "composition": [
         _repairs((2, 7, 0.25, 1, ()), (3, 4, 1, 2, ())),
+        _repairs((1, 5, 1, 1, ()), (1, 8, 1, 2, ()), (1, 1, 1, 3, ()), carried=(2,)),
         _repairs((1, 12, 0.5, 1, (1,)), (4, 3, 0.5, 2, (0,))),
         _repairs((2, 5, 0, 1, (2,)), (2, 9, 0.1, 1, ()), (3, 5, 1, 2, (0, 3)), (3, 6, 0.1, 3, (2,)), (5, 11, 0.1, 4, ())),
         _repairs(*((1 + n // 6, 1 + n % 6, n % 5 / 4, n + 1, [m for m in (n - 1, n + 1) if 0 <= m < 24]) for n in range(24)))],
@@ -162,11 +163,14 @@ def _sources(policies):
     return {name: row["source"] for name, row in policies.items()}
 
 
-def _merge_inputs(rounds, number, sources):
+def _merge_inputs(rounds, number, sources, carried=None):
     """The pipelines that one recorded composition merged: (current, repairs by offered id, pipelines already compared)."""
     cases = {f"{rd['round']}/{case['case_id']}": (rd["round"], case) for rd in rounds for case in rd["cases"]}
     repairs, current = {}, None
     for row_id, key in sources.items():
+        if carried and key in carried:
+            repairs[row_id] = carried[key]
+            continue
         found, case = cases[key]
         origin = case["repair_origin"]
         repairs[row_id] = {"parent": origin["parent"], "candidate": case["candidate"], "candidate_id": origin["candidate_id"]}
@@ -261,7 +265,7 @@ def decisions(phase, rounds):
                 # A failed review is evidence only if the whole audit completed.
                 report["status"] == "withheld" and (set(audits) != set(report.get("sources", []))
                                                     or all(audit["passed"] for audit in audits.values())),
-                merge=_merge_inputs(rounds, number, report["policy"]["sources"]))
+                merge=_merge_inputs(rounds, number, report["policy"]["sources"], report["policy"].get("carried")))
         if "selection_policy" in rd:
             add("selection", f"r{number}", rd["selection_policy"], {"improved": rd.get("improved", False)},
                 rd["selected"] is None)

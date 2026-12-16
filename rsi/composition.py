@@ -5,8 +5,9 @@ from pathlib import Path
 from .cases import check_preservation, verify_diagnostic_candidate
 from .pipeline import dependencies, validate_pipeline
 from .preservation import reviewed_preservation
-from .reliability import same_output
+from .reliability import is_ready, same_output
 from .sandbox import CodeStepError, run_policy
+from .trial import case_cost
 
 # v2's replaceable composition code: which measured repairs are merged, in which order, and how the result is audited.
 # "separate" shows each auditor only its own repair's contract. "joint" also names every other approved change and its
@@ -64,12 +65,9 @@ def merge_repairs(current, sources):
     return merged
 
 
-def composition_sources(cp):
+def _measured_repairs(rounds, version, *, eligible_only=False):
     """Keep the original output and audit contract locally; send only development evidence."""
     sources = {}
-    version = cp["spec"].get("rubric_version", 1)
-    rounds = [*cp["rounds"], {"round": len(cp["rounds"]) + 1, "cases": cp["cases"],
-                              "candidates": cp["candidates"]}]
     for rd in rounds:
         for row in rd["cases"]:
             origin = row.get("repair_origin")
@@ -82,6 +80,9 @@ def composition_sources(cp):
             pair = comp["pairs"][row["case_id"]]
             if "delta" not in pair or pair["delta"] < 0 or pair["new_violations"]:
                 continue
+            if eligible_only and (not comp["eligible"] or row.get("incomplete") or pair["delta"] <= 0
+                                  or not is_ready(arm["runs"][row["case_id"]])):
+                continue
             key = f"{rd['round']}/{row['case_id']}"
             sources[key] = {**origin, "case": row, "candidate": arm["pipeline"],
                             "evidence": {"round": rd["round"], "case_id": row["case_id"],
@@ -90,6 +91,62 @@ def composition_sources(cp):
                                                          if p.get("delta", 0) < 0 or p.get("new_violations")
                                                          or p.get("readiness_regressed")]}}
     return sources
+
+
+def composition_sources(cp):
+    current = {"round": len(cp["rounds"]) + 1, "cases": cp["cases"], "candidates": cp["candidates"]}
+    return _measured_repairs([*cp["rounds"], current], cp["spec"].get("rubric_version", 1))
+
+
+def carry_repairs(cp, ranked, limit):
+    """Avoid rediscovering repairs in the first round after a verified change to composition.
+
+    Only carry inputs to a merge that the adopted policy actually changed on replay. Never
+    carry a merged result, a grade or eligibility into the new round.
+    """
+    state = cp.get("v2", {})
+    if cp["rounds"] or cp.get("held_scopes") or not state.get("changes"):
+        return {}
+    change = state["changes"][-1]
+    if (change.get("module") != "composition" or change.get("status") != "adopted"
+            or change.get("outcome") != "quality_improved"):
+        return {}
+    previous = state["phases"][-1]
+    if (change["phase"] != previous["phase"] or not previous.get("round_log")
+            or change["to_version"] != state["policies"]["composition"]["version"]):
+        return {}
+    pending = {case["id"] for case in ranked if not is_ready(cp["runs"][case["id"]])}
+    if len(pending) < 2:
+        return {}
+    phase, rounds = previous["phase"], previous["round_log"]
+    measured = _measured_repairs(rounds, cp["spec"].get("rubric_version", 1), eligible_only=True)
+    cited = {row["incident"]: row["proposed"]["repairs"] for row in change.get("replay", [])
+             if row["cited"] and row["changed"]}
+    scheduled = {case["id"] for case in ranked[:limit]} & pending
+    carry = {}
+    for rd in reversed(rounds):
+        report = rd.get("composition") or {}
+        if report.get("status") != "withheld":
+            continue
+        for row_id in cited.get(f"phase{phase}.r{rd['round']}.composition", []):
+            key = report["policy"]["sources"][row_id]
+            source = measured.get(key)
+            if not source:
+                continue
+            case_id = source["case"]["case_id"]
+            current = cp["runs"][case_id]
+            if (case_id not in scheduled or "error" in current or "execution_error" in current
+                    or not same_output(current["output"], source["before_output"])):
+                continue
+            try:
+                merged = merge_repairs(cp["pipeline"], [source])
+            except ValueError:
+                continue
+            if merged != cp["pipeline"]:
+                carry[f"p{phase}r{key}"] = {**source, "phase": phase}
+                scheduled.remove(case_id)
+    # A new composition still needs fresh evidence. If all remaining failures are old, explore as usual.
+    return carry if len(carry) < len(pending) else {}
 
 
 def _gain(source):
@@ -134,7 +191,8 @@ def composition_rows(current, sources, cases):
     """Describe the measured repairs by code-derived values alone. Returns (rows, {row id: source key})."""
     position = {row["case_id"]: number for number, row in enumerate(cases, 1)}
     candidates = {}
-    ids = {key: f"r{s['evidence']['round']}c{position[s['case']['case_id']]}" for key, s in sorted(sources.items())}
+    ids = {key: (f"p{s['phase']}" if "phase" in s else "") + f"r{s['evidence']['round']}c{position[s['case']['case_id']]}"
+           for key, s in sorted(sources.items())}
 
     def conflict(a, b):
         try:
@@ -247,22 +305,41 @@ async def review_releases(call, spec, key, chosen, scope, run):
 
 
 async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison, *, regression_checks=(),
-                            policy=None):
+                            policy=None, carried=None):
     sources = composition_sources(cp)
     current_round = len(cp["rounds"]) + 1
-    distinct = {s["candidate_id"] for s in sources.values()}
-    if len(distinct) < 2 or not any(s["evidence"]["round"] == current_round for s in sources.values()):
-        return {"status": "skipped", "reason": "No new combination of measured repairs."}, {}
+    fresh = any(s["evidence"]["round"] == current_round for s in sources.values())
     report = {"status": "withheld"}
+    if carried:
+        # Do not forfeit a merge of the new repairs for lack of one more R8. The caller
+        # already reserves final evaluation and the rubric audit. Allow for blind pairs too.
+        pairs = 0
+        if cp["spec"]["metric"] == "semantic":
+            pairs = 2 * (1 + sum(arm["comparison"]["eligible"] for arm in cp["candidates"].values()))
+        trial = len(dev) * (case_cost(cp["spec"], cp["pipeline"]) + pairs)
+        if not fresh or call.remaining < trial + len(sources) + len(carried):
+            report["carry_skipped"] = "no_fresh_repair" if not fresh else "insufficient_budget"
+            carried = None
+        else:
+            report["carried"] = list(carried)
+            sources.update(carried)
+    distinct = {s["candidate_id"] for s in sources.values()}
+    if len(distinct) < 2 or not fresh:
+        return {**report, "status": "skipped", "reason": "No new combination of measured repairs."}, {}
     order, joint = None, False
     if policy is not None:
         rows, names = composition_rows(cp["pipeline"], sources, cp["cases"])
         record = report["policy"] = {"offered": rows, "sources": names}
+        if carried:
+            # Keep the round independently replayable. These pipelines never enter the policy's input.
+            record["carried"] = {key: {field: source[field] for field in ("parent", "candidate", "candidate_id")}
+                                 for key, source in carried.items()}
         try:
             record["chosen"] = await composition_choice(policy, rows)
         except CodeStepError as error:
-            # The built-in composition stands, and the failure counts against this composition code.
-            ranked = sorted(rows, key=lambda row: -row["gain"])
+            # Only the replacement policy may adopt a prior input. The fallback uses this phase alone.
+            local = [row for row in rows if not carried or names[row["id"]] not in carried]
+            ranked = sorted(local, key=lambda row: -row["gain"])
             record.update(error=str(error), chosen={"repairs": [row["id"] for row in ranked], "audit": "separate"})
         order, joint = [names[key] for key in record["chosen"]["repairs"]], record["chosen"]["audit"] == "joint"
         report["audit"] = record["chosen"]["audit"]

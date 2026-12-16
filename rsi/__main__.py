@@ -119,7 +119,8 @@ def review(record, full=False, fact_labels=None):
             "research_metrics": round_research_metrics(r, fact_labels=labels),
             "evaluator_checks": checks,
             "held_scopes": r.get("held_scopes", []),
-            "composition": {k: composition[k] for k in ("status", "action", "reason", "sources", "pipeline_id", "audit")
+            "composition": {k: composition[k] for k in ("status", "action", "reason", "sources", "carried",
+                                                        "carry_skipped", "pipeline_id", "audit")
                             if k in composition},
             **({"redesign": {k: r["redesign"][k] for k in ("status", "trigger", "reason", "changes", "pipeline_id", "outcome")
                              if k in r["redesign"]}} if r.get("redesign") else {}),

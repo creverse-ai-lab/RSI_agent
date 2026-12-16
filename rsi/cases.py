@@ -12,7 +12,7 @@ from .redesign import restructure_request
 from .replanning import alternative_route, check_replanned_patch, repair_step_id
 from .model import BudgetExceeded
 from .pipeline import OPS, PipelineExecutionError, pipeline_structure, structure_locked, validate_pipeline
-from .sandbox import CodeStepError, verify_new_code
+from .sandbox import CodeStepError, run_policy, verify_new_code
 from .preservation import merge_preservation, path_identities, path_identity
 from .regression_checks import regression_failures
 from .reliability import grade_error, grade_output, grading_evidence, readiness, repeat_status, same_output, semantic_spec
@@ -644,10 +644,8 @@ def prior_repairs(history):
     return records
 
 
-async def review_repair(call, spec, case, before_plan, after_plan, before_output, after_output, case_result,
-                        *, before_trace=(), after_trace=(), profile_trial=None, regression_checks=()):
-    """Evaluate one frozen intervention on a probe or on an independently assembled plan."""
-    contract = case_result["intervention"]
+def check_preservation(contract, before_output, after_output, *, before_trace=(), after_trace=()):
+    """Compare every protected path of a contract with the same path of the new output."""
     checks = []
     for rule in contract["preserve"]:
         unavailable = {}
@@ -662,6 +660,16 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
                        "source": rule.get("source", "unspecified"),
                        **unavailable,
                        **{k: rule[k] for k in ("step", "source_evidence", "owner_item") if k in rule}})
+    return checks
+
+
+async def review_repair(call, spec, case, before_plan, after_plan, before_output, after_output, case_result,
+                        *, before_trace=(), after_trace=(), profile_trial=None, regression_checks=(),
+                        composition_scope=None):
+    """Evaluate one frozen intervention on a probe or on an independently assembled plan."""
+    contract = case_result["intervention"]
+    checks = check_preservation(contract, before_output, after_output, before_trace=before_trace,
+                                after_trace=after_trace)
     items = case_result["items"]
     experiment = case_result["experiment"]
     if "verified_ids" in case_result:
@@ -669,6 +677,7 @@ async def review_repair(call, spec, case, before_plan, after_plan, before_output
     experiment = {**experiment, "preserve": contract["preserve"]}
     payload = {
         **({"profile_trial": profile_trial} if profile_trial is not None else {}),
+        **({"composition_scope": composition_scope} if composition_scope is not None else {}),
         **({"step_context": case_result["step_context"]} if "step_context" in case_result else {}),
         "spec": spec, "input": case["input"], "experiment": experiment,
         "required_item_ids": [row["id"] for row in items],
@@ -1365,11 +1374,61 @@ async def stage_route(call, spec, case, base, baseline_run, run_pipeline, routin
     return plans, guards
 
 
+# v2's replaceable planning code: the order in which one case's reviewed repairs are tried. The default keeps the
+# router's order. It cannot add, drop or repeat a plan, or separate a pair that the reviewed plans link.
+PLANNING_POLICY = """def run(plans):
+    return [plan["id"] for plan in plans]
+"""
+
+
+def planning_rows(plans, items, base):
+    by_id = {item["id"]: item for item in items}
+    index = {step["id"]: number for number, step in enumerate(base["steps"])}
+    # A plan or a temporary freeze that names another finding depends on it; the reviewed order of that pair stays.
+    text = {key: json.dumps([by_id[key].get("repair_plan"), plans[key].get("preserve", [])], ensure_ascii=False)
+            for key in plans}
+
+    def linked(a, b):
+        return any(re.search(rf"\b{re.escape(other)}\b", text[key]) for key, other in ((a, b), (b, a)))
+
+    rows = []
+    for key, route in plans.items():
+        item = by_id[key]
+        found = item.get("step")
+        need = item.get("need")
+        rows.append({"id": key, "need": need if isinstance(need, str) and need in NEEDS else "unknown",
+                     "finding_step_index": index.get(found) if isinstance(found, str) else None,
+                     "edit_step_index": index.get(repair_step_id(item)),
+                     "may_add_step": bool(route.get("new_component_role")),
+                     "instruction_only": bool(route.get("reviewed_plan", {}).get("instruction_only")),
+                     "preserved_paths": len(route.get("preserve", [])),
+                     "after": [row["id"] for row in rows if linked(row["id"], key)]})
+    return rows
+
+
+async def planning_order(source, offered):
+    order = await run_policy(source, offered)
+    if (not isinstance(order, list) or not all(isinstance(key, str) for key in order)
+            or sorted(order) != sorted(row["id"] for row in offered)):
+        raise CodeStepError("planning code must return every offered plan id exactly once")
+    if any(order.index(first) > order.index(row["id"]) for row in offered for first in row["after"]):
+        raise CodeStepError("planning code must keep each plan behind the plans listed in its after field")
+    return order
+
+
 async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, history, result, plans, guards, experience=(),
-                       *, regression_checks=()):
+                       *, regression_checks=(), planning_policy=None):
     """Apply the queued repairs one item at a time; each must pass its probe and audit to stay."""
     items = result["items"]
     by_id = {item["id"]: item for item in items}
+    if planning_policy is not None and len(plans) > 1:
+        record = result["planning_policy"] = {"offered": planning_rows(plans, items, base), "chosen": list(plans)}
+        try:
+            record["chosen"] = await planning_order(planning_policy, record["offered"])
+        except CodeStepError as error:
+            # The reviewed order stands, and the failure counts against this planning code.
+            record["error"] = str(error)
+        plans = {key: plans[key] for key in record["chosen"]}
     ordered = [by_id[key] for key in plans]
     first_route = next(iter(plans.values()))
     result.update(route="change", experiment={**first_route, "ids": list(plans)})

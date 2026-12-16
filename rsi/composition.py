@@ -1,9 +1,20 @@
 """Compose observed repairs across rounds; only replay edits that passed their local audit."""
 from copy import deepcopy
 
-from .cases import verify_diagnostic_candidate
+from .cases import check_preservation, verify_diagnostic_candidate
 from .pipeline import dependencies, validate_pipeline
+from .preservation import reviewed_preservation
 from .reliability import same_output
+from .sandbox import CodeStepError, run_policy
+
+# v2's replaceable composition code: which measured repairs are merged, in which order, and how the result is audited.
+# "separate" shows each auditor only its own repair's contract. "joint" also names every other approved change and its
+# origin. Merging, execution, diagnostics, protected paths and R8 stay fixed, and any of them still rejects the result.
+AUDITS = ("separate", "joint")
+COMPOSITION_POLICY = """def run(repairs):
+    order = sorted(repairs, key=lambda r: -r["gain"])
+    return {"repairs": [r["id"] for r in order], "audit": "separate"}
+"""
 
 
 def merge_repairs(current, sources):
@@ -83,16 +94,19 @@ def composition_sources(cp):
     return sources
 
 
-def compose_plan(current, sources):
+def _gain(source):
+    return source["evidence"].get("origin_result", {}).get("delta") or 0
+
+
+def compose_plan(current, sources, order=None):
     """Merge every measured repair that combines without a conflicting change, largest measured gain first.
 
     Which repairs to combine is decided here, not by a model: each source already passed its own audit and
     improved its own case, and the merged plan is measured and audited again like any other candidate.
+    `order` (v2) names the repairs to try, in order, in place of the default.
     """
-    def gain(key):
-        return sources[key]["evidence"].get("origin_result", {}).get("delta") or 0
     keys, plan = [], None
-    for key in sorted(sources, key=lambda k: (-gain(k), k)):
+    for key in order or sorted(sources, key=lambda k: (-_gain(sources[k]), k)):
         try:
             merged = merge_repairs(current, [sources[k] for k in [*keys, key]])
         except ValueError:
@@ -101,15 +115,148 @@ def compose_plan(current, sources):
     return keys, plan
 
 
-async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison, *, regression_checks=()):
+def _steps(pipeline):
+    return {step["id"]: step for step in pipeline["steps"]}
+
+
+def composition_rows(current, sources, cases):
+    """Describe the measured repairs by code-derived values alone. Returns (rows, {row id: source key})."""
+    position = {row["case_id"]: number for number, row in enumerate(cases, 1)}
+    candidates = {}
+    ids = {key: f"r{s['evidence']['round']}c{position[s['case']['case_id']]}" for key, s in sorted(sources.items())}
+
+    def conflict(a, b):
+        try:
+            merge_repairs(current, [sources[a], sources[b]])
+        except ValueError:
+            return True
+        return False
+
+    rows = []
+    for key, row_id in ids.items():
+        source = sources[key]
+        before, after = _steps(source["parent"]), _steps(source["candidate"])
+        rows.append({"id": row_id, "round": source["evidence"]["round"], "gain": _gain(source),
+                     "candidate": candidates.setdefault(source["candidate_id"], len(candidates) + 1),
+                     "regressed_cases": len(source["evidence"].get("regressions", [])),
+                     "changed_steps": sum(before.get(k) != after.get(k) for k in before.keys() | after.keys()),
+                     "conflicts_with": [ids[other] for other in ids if other != key and conflict(key, other)]})
+    return rows, {row_id: key for key, row_id in ids.items()}
+
+
+async def composition_choice(source, offered):
+    choice = await run_policy(source, offered)
+    if not isinstance(choice, dict) or set(choice) != {"repairs", "audit"} or choice["audit"] not in AUDITS:
+        raise CodeStepError(f"composition code must return repairs and an audit among: {', '.join(AUDITS)}")
+    repairs, known = choice["repairs"], {row["id"] for row in offered}
+    if (not isinstance(repairs, list) or not repairs or not all(isinstance(key, str) for key in repairs)
+            or len(set(repairs)) != len(repairs) or not set(repairs) <= known):
+        raise CodeStepError("composition code must return distinct ids of offered repairs")
+    return choice
+
+
+def _verified_items(row):
+    ids = [*row["verified_ids"], *row.get("covered_ids", [])] if "verified_ids" in row else row["experiment"]["ids"]
+    return [item for item in row["items"] if item["id"] in ids]
+
+
+def composition_scope(key, chosen, current, plan):
+    """Attribute every step that differs from this repair's own parent to the approved change it came from.
+
+    Item IDs restart in every case, so a repair from elsewhere is always named by its source key and item ID.
+    """
+    before, after, incumbent = _steps(chosen[key]["parent"]), _steps(plan), _steps(current)
+    changes = []
+    for step in [*after, *(step for step in before if step not in after)]:
+        if before.get(step) == after.get(step):
+            continue
+        origins = [name for name, source in chosen.items() if _steps(source["candidate"]).get(step) == after.get(step)
+                   and _steps(source["parent"]).get(step) != after.get(step)]
+        if not origins and incumbent.get(step) == after.get(step):
+            origins = ["current_pipeline"]
+        if not origins:
+            raise ValueError(f"No approved repair accounts for the change to step {step}")
+        changes.append({"step": step, "before": before.get(step), "after": after.get(step), "origins": origins})
+    return {"own_origin": key, "approved_changes": changes,
+            "repairs": {name: {"case_id": source["case"]["case_id"], "items": [
+                {"id": f"{name}/{item['id']}", "claim": item.get("claim"),
+                 "expected_behavior": (item.get("repair_plan") or {}).get("expected_behavior")}
+                for item in _verified_items(source["case"])]} for name, source in chosen.items()}}
+
+
+async def review_releases(call, spec, key, chosen, scope, run):
+    """Ask for an independent review when only this repair's own temporary freezes block the combination.
+
+    Returns (the case row to audit, the review record). Anything short of an approval that also passes the
+    ownership, evidence and overlap checks of rsi.preservation leaves every freeze in force.
+    """
+    source = chosen[key]
+    row, contract = source["case"], source["case"]["intervention"]
+    checks = check_preservation(contract, source["before_output"], run["output"], after_trace=run.get("trace", ()))
+    if any("error" in check for check in checks):
+        return row, None  # A protected value that cannot be read back is unclear, so its freeze stays.
+    blocked = [rule for rule, check in zip(contract["preserve"], checks) if not check["passed"]]
+    verified = {item["id"]: item for item in _verified_items(row)}
+    owners = {}
+    for rule in blocked:
+        item = verified.get(rule.get("owner_item"))
+        if (item is None or rule.get("source") != "experiment" or "until_item" in rule or "frozen_value" not in rule
+                or item.get("plan_review", {}).get("status") != "aligned"):
+            return row, None
+        owners.setdefault(item["id"], []).append({"step": rule["step"], "path": rule["path"]} if "step" in rule
+                                                 else rule["path"])
+    if not owners:
+        return row, None
+    prior = [{**(ref if isinstance(ref, dict) else {"path": ref}), "source": "verified_repair", "owner_item": item["id"]}
+             for item in verified.values() for ref in (item.get("repair_plan") or {}).get("output_paths", [])]
+    prior.extend(rule for name, other in chosen.items() if name != key
+                 for rule in other["case"]["intervention"]["preserve"] if rule.get("source") != "experiment")
+    record = {"requested": owners, "status": "kept"}
+    try:
+        reply = await call("PLAN_REVIEW", {"guide": spec["guide"], "items": [
+            {"id": item_id, "finding": {k: verified[item_id].get(k) for k in ("step", "claim")},
+             "plan": {**verified[item_id]["repair_plan"], "release_paths": paths}, "composition_scope": scope,
+             "current_preserve": contract["preserve"], "prior_preserve": prior,
+             "verified_items": [{"id": item["id"], "claim": item.get("claim")} for item in verified.values()]}
+            for item_id, paths in owners.items()]})
+        record["reviews"] = reply["items"]
+        reviews = {review["id"]: review for review in reply["items"]}
+        if len(reviews) != len(reply["items"]) or set(reviews) != set(owners):
+            raise ValueError("Release review IDs do not match the request")
+        rules = contract["preserve"]
+        for item_id, paths in owners.items():
+            rules = reviewed_preservation(rules, paths, reviews[item_id], item_id, prior)
+    except (ValueError, KeyError, TypeError) as error:
+        return row, {**record, "reason": str(error)}
+    contract = {**contract, "preserve": rules}
+    if "per_item" in contract:
+        contract["per_item"] = {name: {**part, "preserve": [rule for rule in part["preserve"] if rule in rules]}
+                                for name, part in contract["per_item"].items()}
+    return {**row, "intervention": contract}, {**record, "status": "released"}
+
+
+async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comparison, *, regression_checks=(),
+                            policy=None):
     sources = composition_sources(cp)
     current_round = len(cp["rounds"]) + 1
     distinct = {s["candidate_id"] for s in sources.values()}
     if len(distinct) < 2 or not any(s["evidence"]["round"] == current_round for s in sources.values()):
         return {"status": "skipped", "reason": "No new combination of measured repairs."}, {}
     report = {"status": "withheld"}
+    order, joint = None, False
+    if policy is not None:
+        rows, names = composition_rows(cp["pipeline"], sources, cp["cases"])
+        record = report["policy"] = {"offered": rows, "sources": names}
+        try:
+            record["chosen"] = await composition_choice(policy, rows)
+        except CodeStepError as error:
+            # The built-in composition stands, and the failure counts against this composition code.
+            ranked = sorted(rows, key=lambda row: -row["gain"])
+            record.update(error=str(error), chosen={"repairs": [row["id"] for row in ranked], "audit": "separate"})
+        order, joint = [names[key] for key in record["chosen"]["repairs"]], record["chosen"]["audit"] == "joint"
+        report["audit"] = record["chosen"]["audit"]
     try:
-        keys, plan = compose_plan(cp["pipeline"], sources)
+        keys, plan = compose_plan(cp["pipeline"], sources, order)
         chosen = [sources[k] for k in keys]
         report.update(action="merge", sources=keys,
                       reason="Merged every measured repair that combines without a conflicting change.")
@@ -135,11 +282,18 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
             if "error" in run or "execution_error" in run:
                 raise ValueError(f"Composition failed on source case {case_id}")
             row = source["case"]
+            scope = release = None
+            if joint:
+                scope = composition_scope(source_id, dict(zip(keys, chosen)), cp["pipeline"], plan)
+                row, release = await review_releases(call, cp["spec"], source_id, dict(zip(keys, chosen)), scope, run)
             audit = await review_repair(call, cp["spec"], cases[case_id], source["parent"], plan,
                                         source["before_output"], run["output"], row,
                                         after_trace=run.get("trace", ()),
-                                        **({"regression_checks": regression_checks} if regression_checks else {}))
+                                        **({"regression_checks": regression_checks} if regression_checks else {}),
+                                        **({"composition_scope": scope} if scope else {}))
             audits[source_id] = audit
+            if release:
+                audit["preservation_release"] = release
             guards = row.get("diagnostic_guards")
             if guards is None:
                 guards = [{"config": row["diagnostic_config"]}] if row.get("candidate_diagnostic") else []

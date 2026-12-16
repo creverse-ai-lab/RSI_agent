@@ -27,6 +27,7 @@ class CaseState(TypedDict, total=False):
     fact_extraction_error: str | None
     experience: list
     regression_checks: list
+    planning_policy: str | None
     step_rewards: dict | None
     # Working state.
     result: dict
@@ -79,7 +80,8 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
         result = state["result"]
         await stage_repair(call, state["spec"], state["case"], state["base"], state["baseline_run"], run_pipeline,
                            state["history"], result, state["plans"], state["guards"], state.get("experience") or (),
-                           regression_checks=state.get("regression_checks") or ())
+                           regression_checks=state.get("regression_checks") or (),
+                           planning_policy=state.get("planning_policy"))
         return {"result": result}
 
     async def finish(state):

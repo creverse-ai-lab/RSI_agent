@@ -23,7 +23,7 @@ from .usage import price_rates
 from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
-from .v2 import MAX_PHASE_ROUNDS, MAX_PHASES, run_v2, validate_v2
+from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, run_v2, validate_v2
 from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, validate_manifest
 
 
@@ -52,8 +52,11 @@ def review(record, full=False, fact_labels=None):
     if cp.get("final", {}).get("exposure"):
         summary["final_exposure"] = cp["final"]["exposure"]
     if "v2" in cp:
+        # A run saved before composition and planning became replaceable holds the selection policy alone.
+        policies = cp["v2"].get("policies") or {"selection": cp["v2"]["policy"]}
         summary["v2"] = {
-            "selection_version": cp["v2"]["policy"]["version"],
+            "selection_version": policies["selection"]["version"],
+            "versions": {name: row["version"] for name, row in policies.items()},
             "phases": [{k: v for k, v in row.items() if k != "round_log"} for row in cp["v2"]["phases"]],
             "changes": [{k: v for k, v in row.items() if k not in ("before_source", "after_source")}
                         for row in cp["v2"]["changes"]]}
@@ -114,7 +117,7 @@ def review(record, full=False, fact_labels=None):
             "research_metrics": round_research_metrics(r, fact_labels=labels),
             "evaluator_checks": checks,
             "held_scopes": r.get("held_scopes", []),
-            "composition": {k: composition[k] for k in ("status", "action", "reason", "sources", "pipeline_id")
+            "composition": {k: composition[k] for k in ("status", "action", "reason", "sources", "pipeline_id", "audit")
                             if k in composition},
             **({"redesign": {k: r["redesign"][k] for k in ("status", "trigger", "reason", "changes", "pipeline_id", "outcome")
                              if k in r["redesign"]}} if r.get("redesign") else {}),
@@ -375,12 +378,13 @@ async def run(args, store):
 async def run_two_layer(args, store):
     manifest = resolve_layers(load(args.manifest))
     tasks = [resolve_layers(load(path)) for path in args.meta_task]
-    validate_v2(manifest, tasks, args.phases, args.rounds)
+    validate_v2(manifest, tasks, args.phases, args.rounds, args.meta_cost_repeats)
     if args.patience < 1 or args.meta_max_calls < 1:
         raise ValueError("--patience and --meta-max-calls must be positive")
     cfg = {"model": args.model, "rounds": args.rounds, "max_calls": args.max_calls, "concurrency": args.concurrency,
            "optimizer_version": optimizer_version(), "patience": args.patience,
-           "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls}}
+           "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls,
+                  "meta_cost_repeats": args.meta_cost_repeats}}
     record = store.begin(manifest["project"], manifest, cfg)
     if record["status"] == "running":
         run_id = record["id"]
@@ -391,14 +395,15 @@ async def run_two_layer(args, store):
                            on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts))
 
         def bench_call():
-            # Every benchmark arm gets its own client, so both selection functions have the same request budget.
+            # Every benchmark arm gets its own client, so both policy versions have the same request budget.
             return AzureModel(env_file=args.env_file, model=args.model, concurrency=args.concurrency,
                               max_calls=args.meta_max_calls)
 
         with tracing_context(enabled=False):
             async with open_checkpointer(store.path) as saver:
                 record = await run_v2(model, record["manifest"], store, record, phases=args.phases, rounds=args.rounds,
-                                      tasks=tasks, bench_call=bench_call, patience=args.patience, checkpointer=saver)
+                                      tasks=tasks, bench_call=bench_call, patience=args.patience, checkpointer=saver,
+                                      cost_repeats=args.meta_cost_repeats)
     return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
             "requests_by_role": store.requests_by_role(record["id"])}
 
@@ -428,7 +433,7 @@ def main():
                          help="preserve: 수정 역할(R6·R7)에 기존 프롬프트 형태를 최대한 유지하라는 문장을 추가. free: 추가하지 않음")
     run_cmd.add_argument("--parameters", action="append", type=Path, default=[],
                          help="배포별 단가, 역할별 모델 설정 또는 calibrate-parameters 결과 JSON")
-    two = sub.add_parser("run-v2", help="v2: 개발 사례만으로 Phase를 반복하고 Phase 사이에 RSI 선택 코드를 한 번 검증해 교체")
+    two = sub.add_parser("run-v2", help="v2: 개발 사례만으로 Phase를 반복하고 Phase 사이에 RSI의 합성·계획·선택 코드 중 하나를 한 번 검증해 교체")
     two.add_argument("manifest", type=Path)
     two.add_argument("--phases", type=int, choices=range(1, MAX_PHASES + 1), default=2, metavar=f"1..{MAX_PHASES}")
     two.add_argument("--rounds", type=int, choices=range(1, MAX_PHASE_ROUNDS + 1), default=MAX_PHASE_ROUNDS,
@@ -436,8 +441,10 @@ def main():
     two.add_argument("--patience", type=int, default=DEFAULT_PATIENCE, metavar="N")
     two.add_argument("--max-calls", type=int, default=300, help="대상 과제의 전체 요청 예산 (모든 Phase와 최종 확인 포함)")
     two.add_argument("--meta-task", action="append", type=Path, default=[], metavar="MANIFEST",
-                     help="선택 코드 비교에 쓰는 독립 과제 (초기 파이프라인 포함). 없으면 코드 변경을 건너뜀")
+                     help="정책 코드 비교에 쓰는 독립 과제 (초기 파이프라인 포함). 없으면 코드 변경을 건너뜀")
     two.add_argument("--meta-max-calls", type=int, default=150, help="비교 실행 하나(과제×코드 버전)의 요청 예산")
+    two.add_argument("--meta-cost-repeats", type=int, choices=COST_REPEATS, default=0,
+                     help="품질이 같고 비용만 줄었을 때 전체 비교를 추가로 반복할 횟수. 0이면 비용만으로는 채택하지 않고 보류")
     two.add_argument("--concurrency", type=int, default=4)
     two.add_argument("--env-file", type=Path)
     two.add_argument("--model", default=MODEL, help="Azure 모델 배포 이름")

@@ -21,11 +21,16 @@ from tests.test_workflow_rubric import RubricFixture
 # Every task deletes marker characters. A failing case proposes deleting the first marker left in its own output.
 # The repair of a BULKY marker carries a longer step, so candidates differ in size as well as in development gain.
 BULKY = "zp"
+# By default the bulky z repair wins phase 1 and the bulky p repair phase 2; SMALLEST would take x instead.
 SMALLEST = """def run(candidates):
     best = min(candidates, key=lambda c: (c["pipeline_chars"], -c["mean_gain"], c["id"]))
     return best["id"]
 """
-LARGEST = SMALLEST.replace('c["pipeline_chars"]', '-c["pipeline_chars"]')
+# Differs from the default only when a round offers three or more candidates, which no benchmark task does.
+RUNNER_UP = """def run(candidates):
+    order = sorted(candidates, key=lambda c: (-c["mean_gain"], c["id"]))
+    return order[1 if len(order) > 2 else 0]["id"]
+"""
 
 
 def task(project, markers, dev, final, design):
@@ -37,7 +42,7 @@ def task(project, markers, dev, final, design):
             "design": cases("design", design), "dev": cases("dev", dev), "final": cases("final", final)}
 
 
-USER = task("user-task", "xyz", ["x0", "xx1", "x2", "y3", "z4", "z5"], ["y9"], ["x8"])
+USER = task("user-task", "xzp", ["z0", "z1", "z2", "p3", "p4", "x5"], ["x9"], ["x8"])
 # The bulky repair wins on development cases but only the small one carries over to the held-back cases.
 BENCH = task("bench-task", "pq", ["p1", "p2", "q3"], ["q7", "q8"], ["q6"])
 # Here the bulky repair is the one that carries over.
@@ -54,7 +59,11 @@ class World(RoleFixture):
     async def __call__(self, role, p):
         if role == "POLICY":
             self.calls.append((role, p))
-            return {"hypothesis": "A smaller repair carries over to unseen cases more often.", "source": self.proposal}
+            incidents = p["modules"].get("selection", {}).get("incidents", [])
+            return {"module": "selection", "incidents": [row["id"] for row in incidents],
+                    "hypothesis": "A smaller repair carries over to unseen cases more often.",
+                    "expected_effect": "Held-back cases improve.", "regression_risk": "A larger gain is passed over.",
+                    "falsifier": "Held-back cases do not improve.", "source": self.proposal}
         if role == "R6" and self.observe and not p.get("mode"):
             return {"route": "observe", "ids": [i["id"] for i in p["checklist"]], "reason": "repeat probe",
                     "hypothesis": "intermittent issue", "falsifier": "stable output"}
@@ -128,7 +137,11 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
             resumed = await run_v2(call, USER, store, store.get(rec["id"]), **options)
         state = resumed["checkpoint"]["v2"]
         self.assertEqual(sum(role == "POLICY" for role, _ in call.calls), 1)
-        self.assertEqual((state["policy"]["version"], state["changes"][0]["status"]), (0, "rejected"))
+        self.assertEqual((state["policies"]["selection"]["version"], state["changes"][0]["status"]), (0, "rejected"))
+        # The next phase still learns what the interrupted trial was about.
+        self.assertEqual((state["changes"][0]["module"], state["changes"][0]["outcome"]), ("selection", "interrupted"))
+        self.assertTrue(state["changes"][0]["hypothesis"])
+        self.assertNotIn("pending_change", state)
 
     async def test_adopted_selection_code_decides_the_next_phase(self):
         record, call, arms, projects = await run(SMALLEST)
@@ -140,10 +153,10 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
         [bench] = change["benchmark"]
         self.assertEqual((bench["status"], bench["current"]["mean_score"], bench["proposed"]["mean_score"]),
                          ("improved", 0, 1))
-        self.assertEqual([(p["policy_version"], p["stop"], p["rounds"]) for p in state["phases"]],
+        self.assertEqual([(p["policy_versions"]["selection"], p["stop"], p["rounds"]) for p in state["phases"]],
                          [(0, "round_limit", 1), (1, "round_limit", 1)])
         # Phase 1 took the largest development gain. Phase 2, under the adopted code, took the smaller repair.
-        self.assertEqual(removed(cp["pipeline"]), ["x", "y"])
+        self.assertEqual(removed(cp["pipeline"]), ["z", "x"])
         self.assertEqual(cp["rounds"][0]["selection_policy"]["chosen"], cp["rounds"][0]["selected"])
         self.assertEqual(len(state["phases"][0]["round_log"]), 1)
         # The final split is compared once, first pipeline against last, and the run waits for a person.
@@ -155,14 +168,15 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
         # Both arms started from the task's own pipeline, in a store of their own, with a client each.
         self.assertEqual((projects, len(arms)), (["user-task"], 2))
         [(_, proposal)] = [row for row in call.calls if row[0] == "POLICY"]
-        self.assertEqual(set(proposal), {"source", "version", "evidence", "stop"})
+        self.assertEqual(set(proposal), {"modules", "stop", "rounds", "history"})
+        self.assertTrue(all(set(row) == {"source", "version", "incidents"} for row in proposal["modules"].values()))
         seen = json.dumps(proposal)
-        self.assertFalse(any(text in seen for text in ("q7", "q8", "y9", "p1")))
+        self.assertFalse(any(text in seen for text in ("q7", "q8", "x9", "p1", "z0", "dev-")))
         self.assertFalse(any(role == "POLICY" for arm in arms for role, _ in arm.calls))
 
     async def test_a_proposal_without_a_verified_gain_leaves_the_next_phase_unchanged(self):
         cases = {
-            "tie": (LARGEST, (BENCH,), "No benchmark task improved", 2),
+            "tie": (RUNNER_UP, (BENCH,), "No benchmark task improved", 2),
             "regression": (SMALLEST, (BENCH, BENCH_BULKY), "bench-bulky: regressed", 4),
             "forbidden import": ("import os\n" + SMALLEST, (BENCH,), "Invalid proposal", 0),
             "unoffered answer": ("def run(candidates):\n    return 'none'\n", (BENCH,), "Invalid proposal", 0),
@@ -177,8 +191,8 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(reason, change["reason"])
                 self.assertNotIn("to_version", change)
                 self.assertEqual(len(arms), arm_count)
-                self.assertEqual([p["policy_version"] for p in cp["v2"]["phases"]], [0, 0])
-                self.assertEqual(removed(cp["pipeline"]), ["x", "z"])
+                self.assertEqual([p["policy_versions"]["selection"] for p in cp["v2"]["phases"]], [0, 0])
+                self.assertEqual(removed(cp["pipeline"]), ["z", "p"])
 
     async def test_final_cases_are_run_only_after_the_last_phase(self):
         order, original = [], workflow.evaluate
@@ -189,7 +203,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(workflow, "evaluate", spy):
             await run(SMALLEST)
-        final = [index for index, ids in enumerate(order) if "final-y9" in ids]
+        final = [index for index, ids in enumerate(order) if "final-x9" in ids]
         self.assertEqual(final, [len(order) - 2, len(order) - 1])
 
     async def test_phases_stop_early_and_at_the_round_limit(self):
@@ -208,7 +222,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
         record, _, arms, _ = await run(SMALLEST, rounds=5)
         state = record["checkpoint"]["v2"]
         self.assertEqual(([p["stop"] for p in state["phases"]], state["changes"], arms), (["goal_reached"], [], []))
-        self.assertEqual(sorted(removed(record["checkpoint"]["pipeline"])), ["x", "y", "z"])
+        self.assertEqual(sorted(removed(record["checkpoint"]["pipeline"])), ["p", "x", "z"])
 
     async def test_the_command_runs_both_layers_and_keeps_the_approval_step(self):
         budgets = []
@@ -223,14 +237,14 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
                 paths.append(Path(d, data["project"] + ".json"))
                 paths[-1].write_text(json.dumps(data))
             args = argparse.Namespace(manifest=paths[0], meta_task=[paths[1]], phases=2, rounds=1, patience=2, max_calls=90,
-                                      meta_max_calls=40, concurrency=2, env_file=None, model="stub")
+                                      meta_max_calls=40, meta_cost_repeats=0, concurrency=2, env_file=None, model="stub")
             with mock.patch("rsi.__main__.AzureModel", client):
                 report = await run_two_layer(args, store)
             self.assertEqual((report["status"], report["v2"]["selection_version"], budgets), ("pending", 1, [90, 40, 40]))
             self.assertEqual(report["v2"]["changes"][0]["status"], "adopted")
             # One round per phase left development cases unsolved, so the v1 release gate still refuses approval.
             self.assertTrue(report["release_blocked"])
-            with self.assertRaisesRegex(ValueError, "dev/dev-z4"):
+            with self.assertRaisesRegex(ValueError, "dev/dev-p3"):
                 await decide(store, store.path, report["id"], "approve")
             self.assertEqual((await decide(store, store.path, report["id"], "reject"))["status"], "rejected")
 

@@ -25,7 +25,7 @@ from .regression_checks import learn_regression_checks, regression_failures
 from .role_search import validate_role_search
 from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, trace_task_calls, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
-from .sandbox import CodeStepError, run_calls, verify_new_code
+from .sandbox import CodeStepError, run_policy, verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, grading_evidence,
                           is_ready, item_weights, readiness, run_score, same_output, validate_full_score_exception, verify_pair)
@@ -278,12 +278,10 @@ def policy_rows(keys, results):
 
 
 async def policy_choice(source, rows):
-    [reply] = await run_calls(source, [[rows]])
-    if "error" in reply:
-        raise CodeStepError(f"selection code failed: {reply['error']}")
-    if not isinstance(reply["ok"], str) or reply["ok"] not in [row["id"] for row in rows]:
+    chosen = await run_policy(source, rows)
+    if not isinstance(chosen, str) or chosen not in [row["id"] for row in rows]:
         raise CodeStepError("selection code must return the id of one offered candidate")
-    return reply["ok"]
+    return chosen
 
 
 async def rescore_outputs(call, spec, dev, arms):
@@ -395,10 +393,11 @@ DEFAULT_PATIENCE = 2
 
 
 def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None, patience=DEFAULT_PATIENCE,
-                select_policy=None, dev_only=False, weighted=False):
+                policies=None, dev_only=False, weighted=False):
     """Each completed node commits its entire boundary before scheduling the next.
 
-    The last three options belong to v2 (rsi.v2): `select_policy` is selection code run in the sandbox,
+    The last three options belong to v2 (rsi.v2): `policies` maps composition, planning and selection
+    to the code that decides there, run in the sandbox (without it the built-in v1 decisions apply),
     `dev_only` ends the graph where final verification would start, and `weighted` freezes criterion weights.
 
     With a checkpointer the graph ends in an approval node that pauses for a person's decision
@@ -594,7 +593,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                                if pair.get("delta", 0) < 0 or pair.get("new_violations")]
             earlier.append(({"round": previous["round"], "counterexamples": counterexamples, "selected": previous["selected"],
                              "rubric_version": previous.get("rubric_version", 1)},
-                            {row["case_id"]: row for row in previous["cases"]}))
+                            {row["case_id"]: {k: v for k, v in row.items() if k != "planning_policy"}
+                             for row in previous["cases"]}))
         by_id = {case["id"]: case for case in dev}
         sends = []
         for key in context["queue"]:
@@ -609,6 +609,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 "fact_extraction_error": cp.get("case_fact_errors", {}).get(key),
                 "experience": context["experience"], "step_rewards": context["step_scores"].get(key),
                 "regression_checks": cp.get("regression_checks", {}).get("checks", []),
+                **({"planning_policy": policies["planning"]} if policies else {}),
                 "result": new_case_result(case)}))
         return sends or "collect"
 
@@ -723,7 +724,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if cp.get("held_scopes"):
             return commit(cp, "redesign", composition={"status": "skipped", "reason": "Shared rubric on hold"})
         report, extra = await compose_candidate(call, cp, dev, evaluate, review_repair, digest, compare_outputs,
-                                                regression_checks=cp.get("regression_checks", {}).get("checks", ()))
+                                                regression_checks=cp.get("regression_checks", {}).get("checks", ()),
+                                                policy=policies["composition"] if policies else None)
         return commit(cp, "redesign", composition=report, candidates={**cp["candidates"], **extra})
 
     async def redesign(state):
@@ -904,10 +906,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             selected = max(eligible, key=lambda k: joint_rank(k, results[k]["comparison"]), default=None)
         else:
             selected = max(eligible, key=lambda k: selection_rank(k, results[k]["comparison"]), default=None)
-            if select_policy is not None and len(eligible) > 1:
+            if policies and len(eligible) > 1:
                 policy_record = {"offered": policy_rows(eligible, results)}
                 try:
-                    selected = await policy_choice(select_policy, policy_record["offered"])
+                    selected = await policy_choice(policies["selection"], policy_record["offered"])
                 except CodeStepError as error:
                     # The built-in order stands, and the failure counts against this selection code.
                     policy_record["error"] = str(error)

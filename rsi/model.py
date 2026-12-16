@@ -211,6 +211,8 @@ class AzureModel:
         # Freeze role prompts at run start so parallel calls share the same versions.
         self.prompts = {role: (PROMPT_DIR / f"{role}.md").read_text(encoding="utf-8")
                         for role in sorted(ROLES)}
+        self.joint_instructions = {role: (PROMPT_DIR / f"JOINT_{role}.md").read_text(encoding="utf-8")
+                                   for role in ("R8", "PLAN_REVIEW")}
         self.strategy = load_strategy() if strategy is None else check_strategy(strategy)
         for role, rows in self.strategy["notes"].items():
             if rows:
@@ -286,9 +288,13 @@ class AzureModel:
         if isinstance(payload.get("spec"), dict):
             # Modes receive their own evidence explicitly; other prompts need only the grading contract.
             payload = {**payload, "spec": semantic_spec(payload["spec"])}
+        instructions = self.prompts[role]
+        if ((role == "R8" and "composition_scope" in payload)
+                or (role == "PLAN_REVIEW" and any("composition_scope" in row for row in payload.get("items", ())))):
+            instructions += "\n" + self.joint_instructions[role]
         request = {
             "model": params["model"], "store": False, "reasoning": {"effort": params["reasoning_effort"]},
-            "max_output_tokens": params["max_output_tokens"], "instructions": self.prompts[role],
+            "max_output_tokens": params["max_output_tokens"], "instructions": instructions,
             "input": "Return one JSON object.\n" + json.dumps(payload, ensure_ascii=False, allow_nan=False),
             "text": {"format": {"type": "json_object"}},
         }

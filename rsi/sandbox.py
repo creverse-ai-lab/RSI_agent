@@ -166,6 +166,14 @@ async def run_calls(source, calls):
     return _results(stdout, process.returncode, len(calls))
 
 
+async def run_policy(source, offered):
+    """Run one decision of a replaceable optimizer policy (v2). The caller checks the answer against the offer."""
+    [reply] = await run_calls(source, [[offered]])
+    if "error" in reply:
+        raise CodeStepError(f"policy code failed: {reply['error']}")
+    return reply["ok"]
+
+
 def check_tests(tests, arity):
     """A code step's examples: each has the positional `args` and the `expected` JSON value."""
     if not isinstance(tests, list) or not 1 <= len(tests) <= 8:

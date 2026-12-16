@@ -1,8 +1,10 @@
 """RSI v2: bounded phases of the v1 optimizer, with at most one verified change to its own code between phases.
 
 Layer 1 is the v1 graph run on the development cases only. Layer 2 reads what every development round decided,
-asks once for a changed version of one policy module (composition, planning or selection) and replays the recorded
-decisions with it. If a cited decision changes, the code in force and the proposal each run Layer 1 on independent
+asks once for one exact edit to one policy module (composition, planning or selection). The installed sources in
+rsi/policies are never written: the edit applies to this run's own copy, kept with its version in the checkpoint. The
+edited copy must pass the static check and local contract inputs, then the recorded decisions are replayed with it. If
+a cited decision changes, the code in force and the proposal each run Layer 1 on independent
 tasks, from the same starting pipeline and with equal request budgets. The module is replaced only when the held-back
 cases of those tasks improve through a changed decision and none regresses, or when repeated comparisons show equal
 quality at a lower cost. The comparison never starts another Layer 2. The proposed code runs only in the code-step
@@ -10,13 +12,18 @@ sandbox; grading, weights, audits, protected paths, budgets, benchmark data and 
 it can reach. The final cases of the task being optimized are evaluated once, after the last phase, by the unchanged
 v1 final stages.
 """
+import ast
+import difflib
+import hashlib
+import io
 import tempfile
 from collections import Counter
 from copy import deepcopy
+from itertools import combinations, islice
 from pathlib import Path
 
 from .cases import PLANNING_POLICY, planning_order
-from .composition import AUDITS, COMPOSITION_POLICY, composition_choice
+from .composition import AUDITS, COMPOSITION_POLICY, audit_plan, composition_choice
 from .model import request_reserve
 from .sandbox import CodeStepError, check_source
 from .session import run_to_review
@@ -32,11 +39,61 @@ MAX_PHASE_ROUNDS = 5
 COST_REPEATS = (0, 2, 3)
 # A phase that ended for one of these reasons left work a different policy could still do.
 CONTINUE = ("no_improvement", "round_limit")
-# The replaceable modules: the starting code, and the check every answer passes where it is used and on replay.
+# The replaceable modules, each in rsi/policies/<name>.py: the starting code, and the check every answer passes where it is used and on replay.
 MODULES = {"composition": (COMPOSITION_POLICY, composition_choice), "planning": (PLANNING_POLICY, planning_order),
            "selection": (DEFAULT_POLICY, policy_choice)}
 MAX_INCIDENTS = 12  # per module, in one proposal request
+MAX_ALTERNATIVES = 3  # composition answers listed per incident
+# What the proposal request may show of a decision.
+INCIDENT_FIELDS = ("id", "offered", "chosen", "alternatives", "outcome", "policy_failed")
 REASONS = ("hypothesis", "expected_effect", "regression_risk", "falsifier")
+PROPOSAL_FIELDS = {"module", "base_version", "base_sha256", "before", "after", "incidents", *REASONS}
+
+
+def _repairs(*rows):
+    """Composition input from (round, case, gain, candidate, positions it conflicts with)."""
+    ids = [f"r{row[0]}c{row[1]}" for row in rows]
+    return [{"id": ids[n], "round": number, "gain": gain, "candidate": candidate, "regressed_cases": n % 2,
+             "changed_steps": 1 + n % 3, "conflicts_with": [ids[other] for other in conflicts]}
+            for n, (number, _, gain, candidate, conflicts) in enumerate(rows)]
+
+
+def _plans(*rows):
+    """Planning input from (item number, finding step, edited step, item numbers that must stay ahead)."""
+    return [{"id": f"i{item}", "need": ("format", "unknown", "wiring")[n % 3], "finding_step_index": found,
+             "edit_step_index": edited, "may_add_step": edited is None, "instruction_only": n % 2 == 1,
+             "preserved_paths": n % 4, "after": [f"i{other}" for other in after]}
+            for n, (item, found, edited, after) in enumerate(rows)]
+
+
+def _candidates(*rows):
+    """Selection input from (score gain, readiness gain, resolved violations, criteria gain, task calls)."""
+    signals = ("score", "readiness", "violations", "criteria")
+    return sorted(({"id": digest([len(rows), n]), "mean_gain": row[0], "readiness_gain": row[1],
+                    "resolved_violations": row[2], "criteria_gain": row[3], "task_calls": row[4],
+                    "improvements": [name for name, gain in zip(signals, row) if gain > 0] or ["fewer_calls"],
+                    "improved_cases": int(row[0] > 0), "pipeline_chars": 300 + 70 * (n % 4)}
+                   for n, row in enumerate(rows)), key=lambda row: row["id"])
+
+
+# Valid inputs that no task produced. They vary ids, sizes, ties, conflicts and dependencies. Passing them shows that
+# the code keeps its contract here, not that it decides well or is deterministic everywhere.
+CONTRACT_INPUTS = {
+    "composition": [
+        _repairs((2, 7, 0.25, 1, ()), (3, 4, 1, 2, ())),
+        _repairs((1, 12, 0.5, 1, (1,)), (4, 3, 0.5, 2, (0,))),
+        _repairs((2, 5, 0, 1, (2,)), (2, 9, 0.1, 1, ()), (3, 5, 1, 2, (0, 3)), (3, 6, 0.1, 3, (2,)), (5, 11, 0.1, 4, ())),
+        _repairs(*((1 + n // 6, 1 + n % 6, n % 5 / 4, n + 1, [m for m in (n - 1, n + 1) if 0 <= m < 24]) for n in range(24)))],
+    "planning": [
+        _plans((4, 1, 0, ()), (9, None, 2, ())),
+        _plans((8, 3, 3, ()), (3, 0, 3, (8,))),
+        _plans((2, 0, 1, ()), (5, 1, None, (2,)), (11, 1, 1, (2, 5))),
+        _plans(*((20 - n, n % 4, (n * 3) % 5, (20 - n + 2,) if n % 3 == 2 else ()) for n in range(12)))],
+    "selection": [
+        _candidates((0.5, 0, 0, 0, 4), (0.25, 1, 1, 1, 2)),
+        _candidates(*[(0, 1, 0, 0, 3)] * 3),
+        _candidates((0, 0, 0, 0, 1), (0, 0, 2, 1, 6), (0, 0, 0, 1, 6)),
+        _candidates(*((n % 4 / 4, n % 3, n % 2, n % 5, 1 + n % 6) for n in range(16)))]}
 
 
 def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
@@ -77,41 +134,71 @@ def _sources(policies):
     return {name: row["source"] for name, row in policies.items()}
 
 
+def _merge_inputs(rounds, number, sources):
+    """The pipelines that one recorded composition merged: (current, repairs by offered id, pipelines already compared)."""
+    cases = {f"{rd['round']}/{case['case_id']}": (rd["round"], case) for rd in rounds for case in rd["cases"]}
+    repairs, current = {}, None
+    for row_id, key in sources.items():
+        found, case = cases[key]
+        origin = case["repair_origin"]
+        repairs[row_id] = {"parent": origin["parent"], "candidate": case["candidate"], "candidate_id": origin["candidate_id"]}
+        if found == number:
+            current = origin["parent"]
+    return current, repairs, {row["repair_origin"]["candidate_id"] for found, row in cases.values()
+                              if found == number and row.get("repair_origin")}
+
+
+def _decision(module, record, chosen):
+    """What a choice leads to. A composition choice counts only for the merge it sends to an audit, and for how."""
+    if module != "composition":
+        return chosen
+    current, repairs, compared = record["merge"]
+    keys, _, blocked = audit_plan(current, repairs, chosen["repairs"], compared, digest)
+    return {"repairs": [], "audit": None} if blocked else {"repairs": sorted(keys), "audit": chosen["audit"]}
+
+
 def _alternatives(module, record):
     """Other decisions the same input allowed. Without one, the recorded decision says nothing about the code."""
     offered, chosen = record["offered"], record["chosen"]
     if module == "selection":
         return [row["id"] for row in offered if row["id"] != chosen]
-    if module == "composition":
-        return [{"repairs": chosen["repairs"], "audit": audit} for audit in AUDITS if audit != chosen["audit"]]
-    after = {row["id"]: row["after"] for row in offered}
-    return [[*chosen[:i], second, first, *chosen[i + 2:]] for i, (first, second) in enumerate(zip(chosen, chosen[1:]))
-            if first not in after[second]]
+    if module == "planning":
+        after = {row["id"]: row["after"] for row in offered}
+        return [[*chosen[:i], second, first, *chosen[i + 2:]]
+                for i, (first, second) in enumerate(zip(chosen, chosen[1:])) if first not in after[second]]
+    seen = [_decision(module, record, chosen)]
 
+    def audited(orders, audit):
+        for order in orders:
+            choice = {"repairs": order, "audit": audit}
+            result = _decision(module, record, choice)
+            if result["repairs"] and result not in seen:
+                seen.append(result)
+                yield choice
 
-def _decision(module, offered, chosen):
-    """Drop a difference that cannot matter: the order of repairs that do not conflict with each other."""
-    if module != "composition":
-        return chosen
-    repairs = chosen["repairs"]
-    if any(row["id"] in repairs and set(row["conflicts_with"]) & set(repairs) for row in offered):
-        return chosen
-    return {**chosen, "repairs": sorted(repairs)}
+    ids = [*chosen["repairs"], *(row["id"] for row in offered if row["id"] not in chosen["repairs"])]
+    other = next(audit for audit in AUDITS if audit != chosen["audit"])
+    # A repair that was left out gets its chance by going first.
+    leads = [[key, *(k for k in ids if k != key)] for key in ids if key not in seen[0]["repairs"]]
+    found = [*audited([chosen["repairs"]], other), *islice(audited(leads, chosen["audit"]), MAX_ALTERNATIVES - 1)]
+    return found or list(islice(audited(map(list, combinations(ids, 2)), chosen["audit"]), MAX_ALTERNATIVES))
 
 
 def decisions(phase, rounds):
     """Every recorded policy decision of a phase with what followed it, by module.
 
-    Only code-derived values leave this function: no case text, model commentary, case ID or step ID. A failure that
-    came from a lost request or an unsettled grade is marked uncertain, so no change can be argued from it.
+    Only code-derived values describe a decision: no case text, model commentary, case ID or step ID. The exception is
+    `merge`, the pipelines a composition is replayed with; it stays in this module (see INCIDENT_FIELDS). A failure
+    that came from a lost request or an unsettled grade is marked uncertain, so no change can be argued from it.
     """
     found = {name: [] for name in MODULES}
 
-    def add(module, where, record, outcome, uncertain=False):
+    def add(module, where, record, outcome, uncertain=False, **extra):
+        record = {**record, **extra}
         found[module].append({
             "id": f"phase{phase}.{where}.{module}", "offered": record["offered"], "chosen": record["chosen"],
             "alternatives": _alternatives(module, record), "outcome": outcome, "uncertain": bool(uncertain),
-            **({"policy_failed": True} if "error" in record else {})})
+            **({"policy_failed": True} if "error" in record else {}), **extra})
 
     for rd in rounds:
         number = rd["round"]
@@ -143,7 +230,8 @@ def decisions(phase, rounds):
                                if "preservation_release" in audit else {})} for key, audit in audits.items()]},
                 # A failed review is evidence only if the whole audit completed.
                 report["status"] == "withheld" and (set(audits) != set(report.get("sources", []))
-                                                    or all(audit["passed"] for audit in audits.values())))
+                                                    or all(audit["passed"] for audit in audits.values())),
+                merge=_merge_inputs(rounds, number, report["policy"]["sources"]))
         if "selection_policy" in rd:
             add("selection", f"r{number}", rd["selection_policy"], {"improved": rd.get("improved", False)},
                 rd["selected"] is None)
@@ -253,9 +341,8 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
             changed = 0
             if not failed and not incomplete:
                 for decision in made:
-                    offered = decision["offered"]
-                    changed += (_decision(module, offered, await choose(current[module], offered))
-                                != _decision(module, offered, decision["chosen"]))
+                    changed += (_decision(module, decision, await choose(current[module], decision["offered"]))
+                                != _decision(module, decision, decision["chosen"]))
             row["decisions"] = {"module": module, "current": len(held), "proposed": len(made), "changed": changed}
             if failed:
                 status = "policy_failed"
@@ -316,26 +403,69 @@ def _history(changes):
             for row in changes if "hypothesis" in row or "outcome" in row]
 
 
+def _sha256(source):
+    return hashlib.sha256(source.encode()).hexdigest()
+
+
+def _diff(file, before, after):
+    """A unified diff that standard patch tools apply to the previous source."""
+    lines = difflib.unified_diff(*(io.StringIO(text, newline="\n").readlines() for text in (before, after)),
+                                 f"a/{file}", f"b/{file}")
+    return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n" for line in lines)
+
+
 def _proposal(reply, citable, policies):
-    """Check one reply against the evidence that was offered. Returns None for an abstention."""
+    """Check one reply against the evidence and source that were offered, and apply its edit to a copy."""
     if not isinstance(reply, dict) or "module" not in reply:
         raise ValueError("POLICY must return a module")
     module = reply["module"]
-    if module is None:
-        return None
     if not isinstance(module, str) or module not in citable:
         raise ValueError("the module has no decision with a testable alternative")
+    if set(reply) != PROPOSAL_FIELDS:
+        raise ValueError(f"missing or unsupported fields: {', '.join(sorted(set(reply) ^ PROPOSAL_FIELDS))}")
     for field in REASONS:
-        if not isinstance(reply.get(field), str) or not reply[field].strip():
+        if not isinstance(reply[field], str) or not reply[field].strip():
             raise ValueError(f"POLICY must state {field}")
-    cited, known = reply.get("incidents"), {row["id"] for row in citable[module]}
+    cited, known = reply["incidents"], {row["id"] for row in citable[module]}
     if (not isinstance(cited, list) or not cited or not all(isinstance(key, str) for key in cited)
             or len(set(cited)) != len(cited) or not set(cited) <= known):
         raise ValueError(f"the cited incidents must be offered decisions of {module}")
-    source = reply.get("source")
-    check_source(source, 1)
-    return {"module": module, "from_version": policies[module]["version"], "before_source": policies[module]["source"],
-            "after_source": source, "incidents": cited, **{field: reply[field].strip() for field in REASONS}}
+    version, source = policies[module]["version"], policies[module]["source"]
+    if type(reply["base_version"]) is not int or (reply["base_version"], reply["base_sha256"]) != (version, _sha256(source)):
+        raise ValueError(f"the edit is not based on the current {module} source")
+    before, after = reply["before"], reply["after"]
+    if not isinstance(before, str) or not before or not isinstance(after, str):
+        raise ValueError("before must be non-empty text and after must be text")
+    start = source.find(before)
+    if start < 0 or start != source.rfind(before):
+        raise ValueError("before must match exactly one place in the current source")
+    changed = source[:start] + after + source[start + len(before):]
+    if changed.strip() == source.strip():
+        raise ValueError("the edit changes nothing")
+    file = f"rsi/policies/{module}.py"
+    return {"module": module, "file": file, "from_version": version, "before_sha256": _sha256(source),
+            "after_sha256": _sha256(changed), "diff": _diff(file, source, changed), "before_source": source,
+            "after_source": changed, "incidents": cited, **{field: reply[field].strip() for field in REASONS}}
+
+
+def _check_edited(before, after):
+    """Accept code for the sandbox only if the edit stayed inside `run` and the imports."""
+    check_source(after, 1)
+
+    def fixed(source):
+        return [ast.dump(node) for node in ast.parse(source).body if not isinstance(node, (ast.Import, ast.ImportFrom))
+                and not (isinstance(node, ast.FunctionDef) and node.name == "run")]
+
+    if fixed(before) != fixed(after):
+        raise CodeStepError("an edit may change only the run function and its imports")
+
+
+async def _repeated(choose, source, offered):
+    """One checked decision, made twice in separate processes."""
+    answer = await choose(source, offered)
+    if await choose(source, offered) != answer:
+        raise CodeStepError("the code gave different answers to the same input")
+    return answer
 
 
 async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, patience, reserve, *, changes=(),
@@ -345,11 +475,21 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
     found = decisions(number, rounds_log)
     citable = {name: rows for name, rows in ((name, [row for row in rows if row["alternatives"] and not row["uncertain"]])
                                              for name, rows in found.items()) if rows}
+    stages = []
     change = {"phase": number, "diagnosis": {
         "rounds": observe(rounds_log), "decisions": {name: len(rows) for name, rows in found.items()},
         "testable": {name: len(rows) for name, rows in citable.items()}}}
 
+    def begin(stage):
+        """Open the next verification stage; the one before it has passed."""
+        if stages:
+            stages[-1]["status"] = "passed"
+        stages.append({"stage": stage, "status": "running"})
+        change["verification"] = stages
+
     def close(status, outcome, reason, **extra):
+        if stages:
+            stages[-1]["status"] = {"adopted": "passed", "rejected": "failed"}.get(status, status)
         return {**change, "status": status, "outcome": outcome, "reason": reason, **extra}
 
     if not citable:
@@ -362,7 +502,8 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
     try:
         reply = await call("POLICY", {
             "modules": {name: {"source": policies[name]["source"], "version": policies[name]["version"],
-                               "incidents": [{k: v for k, v in row.items() if k != "uncertain"} for row in rows]}
+                               "source_sha256": _sha256(policies[name]["source"]),
+                               "incidents": [{k: row[k] for k in INCIDENT_FIELDS if k in row} for row in rows]}
                         for name, rows in citable.items()},
             "stop": phase["stop"], "rounds": change["diagnosis"]["rounds"], "history": _history(changes)})
     except (RuntimeError, OSError) as error:
@@ -371,36 +512,41 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("rejected", "invalid_proposal", f"Invalid proposal: {error}")
     finally:
         request_reserve.reset(token)
+    if isinstance(reply, dict) and "module" in reply and reply["module"] is None:
+        reason = reply.get("reason")
+        return close("skipped", "abstained", reason.strip() if isinstance(reason, str) and reason.strip()
+                     else "The optimizer proposed no change.")
     try:
-        proposal = _proposal(reply, citable, policies)
-        if proposal is None:
-            reason = reply.get("reason")
-            return close("skipped", "abstained", reason.strip() if isinstance(reason, str) and reason.strip()
-                         else "The optimizer proposed no change.")
-        change.update(proposal)
-        module, before, after = proposal["module"], proposal["before_source"], proposal["after_source"]
+        begin("edit")
+        change.update(_proposal(reply, citable, policies))
+        module, before, after = change["module"], change["before_source"], change["after_source"]
         tried = {row["after_source"].strip() for row in changes
                  if row.get("module", "selection") == module and "after_source" in row}
-        if after.strip() == before.strip():
-            return close("skipped", "unchanged", f"The proposal keeps the current {module} code.")
         if after.strip() in tried:
             return close("skipped", "repeated", f"This {module} code was already tried in an earlier phase.")
-        # Replay the recorded inputs, not the recorded answers, under both versions.
+        begin("static")
+        _check_edited(before, after)
+        begin("contract")
         choose, replay = MODULES[module][1], []
+        for offered in CONTRACT_INPUTS[module]:
+            await _repeated(choose, after, offered)
+        begin("replay")
+        # Replay the recorded inputs, not the recorded answers, under both versions.
         for incident in citable[module]:
-            offered = incident["offered"]
             try:
-                now = _decision(module, offered, await choose(before, offered))
+                now = await choose(before, incident["offered"])
             except CodeStepError:
-                now = None
-            new = _decision(module, offered, await choose(after, offered))
-            replay.append({"incident": incident["id"], "cited": incident["id"] in proposal["incidents"],
+                now = incident["chosen"]  # What the built-in decision did when this code failed.
+            now = _decision(module, incident, now)
+            new = _decision(module, incident, await _repeated(choose, after, incident["offered"]))
+            replay.append({"incident": incident["id"], "cited": incident["id"] in change["incidents"],
                            "current": now, "proposed": new, "changed": new != now})
         change["replay"] = replay
     except (ValueError, OSError) as error:
         return close("rejected", "invalid_proposal", f"Invalid proposal: {error}")
     if not any(row["changed"] and row["cited"] for row in replay):
         return close("rejected", "decision_unchanged", "Replaying the cited decisions gave the same answers.")
+    begin("benchmark")
     save(change)
     current = _sources(policies)
     options = (module, current, {**current, module: after}, bench_call, rounds, patience)
@@ -496,6 +642,9 @@ async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUN
                 # A previous process may already have paid for this trial. Never submit it twice.
                 change = {"phase": len(state["phases"]), **state.get("pending_change", {}), "status": "rejected",
                           "outcome": "interrupted", "reason": "Interrupted policy trial; retained the current version."}
+                for row in change.get("verification", []):
+                    if row["status"] == "running":
+                        row["status"] = "interrupted"
             else:
                 def save(pending=None):
                     store.save(run_id, {**cp, "v2": {**state, **({"pending_change": pending} if pending else {})}})

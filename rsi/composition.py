@@ -1,5 +1,6 @@
 """Compose observed repairs across rounds; only replay edits that passed their local audit."""
 from copy import deepcopy
+from pathlib import Path
 
 from .cases import check_preservation, verify_diagnostic_candidate
 from .pipeline import dependencies, validate_pipeline
@@ -11,10 +12,7 @@ from .sandbox import CodeStepError, run_policy
 # "separate" shows each auditor only its own repair's contract. "joint" also names every other approved change and its
 # origin. Merging, execution, diagnostics, protected paths and R8 stay fixed, and any of them still rejects the result.
 AUDITS = ("separate", "joint")
-COMPOSITION_POLICY = """def run(repairs):
-    order = sorted(repairs, key=lambda r: -r["gain"])
-    return {"repairs": [r["id"] for r in order], "audit": "separate"}
-"""
+COMPOSITION_POLICY = (Path(__file__).parent / "policies/composition.py").read_text(encoding="utf-8")
 
 
 def merge_repairs(current, sources):
@@ -113,6 +111,19 @@ def compose_plan(current, sources, order=None):
             continue
         keys, plan = [*keys, key], merged
     return keys, plan
+
+
+def audit_plan(current, sources, order, compared, digest):
+    """What a composition choice sends to the auditors: (merged keys, plan, why no audit can run or None).
+
+    v2 repeats this on recorded rounds to see what another choice would really have changed.
+    """
+    keys, plan = compose_plan(current, sources, order)
+    if len({sources[key]["candidate_id"] for key in keys}) < 2:
+        return keys, plan, "kept"
+    if plan == current or digest(plan) in compared:
+        return keys, plan, "already_compared"
+    return keys, plan, None
 
 
 def _steps(pipeline):
@@ -256,16 +267,16 @@ async def compose_candidate(call, cp, dev, evaluate, review_repair, digest, comp
         order, joint = [names[key] for key in record["chosen"]["repairs"]], record["chosen"]["audit"] == "joint"
         report["audit"] = record["chosen"]["audit"]
     try:
-        keys, plan = compose_plan(cp["pipeline"], sources, order)
+        keys, plan, blocked = audit_plan(cp["pipeline"], sources, order, cp["candidates"], digest)
         chosen = [sources[k] for k in keys]
         report.update(action="merge", sources=keys,
                       reason="Merged every measured repair that combines without a conflicting change.")
-        if len({s["candidate_id"] for s in chosen}) < 2:
+        if blocked == "kept":
             return {**report, "status": "kept",
                     "reason": "The measured repairs conflict with each other or come from one candidate."}, {}
         key = digest(plan)
-        if plan == cp["pipeline"] or key in cp["candidates"]:
-            return {**report, "status": "already_compared", "pipeline_id": key}, {}
+        if blocked:
+            return {**report, "status": blocked, "pipeline_id": key}, {}
         runs = await evaluate(call, cp["spec"], plan, dev)
         # Keep failed compositions available for the independent selector study.
         report["frozen_outputs"] = {k: run["output"] for k, run in runs.items()

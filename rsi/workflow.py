@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import json
+from pathlib import Path
 from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -259,11 +260,7 @@ def selection_rank(key, result):
 # The optimizer's replaceable selection code (v2). It runs in the code-step sandbox, sees only these numbers for
 # the candidates that already passed every eligibility check, and may answer only with one of their IDs.
 POLICY_FIELDS = ("mean_gain", "readiness_gain", "resolved_violations", "criteria_gain", "task_calls")
-DEFAULT_POLICY = """def run(candidates):
-    best = max(candidates, key=lambda c: (c["mean_gain"], c["readiness_gain"], c["resolved_violations"],
-                                          c["criteria_gain"], -c["task_calls"], c["id"]))
-    return best["id"]
-"""
+DEFAULT_POLICY = (Path(__file__).parent / "policies/selection.py").read_text(encoding="utf-8")
 
 
 def policy_rows(keys, results):

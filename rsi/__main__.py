@@ -58,7 +58,7 @@ def review(record, full=False, fact_labels=None):
             "selection_version": policies["selection"]["version"],
             "versions": {name: row["version"] for name, row in policies.items()},
             "phases": [{k: v for k, v in row.items() if k != "round_log"} for row in cp["v2"]["phases"]],
-            "changes": [{k: v for k, v in row.items() if k not in ("before_source", "after_source")}
+            "changes": [{k: v for k, v in row.items() if k not in ("before_source", "after_source", "diff")}
                         for row in cp["v2"]["changes"]]}
     if full:
         return {**summary, "checkpoint": cp}
@@ -148,7 +148,7 @@ def import_model(env_file, deployment=MODEL):
 
 
 def optimizer_version():
-    files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / f for f in
+    files = [*PROMPT_DIR.glob("*.md"), *(PROMPT_DIR.parent / "policies").glob("*.py"), *(PROMPT_DIR.parent / f for f in
               ("workflow.py", "rubric.py", "reliability.py", "pipeline.py", "cases.py", "replanning.py", "preservation.py", "model.py",
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
@@ -156,7 +156,7 @@ def optimizer_version():
                "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "v2.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
-    return digest({p.name: p.read_text() for p in files})
+    return digest({str(p.relative_to(PROMPT_DIR.parent.parent)): p.read_text() for p in files})
 
 
 def read_fact_labels(path, record):

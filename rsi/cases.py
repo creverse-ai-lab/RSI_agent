@@ -5,6 +5,7 @@ import json
 import re
 from collections import deque
 from copy import deepcopy
+from pathlib import Path
 
 from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, rejection_evidence, run_frozen_diagnostic
 from .memory import reused_proposal, select_lessons
@@ -1376,9 +1377,7 @@ async def stage_route(call, spec, case, base, baseline_run, run_pipeline, routin
 
 # v2's replaceable planning code: the order in which one case's reviewed repairs are tried. The default keeps the
 # router's order. It cannot add, drop or repeat a plan, or separate a pair that the reviewed plans link.
-PLANNING_POLICY = """def run(plans):
-    return [plan["id"] for plan in plans]
-"""
+PLANNING_POLICY = (Path(__file__).parent / "policies/planning.py").read_text(encoding="utf-8")
 
 
 def planning_rows(plans, items, base):

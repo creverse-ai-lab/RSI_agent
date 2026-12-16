@@ -60,10 +60,13 @@ class World(RoleFixture):
         if role == "POLICY":
             self.calls.append((role, p))
             incidents = p["modules"].get("selection", {}).get("incidents", [])
+            current = p["modules"].get("selection", {"version": 0, "source_sha256": "", "source": ""})
             return {"module": "selection", "incidents": [row["id"] for row in incidents],
+                    "base_version": current["version"], "base_sha256": current["source_sha256"],
+                    "before": current["source"], "after": self.proposal,
                     "hypothesis": "A smaller repair carries over to unseen cases more often.",
                     "expected_effect": "Held-back cases improve.", "regression_risk": "A larger gain is passed over.",
-                    "falsifier": "Held-back cases do not improve.", "source": self.proposal}
+                    "falsifier": "Held-back cases do not improve."}
         if role == "R6" and self.observe and not p.get("mode"):
             return {"route": "observe", "ids": [i["id"] for i in p["checklist"]], "reason": "repeat probe",
                     "hypothesis": "intermittent issue", "falsifier": "stable output"}
@@ -141,6 +144,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
         # The next phase still learns what the interrupted trial was about.
         self.assertEqual((state["changes"][0]["module"], state["changes"][0]["outcome"]), ("selection", "interrupted"))
         self.assertTrue(state["changes"][0]["hypothesis"])
+        self.assertEqual(state["changes"][0]["verification"][-1], {"stage": "benchmark", "status": "interrupted"})
         self.assertNotIn("pending_change", state)
 
     async def test_adopted_selection_code_decides_the_next_phase(self):
@@ -169,7 +173,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((projects, len(arms)), (["user-task"], 2))
         [(_, proposal)] = [row for row in call.calls if row[0] == "POLICY"]
         self.assertEqual(set(proposal), {"modules", "stop", "rounds", "history"})
-        self.assertTrue(all(set(row) == {"source", "version", "incidents"} for row in proposal["modules"].values()))
+        self.assertTrue(all(set(row) == {"source", "source_sha256", "version", "incidents"} for row in proposal["modules"].values()))
         seen = json.dumps(proposal)
         self.assertFalse(any(text in seen for text in ("q7", "q8", "x9", "p1", "z0", "dev-")))
         self.assertFalse(any(role == "POLICY" for arm in arms for role, _ in arm.calls))

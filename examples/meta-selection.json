@@ -1,0 +1,61 @@
+{
+  "project": "meta-choose-marks",
+  "meta_modules": [
+    "selection"
+  ],
+  "guide": "Collapse every doubled hyphen into one hyphen and every doubled period into one period. Keep every other character unchanged.",
+  "metric": "exact",
+  "pipeline_form": "preserve",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "draft",
+        "op": "select",
+        "sources": [
+          "input"
+        ],
+        "arg": "text"
+      },
+      {
+        "id": "marks",
+        "op": "replace",
+        "sources": [
+          "draft"
+        ],
+        "arg": "[\"--\", \"--\"]"
+      }
+    ]
+  },
+  "dev": [
+    {
+      "id": "dev-1",
+      "input": {
+        "text": "lamp one--lit"
+      },
+      "expected": "lamp one-lit"
+    },
+    {
+      "id": "dev-2",
+      "input": {
+        "text": "lamp two--dim"
+      },
+      "expected": "lamp two-dim"
+    },
+    {
+      "id": "dev-3",
+      "input": {
+        "text": "lamp three replaced.."
+      },
+      "expected": "lamp three replaced."
+    }
+  ],
+  "final": [
+    {
+      "id": "final-1",
+      "input": {
+        "text": "lamp four cleaned.."
+      },
+      "expected": "lamp four cleaned."
+    }
+  ]
+}

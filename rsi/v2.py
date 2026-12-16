@@ -5,10 +5,10 @@ asks once for one exact edit to one policy module (composition, planning or sele
 rsi/policies are never written: the edit applies to this run's own copy, kept with its version in the checkpoint. The
 edited copy must pass the static check and local contract inputs, then the recorded decisions are replayed with it. If
 a cited decision changes, the code in force and the proposal each run Layer 1 on independent
-tasks, from the same starting pipeline and with equal request budgets. The module is replaced only when the held-back
-cases of those tasks improve through a changed decision and none regresses, or when repeated comparisons show equal
-quality at a lower cost. The comparison never starts another Layer 2. The proposed code runs only in the code-step
-sandbox; grading, weights, audits, protected paths, budgets, benchmark data and this promotion rule are outside what
+tasks, from one shared state just before the module decides and with equal remaining requests. The module is replaced
+only when the held-back cases of those tasks improve, both arms answered the same input differently, and none
+regresses, or when repeated comparisons show equal quality at a lower cost. The comparison never starts another
+Layer 2. The proposed code runs only in the code-step sandbox; grading, weights, audits, protected paths, budgets, benchmark data and this promotion rule are outside what
 it can reach. The final cases of the task being optimized are evaluated once, after the last phase, by the unchanged
 v1 final stages.
 """
@@ -42,6 +42,13 @@ CONTINUE = ("no_improvement", "round_limit")
 # The replaceable modules, each in rsi/policies/<name>.py: the starting code, and the check every answer passes where it is used and on replay.
 MODULES = {"composition": (COMPOSITION_POLICY, composition_choice), "planning": (PLANNING_POLICY, planning_order),
            "selection": (DEFAULT_POLICY, policy_choice)}
+# Where the two arms of a comparison part: the stage of the first round in which the module decides. Planning decides
+# inside the parallel case runs, so its arms part before the round and their inputs are matched afterwards.
+FORKS = {"composition": "compose", "planning": "swarm", "selection": "select"}
+# Comparison results that let the remaining tasks run. "unverified" means that no changed decision was tested.
+EXERCISED = ("improved", "tie")
+PASSING = (*EXERCISED, "unverified")
+USAGE = {"attempts", "input_tokens", "output_tokens"}
 MAX_INCIDENTS = 12  # per module, in one proposal request
 MAX_ALTERNATIVES = 3  # composition answers listed per incident
 # What the proposal request may show of a decision.
@@ -121,6 +128,11 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
             raise ValueError("A benchmark task needs its own starting pipeline")
         if "spec_from" in task:
             raise ValueError("Benchmark tasks must derive their own evaluation criteria")
+        if "meta_modules" in task:
+            modules = task["meta_modules"]
+            if (not isinstance(modules, list) or not modules or not all(isinstance(name, str) for name in modules)
+                    or len(set(modules)) != len(modules) or not set(modules) <= MODULES.keys()):
+                raise ValueError(f"meta_modules must list distinct modules among: {', '.join(MODULES)}")
         identities = inputs(task)
         if task["project"] in names or identities & own:
             raise ValueError("Benchmark tasks must be independent of the optimized task and of each other")
@@ -188,15 +200,17 @@ def decisions(phase, rounds):
     """Every recorded policy decision of a phase with what followed it, by module.
 
     Only code-derived values describe a decision: no case text, model commentary, case ID or step ID. The exception is
-    `merge`, the pipelines a composition is replayed with; it stays in this module (see INCIDENT_FIELDS). A failure
-    that came from a lost request or an unsettled grade is marked uncertain, so no change can be argued from it.
+    `merge`, the pipelines a composition is replayed with; it and `parent`, the digest of the round's starting
+    pipeline, stay in this module (see INCIDENT_FIELDS). A failure that came from a lost request or an unsettled
+    grade is marked uncertain, so no change can be argued from it.
     """
     found = {name: [] for name in MODULES}
 
     def add(module, where, record, outcome, uncertain=False, **extra):
         record = {**record, **extra}
         found[module].append({
-            "id": f"phase{phase}.{where}.{module}", "offered": record["offered"], "chosen": record["chosen"],
+            "id": f"phase{phase}.{where}.{module}", "parent": rd.get("exploration_baseline"),
+            "offered": record["offered"], "chosen": record["chosen"],
             "alternatives": _alternatives(module, record), "outcome": outcome, "uncertain": bool(uncertain),
             **({"policy_failed": True} if "error" in record else {}), **extra})
 
@@ -294,17 +308,61 @@ async def _arm(task, graph, call, store, run_id, rounds, start):
 
 
 def _spent(client, since=None):
-    """Requests and tokens of one arm after its shared baseline, or None when the metering is incomplete."""
+    """Requests and tokens of one client, or None when the metering is incomplete."""
     stats = getattr(client, "stats", None)
-    if not stats or stats.get("attempts_without_usage", 1) or not {"attempts", "input_tokens", "output_tokens"} <= stats.keys():
+    if not stats or stats.get("attempts_without_usage", 1) or not USAGE <= stats.keys():
         return None
     now = {"requests": stats["attempts"], "tokens": stats["input_tokens"] + stats["output_tokens"]}
     return {key: value - since[key] for key, value in now.items()} if since else now
 
 
+def _actual_usage(stats):
+    """Everything the clients really sent. Without complete metering the counts are lower bounds."""
+    known = [row for row in stats if row and USAGE <= row.keys()]
+    missing = sum(row.get("attempts_without_usage", row["attempts"]) for row in known)
+    return {"requests": sum(row["attempts"] for row in known),
+            "tokens": sum(row["input_tokens"] + row["output_tokens"] for row in known),
+            "requests_without_usage": missing, "complete": len(known) == len(stats) and not missing}
+
+
+def _paired_decisions(module, current, proposed):
+    """Compare the decisions that both arms made in the same place, from the same pipeline, on the same input."""
+    old, new = ({row["id"]: row for row in rows} for rows in (current, proposed))
+    both = old.keys() & new.keys()
+    same = [key for key in both if all(old[key].get(field) == new[key].get(field)
+                                       for field in ("parent", "offered", "merge"))]
+    changed = sum(_decision(module, old[key], old[key]["chosen"]) != _decision(module, new[key], new[key]["chosen"])
+                  for key in same)
+    return {"module": module, "current": len(old), "proposed": len(new), "matched": len(same),
+            "mismatched": len(both) - len(same), "changed": changed}
+
+
+def _unverified(counts, interrupted):
+    """Why a comparison says nothing about the proposed code, or None when it tested a changed decision."""
+    if interrupted:
+        return "interrupted"
+    if counts["changed"]:
+        return None
+    if counts["matched"]:
+        return "same_decision"
+    if counts["mismatched"]:
+        return "input_mismatch"
+    return "reached_by_one_arm" if counts["current"] or counts["proposed"] else "not_reached"
+
+
+def _interrupted(rounds):
+    """The records of cases whose diagnosis, planning, repair or audit did not finish, by place."""
+    return {f"r{rd['round']}c{index}": case for rd in rounds for index, case in enumerate(rd["cases"], 1)
+            if case.get("incomplete") or case["route"] == "error"}
+
+
 async def _compare(task, module, current, proposed, bench_call, directory, rounds, patience):
     """Run one independent task under both versions of `module`; every other module is the same in both arms."""
     row = {"project": task["project"]}
+    if isinstance(bench_call, dict):
+        bench_call = bench_call[task["project"]]
+    # Requests before the arms part, of each arm after that, and of checking a gain.
+    cost = row["cost"] = dict.fromkeys(("shared", "current", "proposed", "checks"))
     clients = {}
     try:
         path = Path(directory, digest(task["project"]))
@@ -313,12 +371,12 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
             run_id = store.begin(task["project"], task, {"policies": digest(proposed)})["id"]
             graph = build_graph(call, task, store, run_id, None, rounds, patience=patience,
                                 policies=proposed, dev_only=True, weighted=True)
-            # Share the actual starting outputs and rubric. Charge their cost to both search budgets.
-            await graph.ainvoke({"checkpoint": {}}, interrupt_before=["swarm"])
+            # Both arms continue from this one state, so its requests are charged to both budgets but spent once.
+            await graph.ainvoke({"checkpoint": {}}, interrupt_before=[FORKS[module]])
             start = store.get(run_id)["checkpoint"]
-            if start.get("phase") != "swarm":
-                raise ValueError("benchmark baseline was not completed")
-            shared = _spent(call)
+            if start.get("phase") != FORKS[module]:
+                raise ValueError(f"the shared part of the benchmark ended before {FORKS[module]}")
+            shared = cost["shared"] = _spent(call)
             other = clients["current"] = bench_call()
             if other.remaining != call.remaining:
                 other.max_calls = call.remaining
@@ -326,52 +384,54 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
             base_graph = build_graph(other, task, control, base_id, None, rounds, patience=patience,
                                      policies=current, dev_only=True, weighted=True)
             trial_cp, trial = await _arm(task, graph, call, store, run_id, rounds, start)
+            searched = _spent(call)
+            cost["proposed"] = _spent(call, shared) if shared else None
             base_cp, base = await _arm(task, base_graph, other, control, base_id, rounds, start)
-            cost = {"proposed": _spent(call, shared) if shared else None, "current": _spent(other)}
+            cost["current"] = _spent(other)
             result = comparison(base, trial)
             pairs = result["pairs"].values()
-            proposed_log, current_log = (decisions(1, cp["rounds"]) for cp in (trial_cp, base_cp))
-            made, held = proposed_log[module], current_log[module]
+            logs = {name: decisions(1, cp["rounds"]) for name, cp in (("current", base_cp), ("proposed", trial_cp))}
             # Fallbacks and interrupted audits in either arm can make the other version look better.
-            logged = [d for log in (proposed_log, current_log) for entries in log.values() for d in entries]
-            failed = any("policy_failed" in d for d in logged)
-            incomplete = any(d["uncertain"] for d in logged)
-            # A stochastic rerun cannot establish a gain if the new code never decided differently on the same input.
-            choose = MODULES[module][1]
-            changed = 0
-            if not failed and not incomplete:
-                for decision in made:
-                    changed += (_decision(module, decision, await choose(current[module], decision["offered"]))
-                                != _decision(module, decision, decision["chosen"]))
-            row["decisions"] = {"module": module, "current": len(held), "proposed": len(made), "changed": changed}
-            if failed:
+            logged = [d for log in logs.values() for entries in log.values() for d in entries]
+            counts = row["decisions"] = _paired_decisions(module, logs["current"][module], logs["proposed"][module])
+            stopped = {name: _interrupted(cp["rounds"]) for name, cp in (("current", base_cp), ("proposed", trial_cp))}
+            # Only an interruption that both arms inherited from the shared state affects them equally.
+            if stopped["current"] != stopped["proposed"]:
+                counts["interrupted"] = {name: sorted(places) for name, places in stopped.items()}
+            untested = _unverified(counts, "interrupted" in counts)
+            if any("policy_failed" in d for d in logged):
                 status = "policy_failed"
-            elif incomplete or any("delta" not in pair for pair in pairs):
-                status = "incomplete"
-            elif any(pair["delta"] < 0 or pair["new_violations"] or pair["readiness_regressed"] for pair in pairs):
+            elif any("delta" in pair and (pair["delta"] < 0 or pair["new_violations"] or pair["readiness_regressed"])
+                     for pair in pairs):
                 status = "regressed"
+            elif any(d["uncertain"] for d in logged) or any("delta" not in pair for pair in pairs):
+                status = "incomplete"
+            elif untested:
+                # A higher score is no merit of code that never decided differently on the same input.
+                status, row["reason"] = "unverified", untested
             elif not set(QUALITY_SIGNALS) & set(result["improvements"]):
                 status = "tie"
             else:
-                status = "unverified"
-                if changed and base_cp["pipeline"] != trial_cp["pipeline"]:
+                status = "unconfirmed"
+                if base_cp["pipeline"] != trial_cp["pipeline"]:
                     checks = await pair_checks(call, trial_cp["spec"], task["final"], base, trial)
                     if all(check["status"] == "stable" for check in checks.values()):
                         status = "improved"
+            cost["checks"] = _spent(call, searched) if searched else None
             row.update(status=status, mean_gain=result["mean_gain"], improvements=result["improvements"],
-                       cost=cost if all(cost.values()) else None,
                        **{name: {"pipeline": digest(cp["pipeline"]), "rounds": len(cp["rounds"]),
                                  "mean_score": metrics(runs)["mean_score"]}
                           for name, cp, runs in (("current", base_cp, base), ("proposed", trial_cp, trial))})
     except (ValueError, RuntimeError, OSError, KeyError) as error:
         row.update(status="incomplete", reason=f"{type(error).__name__}: {error}")
     row["usage"] = {name: client.stats for name, client in clients.items() if hasattr(client, "stats")}
+    cost["total"] = _actual_usage([getattr(client, "stats", None) for client in clients.values()])
     return row
 
 
 def cost_saving(runs):
     """Judge repeated comparisons of equal quality. Each run holds the benchmark rows of one repetition."""
-    if any(not row.get("cost") for rows in runs for row in rows):
+    if any(not (row.get("cost") or {}).get(arm) for rows in runs for row in rows for arm in ("current", "proposed")):
         return {"saved": None, "reason": "Request or token metering is incomplete."}
     total = {arm: {unit: [sum(row["cost"][arm][unit] for row in rows) for rows in runs]
                    for unit in ("requests", "tokens")} for arm in ("current", "proposed")}
@@ -389,9 +449,22 @@ async def _benchmark(tasks, *options):
     with tempfile.TemporaryDirectory() as directory:
         for task in tasks:
             rows.append(await _compare(task, *options[:4], directory, *options[4:]))
-            if rows[-1]["status"] not in ("improved", "tie"):
+            status = rows[-1]["status"]
+            # A task made for this module must test it; the other tasks also serve to catch regressions.
+            if status not in PASSING or (status == "unverified" and "meta_modules" in task):
                 break
     return rows
+
+
+def _meta_usage(change):
+    """What the comparisons of one change really spent, with the cost repetitions apart."""
+    def total(rows):
+        parts = [row["cost"]["total"] for row in rows]
+        return {**{key: sum(part[key] for part in parts) for key in ("requests", "tokens", "requests_without_usage")},
+                "complete": all(part["complete"] for part in parts)}
+
+    repeats = [row for rows in change.get("cost_runs", []) for row in rows]
+    return {"comparison": total(change["benchmark"]), "repeats": total(repeats), "total": total([*change["benchmark"], *repeats])}
 
 
 def _history(changes):
@@ -468,6 +541,15 @@ async def _repeated(choose, source, offered):
     return answer
 
 
+def _decision_input_digest(incident):
+    """Cover the policy input and the local context used to interpret a composition."""
+    context = {"parent": incident["parent"], "offered": incident["offered"]}
+    if "merge" in incident:
+        current, repairs, compared = incident["merge"]
+        context["merge"] = [current, repairs, sorted(compared)]
+    return digest(context)
+
+
 async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, patience, reserve, *, changes=(),
                  cost_repeats=0, save=lambda change: None):
     """At most one proposed change to one module. Returns its record; `to_version` is set only on adoption."""
@@ -490,7 +572,8 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
     def close(status, outcome, reason, **extra):
         if stages:
             stages[-1]["status"] = {"adopted": "passed", "rejected": "failed"}.get(status, status)
-        return {**change, "status": status, "outcome": outcome, "reason": reason, **extra}
+        return {**change, "status": status, "outcome": outcome, "reason": reason, **extra,
+                **({"meta_usage": _meta_usage(change)} if "benchmark" in change else {})}
 
     if not citable:
         return close("skipped", "no_evidence", "No module made a settled decision that had a testable alternative.")
@@ -540,6 +623,7 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
             now = _decision(module, incident, now)
             new = _decision(module, incident, await _repeated(choose, after, incident["offered"]))
             replay.append({"incident": incident["id"], "cited": incident["id"] in change["incidents"],
+                           "input_sha256": _decision_input_digest(incident),
                            "current": now, "proposed": new, "changed": new != now})
         change["replay"] = replay
     except (ValueError, OSError) as error:
@@ -547,36 +631,50 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
     if not any(row["changed"] and row["cited"] for row in replay):
         return close("rejected", "decision_unchanged", "Replaying the cited decisions gave the same answers.")
     begin("benchmark")
+    tasks = [task for task in tasks if module in task.get("meta_modules", MODULES)]
+    if not tasks:
+        return close("held", "no_benchmark", f"No independent benchmark task applies to {module}.")
     save(change)
     current = _sources(policies)
     options = (module, current, {**current, module: after}, bench_call, rounds, patience)
     results = change["benchmark"] = await _benchmark(tasks, *options)
     statuses = [row["status"] for row in results]
-    if statuses[-1] not in ("improved", "tie"):
+    if statuses[-1] not in PASSING:
         return close("rejected", "benchmark_failed", f"{results[-1]['project']}: {statuses[-1]}")
+    targets = {task["project"] for task in tasks if "meta_modules" in task}
+    untested = [row for row in results if row["status"] == "unverified"]
+    if len(untested) == len(results) or any(row["project"] in targets for row in untested):
+        return close("held", "unverified", "The changed decision was not tested on " + ", ".join(
+            f"{row['project']} ({row['reason']})" for row in untested) + ".")
     version = 1 + max([policies[module]["version"], *(row["to_version"] for row in changes
                        if row.get("module", "selection") == module and "to_version" in row)])
     if "improved" in statuses:
         return close("adopted", "quality_improved", "Held-back cases improved on " + ", ".join(
             row["project"] for row in results if row["status"] == "improved") + " and none regressed.", to_version=version)
-    # Equal quality: a lower cost counts only if repeating the whole comparison confirms it.
-    first = cost_saving([results])
-    exercised = any(row["decisions"]["changed"] for row in results)
-    if not exercised or first["saved"] is False:
+    # Equal quality: a lower cost counts only where the decision changed, and only if repeating the comparison confirms it.
+    exercised = {row["project"] for row in results if row["status"] in EXERCISED}
+
+    def tested(rows):
+        return [row for row in rows if row["project"] in exercised and row["status"] in EXERCISED]
+
+    runs = [tested(results)]
+    first = cost_saving(runs)
+    if first["saved"] is False:
         return close("rejected", "no_gain", "No benchmark task improved on its held-back cases or cost less.")
     if first["saved"] is None or not cost_repeats:
         return close("held", "cost_unverified", "Quality was equal. " + (
             first.get("reason") or "The lower cost needs repeated comparisons, and no repeat budget was given."))
-    runs = [results]
-    change["cost_runs"] = runs[1:]
+    change["cost_runs"] = []
     for _ in range(cost_repeats):
         rows = await _benchmark(tasks, *options)
-        runs.append(rows)
-        change["cost_runs"] = runs[1:]
+        change["cost_runs"].append(rows)
+        runs.append(tested(rows))
         if rows[-1]["status"] == "incomplete":
             return close("held", "cost_unverified", "A repeated comparison was incomplete.")
-        if rows[-1]["status"] not in ("improved", "tie") or not any(row["decisions"]["changed"] for row in rows):
-            return close("rejected", "cost_not_repeated", "A repeated comparison did not keep quality through a changed decision.")
+        if rows[-1]["status"] not in PASSING:
+            return close("rejected", "cost_not_repeated", "A repeated comparison did not keep quality.")
+        if len(runs[-1]) != len(exercised):
+            return close("held", "cost_unverified", "A repeated comparison did not test the changed decision again.")
     verdict = change["cost"] = cost_saving(runs)
     if verdict["saved"] is None:
         return close("held", "cost_unverified", verdict["reason"])
@@ -584,6 +682,92 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("rejected", "cost_not_repeated", "The saving did not exceed the variation between repetitions.")
     return close("adopted", "cost_reduced", f"Equal quality with at least {verdict['reduction']} fewer requests in "
                  f"{len(runs)} comparisons.", to_version=version)
+
+
+async def _replay_change(change, rounds, versions, phase_versions):
+    """Run the stored sources of one edit on its recorded decisions again. Returns (result, details)."""
+    for present, reason in (("after_source" in change, "This change stored no edit."),
+                            ("before_sha256" in change, "The record predates v2.2 and holds no source hashes."),
+                            (change.get("replay"), "The edit was refused before its decisions were replayed."),
+                            (rounds, "The development rounds of this phase are not stored.")):
+        if not present:
+            return "unavailable", {"reason": reason}
+    module, number = change["module"], change["from_version"]
+    sources = {side: change[f"{side}_source"] for side in ("before", "after")}
+    hashes = {side: _sha256(source) for side, source in sources.items()}
+    checks = {"known_module": module in MODULES,
+              "file": change["file"] == f"rsi/policies/{module}.py",
+              **{f"{side}_sha256": hashes[side] == change[f"{side}_sha256"] for side in sources},
+              "base_version": (phase_versions.get(module, number) == number
+                               and versions.get((module, number), hashes["before"]) == hashes["before"]),
+              "diff": _diff(change["file"], sources["before"], sources["after"]) == change["diff"],
+              "cited_incidents": sorted(row["incident"] for row in change["replay"] if row["cited"]) == sorted(change["incidents"])}
+    if not all(checks.values()):
+        return "mismatch", {"checks": checks, "reason": "The stored edit does not match its own record."}
+    try:
+        found = {row["id"]: row for row in decisions(change["phase"], rounds)[module]
+                 if row["alternatives"] and not row["uncertain"]}
+    except (KeyError, TypeError, IndexError, ValueError, StopIteration):
+        return "mismatch", {"checks": checks, "reason": "The stored rounds cannot reconstruct the incident."}
+    checks["replayed_incidents"] = [row["incident"] for row in change["replay"]] == list(found)[-MAX_INCIDENTS:]
+    choose, rows = MODULES[module][1], []
+    for recorded in change["replay"]:
+        row = {"incident": recorded["incident"], "cited": recorded["cited"]}
+        rows.append(row)
+        incident = found.get(recorded["incident"])
+        if incident is None:
+            row.update(result="mismatch", differs=["incident"])
+            continue
+        if "input_sha256" in recorded and _decision_input_digest(incident) != recorded["input_sha256"]:
+            row.update(result="mismatch", differs=["input_sha256"])
+            continue
+        made = _decision(module, incident, incident["chosen"])
+        try:
+            try:
+                now = _decision(module, incident, await _repeated(choose, sources["before"], incident["offered"]))
+            except CodeStepError:
+                if "policy_failed" not in incident:
+                    raise
+                now = made  # The run used the built-in decision when this code failed.
+            new = _decision(module, incident, await _repeated(choose, sources["after"], incident["offered"]))
+        except CodeStepError as error:
+            row.update(result="unavailable", reason=str(error))
+            continue
+        differs = [name for name, same in (("actual_decision", now == made), ("current", now == recorded["current"]),
+                                           ("proposed", new == recorded["proposed"]),
+                                           ("changed", (new != now) == recorded["changed"])) if not same]
+        row.update(current=now, proposed=new, result="mismatch" if differs else "changed" if new != now else "unchanged",
+                   **({"differs": differs} if differs else {}))
+    # One decision that cannot be confirmed leaves the whole edit unconfirmed.
+    results = [row["result"] for row in rows]
+    if not checks["replayed_incidents"]:
+        results.append("mismatch")
+    cited = [row["result"] for row in rows if row["cited"]]
+    return (next((name for name in ("mismatch", "unavailable") if name in results), None)
+            or ("changed" if "changed" in cited else "unchanged")), {"checks": checks, "decisions": rows}
+
+
+async def replay_v2(checkpoint):
+    """Check every stored module edit of a run against its recorded development decisions, without a model or a task."""
+    if "v2" not in checkpoint:
+        raise ValueError("This run has no v2 record")
+    state, versions, report = checkpoint["v2"], {}, []
+    phases = {row["phase"]: row for row in state["phases"]}
+    pending = state.get("pending_change")
+    for change in [*state["changes"], *([{"status": "running", **pending}] if pending else [])]:
+        # The rounds of a phase move to its record only when its proposal is settled.
+        phase = phases.get(change["phase"], {})
+        rounds = phase.get("round_log") or (checkpoint.get("rounds") if change["phase"] == len(state["phases"]) else None)
+        try:
+            result, details = await _replay_change(change, rounds, versions, phase.get("policy_versions", {}))
+        except (KeyError, TypeError, AttributeError, ValueError, StopIteration) as error:
+            result, details = "unavailable", {"reason": f"The stored record cannot be read: {type(error).__name__}: {error}"}
+        report.append({**{key: change[key] for key in ("phase", "module", "from_version", "to_version", "status", "outcome",
+                                                       "before_sha256", "after_sha256") if key in change},
+                       "result": result, **details})
+        if "to_version" in change and "after_sha256" in change:
+            versions[change["module"], change["to_version"]] = change["after_sha256"]
+    return report
 
 
 def _restore_state(saved):
@@ -614,7 +798,7 @@ def _roll_back(state, rounds):
 
 async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUNDS, tasks=(), bench_call=None,
                  patience=DEFAULT_PATIENCE, checkpointer=None, cost_repeats=0):
-    """Advance a v2 run to review. `bench_call()` returns a fresh model client with one arm's request budget."""
+    """Advance to review. bench_call is a fresh-client factory or one such factory per benchmark project."""
     validate_v2(manifest, tasks, phases, rounds, cost_repeats)
     if tasks and phases > 1 and bench_call is None:
         raise ValueError("Benchmark tasks require a separate model client factory")

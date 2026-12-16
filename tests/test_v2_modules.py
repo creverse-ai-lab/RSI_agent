@@ -187,7 +187,8 @@ class ModuleChangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second["selected"], second["composition"]["pipeline_id"])
         self.assertEqual(cp["final"]["comparison"]["mean_gain"], 1)
         [bench] = change["benchmark"]
-        self.assertEqual(bench["decisions"], {"module": "composition", "current": 1, "proposed": 1, "changed": 1})
+        self.assertEqual(bench["decisions"], {"module": "composition", "current": 1, "proposed": 1, "matched": 1,
+                                              "mismatched": 0, "changed": 1})
         # The joint audit names each foreign change with its own case, although every item is called i1.
         scope = next(p["composition_scope"] for role, p in call.calls if role == "R8" and "composition_scope" in p)
         ids = [item["id"] for row in scope["repairs"].values() for item in row["items"]]
@@ -385,8 +386,9 @@ class ActualMergeTest(unittest.IsolatedAsyncioTestCase):
     async def test_an_audit_mode_that_never_ran_is_no_changed_decision_on_a_benchmark(self):
         record, _, _ = await run(Marks, propose("composition", JOINT), USER, [BENCH], arm=Clash)
         [change] = record["checkpoint"]["v2"]["changes"]
-        self.assertEqual(change["benchmark"][0]["decisions"], {"module": "composition", "current": 1, "proposed": 1, "changed": 0})
-        self.assertEqual((change["status"], change["verification"][-1]), ("rejected", {"stage": "benchmark", "status": "failed"}))
+        self.assertEqual(change["benchmark"][0]["decisions"], {"module": "composition", "current": 1, "proposed": 1,
+                                                               "matched": 1, "mismatched": 0, "changed": 0})
+        self.assertEqual((change["outcome"], change["verification"][-1]), ("unverified", {"stage": "benchmark", "status": "held"}))
 
     def decision(self, repairs, order):
         """`repairs` maps a case to the step texts its candidate changes; every candidate starts from the same pipeline."""
@@ -471,11 +473,11 @@ class PolicySourceTest(unittest.IsolatedAsyncioTestCase):
                 shutil.copy(ROOT / name, d)
             with mock.patch("rsi.__main__.PROMPT_DIR", Path(d, "rsi/prompts")):
                 seen = {optimizer_version()}
-                for name in (*(f"policies/{module}.py" for module in MODULES), "composition.py"):
+                for name in (*(f"policies/{module}.py" for module in MODULES), "composition.py", "v2.py", "prompts/V2_R6.md"):
                     with Path(d, "rsi", name).open("a") as file:
                         file.write("# changed\n")
                     seen.add(optimizer_version())
-        self.assertEqual(len(seen), 5)
+        self.assertEqual(len(seen), 7)
 
 
 class PlanningRuleTest(unittest.IsolatedAsyncioTestCase):

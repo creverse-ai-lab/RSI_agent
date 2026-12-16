@@ -109,10 +109,9 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
             def remaining(self):
                 return self.max_calls - len(self.calls)
 
-            async def __call__(self, role, p):
-                if role == "R3" and not hasattr(self, "first_budget"):
-                    self.first_budget = self.remaining
-                return await super().__call__(role, p)
+            @property
+            def stats(self):
+                return {"attempts": len(self.calls), "input_tokens": 0, "output_tokens": 0, "attempts_without_usage": 0}
 
         clients = []
 
@@ -125,8 +124,11 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
             rec = await run_v2(World(SMALLEST), USER, store, rec, phases=2, rounds=1,
                                tasks=[{**BENCH, "memory": True}], bench_call=client)
         self.assertEqual(rec["checkpoint"]["v2"]["changes"][0]["status"], "adopted")
-        self.assertEqual(clients[0].first_budget, clients[1].first_budget)
-        self.assertEqual(sum(role == "R1" for arm in clients for role, _ in arm.calls), 1)
+        # The selection arms part after the candidates are measured: one diagnosis, then equal remaining budgets.
+        self.assertEqual(sum(role in ("R1", "R3") for role, _ in clients[1].calls), 0)
+        [bench] = rec["checkpoint"]["v2"]["changes"][0]["benchmark"]
+        self.assertGreater(bench["cost"]["shared"]["requests"], 0)
+        self.assertEqual((clients[1].max_calls, bench["decisions"]["matched"]), (300 - bench["cost"]["shared"]["requests"], 1))
         self.assertFalse(any(p.get("experience") for role, p in clients[1].calls if role == "R7"))
 
     async def test_interrupted_policy_trial_is_not_submitted_again(self):
@@ -180,7 +182,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_proposal_without_a_verified_gain_leaves_the_next_phase_unchanged(self):
         cases = {
-            "tie": (RUNNER_UP, (BENCH,), "No benchmark task improved", 2),
+            "untested": (RUNNER_UP, (BENCH,), "bench-task (same_decision)", 2),
             "regression": (SMALLEST, (BENCH, BENCH_BULKY), "bench-bulky: regressed", 4),
             "forbidden import": ("import os\n" + SMALLEST, (BENCH,), "Invalid proposal", 0),
             "unoffered answer": ("def run(candidates):\n    return 'none'\n", (BENCH,), "Invalid proposal", 0),
@@ -191,7 +193,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
                 record, _, arms, _ = await run(proposal, tasks=tasks)
                 cp = record["checkpoint"]
                 [change] = cp["v2"]["changes"]
-                self.assertIn(change["status"], ("rejected", "skipped"))
+                self.assertEqual(change["status"], {"untested": "held", "no benchmark": "skipped"}.get(name, "rejected"))
                 self.assertIn(reason, change["reason"])
                 self.assertNotIn("to_version", change)
                 self.assertEqual(len(arms), arm_count)
@@ -233,6 +235,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
 
         def client(**options):
             budgets.append(options["max_calls"])
+            self.assertTrue(options["v2_planning"])
             return World(SMALLEST)
 
         with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:

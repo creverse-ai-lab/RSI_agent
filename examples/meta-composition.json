@@ -1,0 +1,62 @@
+{
+  "project": "meta-merge-marks",
+  "meta_modules": [
+    "composition"
+  ],
+  "guide": "Collapse every doubled hyphen into one hyphen and every doubled period into one period. Keep every other character unchanged.",
+  "metric": "exact",
+  "pipeline_form": "preserve",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "draft",
+        "op": "select",
+        "sources": [
+          "input"
+        ],
+        "arg": "text"
+      },
+      {
+        "id": "dash",
+        "op": "replace",
+        "sources": [
+          "draft"
+        ],
+        "arg": "[\"--\", \"--\"]"
+      },
+      {
+        "id": "dots",
+        "op": "replace",
+        "sources": [
+          "dash"
+        ],
+        "arg": "[\"..\", \"..\"]"
+      }
+    ]
+  },
+  "dev": [
+    {
+      "id": "dev-1",
+      "input": {
+        "text": "inlet valve--open"
+      },
+      "expected": "inlet valve-open"
+    },
+    {
+      "id": "dev-2",
+      "input": {
+        "text": "outlet valve checked.."
+      },
+      "expected": "outlet valve checked."
+    }
+  ],
+  "final": [
+    {
+      "id": "final-1",
+      "input": {
+        "text": "relief valve--sealed.."
+      },
+      "expected": "relief valve-sealed."
+    }
+  ]
+}

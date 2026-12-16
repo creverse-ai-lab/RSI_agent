@@ -183,7 +183,7 @@ class AzureModel:
     def __init__(self, *, env_file=None, concurrency=4, max_calls=1000, model=MODEL, timeout=180,
                  on_attempt=None, on_usage=None, role_parameters=None, on_metered_usage=None,
                  on_profile_attempt=None, model_tariffs=None, prompt_form="free", strategy=None,
-                 pipeline_form="free"):
+                 pipeline_form="free", v2_planning=False):
         if type(concurrency) is not int or concurrency < 1:
             raise ValueError("concurrency must be a positive integer")
         if type(max_calls) is not int or max_calls < 0:
@@ -213,6 +213,8 @@ class AzureModel:
                         for role in sorted(ROLES)}
         self.joint_instructions = {role: (PROMPT_DIR / f"JOINT_{role}.md").read_text(encoding="utf-8")
                                    for role in ("R8", "PLAN_REVIEW")}
+        # v2 states the format of a repair plan more exactly; v1 requests keep their instructions.
+        self.planning_instructions = (PROMPT_DIR / "V2_R6.md").read_text(encoding="utf-8") if v2_planning else None
         self.strategy = load_strategy() if strategy is None else check_strategy(strategy)
         for role, rows in self.strategy["notes"].items():
             if rows:
@@ -292,6 +294,13 @@ class AzureModel:
         if ((role == "R8" and "composition_scope" in payload)
                 or (role == "PLAN_REVIEW" and any("composition_scope" in row for row in payload.get("items", ())))):
             instructions += "\n" + self.joint_instructions[role]
+        if self.planning_instructions and role == "R6" and payload.get("mode") in ("plan_confirmed_items", "replan_blocked_item"):
+            instructions += "\n" + self.planning_instructions
+            if payload["mode"] == "plan_confirmed_items" and payload.get("checklist"):
+                plan = {"step": "<existing step id>", "action": "<specific action>",
+                        "expected_behavior": "<observation>", "falsifier": "<counterexample>"}
+                shape = {item["id"]: plan for item in payload["checklist"]}
+                payload = {**payload, "required_response_shape": {"repair_plans": shape}}
         request = {
             "model": params["model"], "store": False, "reasoning": {"effort": params["reasoning_effort"]},
             "max_output_tokens": params["max_output_tokens"], "instructions": instructions,

@@ -1,0 +1,55 @@
+{
+  "project": "meta-order-marks",
+  "meta_modules": [
+    "planning"
+  ],
+  "guide": "Collapse every doubled hyphen into one hyphen and every doubled period into one period. Keep every other character unchanged.",
+  "metric": "exact",
+  "pipeline_form": "preserve",
+  "pipeline": {
+    "steps": [
+      {
+        "id": "draft",
+        "op": "select",
+        "sources": [
+          "input"
+        ],
+        "arg": "text"
+      },
+      {
+        "id": "marks",
+        "op": "replace",
+        "sources": [
+          "draft"
+        ],
+        "arg": "[\"--\", \"--\"]"
+      }
+    ]
+  },
+  "dev": [
+    {
+      "id": "dev-1",
+      "input": {
+        "text": "north gate--locked.."
+      },
+      "expected": "north gate-locked."
+    },
+    {
+      "id": "dev-2",
+      "input": {
+        "text": "east gate painted.."
+      },
+      "expected": "east gate painted."
+    }
+  ],
+  "final": [
+    {
+      "id": "final-1",
+      "input": {
+        "text": "south gate oiled.."
+      },
+      "expected": "south gate oiled."
+    }
+  ],
+  "case_slots_per_round": 1
+}

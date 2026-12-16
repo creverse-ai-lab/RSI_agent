@@ -23,7 +23,7 @@ from .usage import price_rates
 from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
-from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, run_v2, validate_v2
+from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, replay_v2, run_v2, validate_v2
 from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, validate_manifest
 
 
@@ -389,15 +389,14 @@ async def run_two_layer(args, store):
     if record["status"] == "running":
         run_id = record["id"]
         print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
-        model = AzureModel(env_file=args.env_file, model=args.model, concurrency=args.concurrency,
-                           max_calls=max(0, args.max_calls - store.attempts(run_id)),
-                           on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
-                           on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts))
-
-        def bench_call():
-            # Every benchmark arm gets its own client, so both policy versions have the same request budget.
-            return AzureModel(env_file=args.env_file, model=args.model, concurrency=args.concurrency,
-                              max_calls=args.meta_max_calls)
+        client = partial(AzureModel, env_file=args.env_file, model=args.model, concurrency=args.concurrency, v2_planning=True)
+        model = client(pipeline_form=manifest.get("pipeline_form", "free"),
+                       max_calls=max(0, args.max_calls - store.attempts(run_id)),
+                       on_profile_attempt=lambda role, params: store.reserve_attempt(run_id, role, args.max_calls, params),
+                       on_metered_usage=lambda ticket, *counts: store.record_usage(run_id, ticket, *counts))
+        # Each arm gets a fresh budget and the structure constraint of its own task.
+        bench_call = {task["project"]: partial(client, max_calls=args.meta_max_calls,
+                                               pipeline_form=task.get("pipeline_form", "free")) for task in tasks}
 
         with tracing_context(enabled=False):
             async with open_checkpointer(store.path) as saver:
@@ -478,6 +477,8 @@ def main():
     detail = show.add_mutually_exclusive_group()
     detail.add_argument("--full", action="store_true")
     detail.add_argument("--fact-labels", type=Path, help="동결 기준판에 대한 독립 누락 라벨로 탐지 결과 대조")
+    again = sub.add_parser("replay-v2", help="저장된 v2 코드 변경을 당시 개발 결정에 다시 실행해 기록과 대조 (읽기 전용, 모델 호출 없음)")
+    again.add_argument("run_id")
     decision = sub.add_parser("decide")
     decision.add_argument("run_id")
     decision.add_argument("decision", choices=("approve", "hold", "reject"))
@@ -525,6 +526,10 @@ def main():
                 labels = read_fact_labels(args.fact_labels, record) if args.fact_labels else None
                 data = {**review(record, args.full, labels), "usage": store.usage_report(record), "requests": store.attempts(args.run_id),
                         "requests_by_role": store.requests_by_role(args.run_id)}
+            elif args.command == "replay-v2":
+                record = store.get(args.run_id)
+                data = {**{key: record[key] for key in ("id", "project", "version", "status")},
+                        "changes": asyncio.run(replay_v2(record["checkpoint"]))}
             elif args.command == "decide":
                 data = review(asyncio.run(decide(store, store.path, args.run_id, args.decision)))
             else:
@@ -548,6 +553,8 @@ def main():
                                            role_parameters=parameters)
                     data = asyncio.run(execute(model, plan, load(args.input_json)))
         print(json.dumps(data, ensure_ascii=False, indent=2))
+        if args.command == "replay-v2" and any(row["result"] == "mismatch" for row in data["changes"]):
+            parser.exit(2, "저장된 기록과 일치하지 않는 변경이 있습니다.\n")
         if args.command == "run" and data["status"] == "search_failed":
             parser.exit(2, "RSI role model search failed; see rsi_model_search and release_reasons.\n")
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:

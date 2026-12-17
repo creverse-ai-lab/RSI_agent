@@ -85,21 +85,25 @@ class StepRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(totals["by_role"]["TASK"]["by_parameters"]), 2)
 
     async def test_cost_range_includes_all_retry_attempts_or_remains_unknown(self):
-        for has_usage in [True, False]:
-            with self.subTest(has_usage=has_usage):
+        # A 429 without usage was rejected unbilled; a 503 without usage may have been billed, so its cost is unknown.
+        for has_usage, status, expected in [(True, 429, 202), (False, 429, 101), (False, 503, None)]:
+            with self.subTest(has_usage=has_usage, status=status):
                 client = AzureModel(model="alt", max_calls=2, model_tariffs=self.tariffs)
                 body = {"usage": self.response("", "", {"model": "alt"}, 1)["usage"]} if has_usage else {}
-                retry = HTTPError("https://test.invalid", 429, "busy", {"Retry-After": "0"},
+                retry = HTTPError("https://test.invalid", status, "busy", {"Retry-After": "0"},
                                   io.BytesIO(json.dumps(body).encode()))
                 with patch("rsi.model._post", side_effect=[retry, self.response("", "", {"model":"alt"}, 1)]):
                     result = await client.task_with_parameters({}, self.alt)
                 self.assertEqual(result.usage["calls"], 2)
                 bounds = result.usage["estimated_cost_range_usd"]
-                if has_usage:
-                    self.assertEqual(bounds, {"min": 202/1e6, "max": 202/1e6})
-                    self.assertEqual(result.usage["input_tokens"], 200)
-                else:
+                self.assertEqual(client.stats["attempts_without_usage"], int(expected is None))
+                if expected is None:
                     self.assertIsNone(bounds)
+                    self.assertIsNone(client.stats["estimated_cost_range_usd"])
+                else:
+                    self.assertEqual(bounds, {"min": expected/1e6, "max": expected/1e6})
+                    self.assertEqual(client.stats["estimated_cost_range_usd"], bounds)
+                    self.assertEqual(result.usage["input_tokens"], 200 if has_usage else 100)
 
     async def test_frozen_prefix_rejects_changed_parameters_and_incomplete_profiles(self):
         for invalid in [{**self.first, "parameters": {"model": "alt"}},
@@ -116,3 +120,54 @@ class StepRuntimeTests(unittest.IsolatedAsyncioTestCase):
         tail = {"id":"trim","op":"strip","arg":"","sources":["first"]}
         reused = await execute(client, {"steps":[explicit, tail]}, "ok", reuse_prefix=saved)
         self.assertEqual(reused["usage"]["estimated_cost_range_usd"], {"min": 0, "max": 0})
+
+    async def test_probe_reports_its_measured_and_cache_neutral_prices(self):
+        tariffs = {"alt": {"rates": price_rates([2, 0.5, 8], 2.5), "long_context_above_input_tokens": 1000}}
+        tariffs["alt"]["rates"]["long_context"] = price_rates([4, 1, 16], 5)
+        client = AzureModel(model="alt", max_calls=2, model_tariffs=tariffs)
+        for inputs, rate, output_rate in ((1000, 2, 8), (1001, 4, 16)):
+            with self.subTest(inputs=inputs):
+                reply = {"model": "alt", "status": "completed", "output": [{"type": "message", "content": [
+                    {"type": "output_text", "text": "{}"}]}],
+                    "usage": {"input_tokens": inputs, "output_tokens": 10,
+                              "input_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 0}}}
+                with patch("rsi.model._post", return_value=reply):
+                    _, prices = await client.measure_role_profile("R3", self.alt, {})
+                # A cache read lowers the measured price but not the list price.
+                self.assertAlmostEqual(prices["cost_usd_list"], (inputs * rate + 10 * output_rate) / 1e6)
+                self.assertLess(prices["cost_usd_upper"], prices["cost_usd_list"])
+
+    async def test_only_models_that_bill_cache_writes_cache_just_the_instructions(self):
+        writes = {"alt": {"rates": price_rates([2, 0.5, 8], 2.5)}, "base": {"rates": price_rates([2, 0.5, 8])}}
+        client = AzureModel(model="base", max_calls=10, model_tariffs=writes, v2_planning=True)
+        payload = {"text": "é", "items": [1, 2]}
+        sent = []
+
+        def capture(endpoint, key, request, timeout):
+            sent.append(request)
+            return self.response(endpoint, key, request, timeout)
+
+        def plain(role, model, compact):
+            return {"model": model, "store": False, "reasoning": {"effort": self.alt["reasoning_effort"]},
+                    "max_output_tokens": self.alt["max_output_tokens"], "instructions": client.prompts[role],
+                    "input": "Return one JSON object.\n" + json.dumps(
+                        payload, ensure_ascii=False, allow_nan=False, separators=(",", ":") if compact else None),
+                    "text": {"format": {"type": "json_object"}}}
+
+        with patch("rsi.model._post", side_effect=capture):
+            await client.validation_call("R3", payload, self.alt)
+            await client.task_with_parameters(payload, self.alt)
+            await client.validation_call("R3", payload, {**self.alt, "model": "base"})
+        cached, task, other = sent
+        old = plain("R3", "alt", True)
+        self.assertEqual(cached["prompt_cache_options"], {"mode": "explicit"})
+        blocks = cached["input"][0]["content"]
+        self.assertEqual((len(cached["input"]), cached["input"][0]["role"], len(blocks)), (1, "user", 2))
+        self.assertEqual(blocks[0]["prompt_cache_breakpoint"], {"mode": "explicit"})
+        self.assertNotIn("prompt_cache_breakpoint", blocks[1])
+        self.assertEqual("".join(block["text"] for block in blocks), old["input"])
+        self.assertEqual({k: v for k, v in cached.items() if k not in ("input", "prompt_cache_options")},
+                         {k: v for k, v in old.items() if k != "input"})
+        # TASK requests and models without a cache-write rate keep the exact earlier request.
+        self.assertEqual(json.dumps(task), json.dumps(plain("TASK", "alt", False)))
+        self.assertEqual(json.dumps(other), json.dumps(plain("R3", "base", True)))

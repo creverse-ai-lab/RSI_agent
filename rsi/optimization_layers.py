@@ -2,6 +2,7 @@
 from collections import Counter
 import hashlib
 import json
+from pathlib import Path
 
 from .joint_search import validate_joint_search
 from .model import BudgetExceeded
@@ -223,6 +224,21 @@ async def validate_role_changes(manifest, report, incumbent, model, save_state, 
             "metric": "exact", "runs": list(trials.values())}}
 
 
+def _code_version():
+    """The probes, the request format, the selection rules and the validation graph all live in this package,
+    so a change to any module makes earlier searches unusable."""
+    here = Path(__file__).parent
+    return _key({path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(here.glob("*.py"))})
+
+
+def search_fingerprint(model, manifest, config, incumbent):
+    """Two runs with the same fingerprint would send the same search and validation requests and price them alike."""
+    return _key({"config": {k: v for k, v in config.items() if k != "reuse"}, "incumbent": incumbent,
+                 "client": model.role_search_identity(),
+                 "optimas": manifest["optimization_layers"]["optimas"] if layer_enabled(manifest, "optimas") else None,
+                 "code": _code_version()})
+
+
 async def configure_run_roles(model, manifest, store, record, config):
     """Choose the RSI role profiles once per run. The phase stays rsi_model_search when no profile qualifies."""
     cp = record["checkpoint"]
@@ -231,8 +247,17 @@ async def configure_run_roles(model, manifest, store, record, config):
         return cp
     run_id = record["id"]
     incumbent = {role: model.role_parameters.get(role, model.default_parameters) for role in config["roles"]}
+    fingerprint = search_fingerprint(model, manifest, config, incumbent)  # Before the search changes the profiles.
     progress = cp.get("role_search_observations", {})
     report = cp.get("rsi_model_search")
+    if report is None and not progress and config["reuse"] and (kept := store.role_search(fingerprint)):
+        # An earlier run finished this search with the same inputs, so its result is used without a request.
+        report = {**kept["report"], "reused_from": {"run_id": kept["run_id"], "created_at": kept["created_at"]}}
+        model.role_parameters.update(report["role_parameters"])
+        cp = {**cp, "rsi_model_search": report, "phase": "specify",
+              "effective_role_parameters": dict(model.role_parameters)}
+        store.save(run_id, cp)
+        return cp
     if report is None:
         reserved = layer_budget(manifest) + 2  # Keep Optimas validation and R1/R2 setup funded.
         minimum = minimum_trials(config, progress) + reserved
@@ -270,4 +295,5 @@ async def configure_run_roles(model, manifest, store, record, config):
     model.role_parameters.update(report["role_parameters"])
     cp.update(phase="specify", effective_role_parameters=dict(model.role_parameters))
     store.save(run_id, cp)
+    store.keep_role_search(fingerprint, run_id, report)
     return cp

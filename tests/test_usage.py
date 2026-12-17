@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from rsi.__main__ import run as run_project
 from rsi.model import AzureModel, PROMPT_DIR, ROLES
 from rsi.store import Store
-from rsi.usage import price_rates, token_counts
+from rsi.usage import list_cost, meter, price_rates, token_counts
 from .test_workflow import RoleFixture
 
 
@@ -50,7 +50,8 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(report["total"]["estimated_cost_range_usd"])
 
     async def test_retry_and_rejected_json_billing(self):
-        err = HTTPError("https://api.invalid", 429, "retry", {"Retry-After": "0"}, io.BytesIO(b'{}'))
+        # A 503 may have been billed, so a retry after one leaves the cost unknown.
+        err = HTTPError("https://api.invalid", 503, "retry", {"Retry-After": "0"}, io.BytesIO(b'{}'))
         answer = {"model": "gpt-6-astra", "status": "completed", "output": [],
                   "usage": {"input_tokens": 1300, "output_tokens": 21,
                             "input_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 110}}}
@@ -69,6 +70,44 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(total["cache_write_tokens"], 110)
             self.assertEqual(total["output_tokens"], 21)
             self.assertIsNone(total["estimated_cost_usd"])
+
+    async def test_rate_limited_attempts_count_as_measured_without_tokens(self):
+        def limited():
+            return HTTPError("https://api.invalid", 429, "busy", {"Retry-After": "0"}, io.BytesIO(b'{}'))
+        answer = {"model": "gpt-6-astra", "status": "completed", "output": [{"type": "message", "content": [
+                      {"type": "output_text", "text": "{}"}]}],
+                  "usage": {"input_tokens": 1300, "output_tokens": 21, "output_tokens_details": {"reasoning_tokens": 5},
+                            "input_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 110}}}
+        tariffs = {"gpt-6-astra": {"rates": self.rates}}
+        with Store(self.path) as store, patch.dict(os.environ, {
+                "AZURE_OPENAI_ENDPOINT": "https://example.invalid", "AZURE_OPENAI_API_KEY": "test"}):
+            run = store.begin("project", {}, self.cfg)
+            model = AzureModel(model="gpt-6-astra", max_calls=5, model_tariffs=tariffs,
+                               on_attempt=lambda role: store.reserve_attempt(run["id"], role, 5),
+                               on_metered_usage=lambda ticket, *values: store.record_usage(run["id"], ticket, *values))
+            with patch("rsi.model._post", side_effect=[limited(), answer]):
+                result = await model("R6", {})
+            # Only the successful request is billed: 100 read, 110 written, 1090 uncached and 21 output tokens.
+            cost = (100 * 1 + 110 * 12.5 + 1090 * 10 + 21 * 50) / 1e6
+            self.assertEqual(result.usage["calls"], 2)
+            self.assertEqual(model.stats["attempts_without_usage"], 0)
+            self.assertAlmostEqual(model.stats["estimated_cost_range_usd"]["min"], cost)
+            self.assertAlmostEqual(model.stats["estimated_cost_range_usd"]["max"], cost)
+            with patch("rsi.model._post", side_effect=[limited(), limited(), limited()]), self.assertRaisesRegex(RuntimeError, "429"):
+                await model("R6", {})
+            stats = model.stats
+            self.assertEqual((stats["attempts"], stats["attempts_without_usage"], stats["input_tokens"]), (5, 0, 1300))
+            total = store.usage_report(run)["total"]
+            self.assertEqual((total["attempts"], total["attempts_without_usage"]), (5, 0))
+            self.assertEqual(total["attempts_without_reasoning_breakdown"], 0)
+            self.assertAlmostEqual(total["estimated_cost_usd"], cost)
+
+    def test_list_cost_prices_every_input_token_as_uncached(self):
+        row = meter(1000, 600, 300, 10, threshold=None)
+        self.assertAlmostEqual(list_cost([row], self.rates), (1000 * 10 + 10 * 50) / 1e6)
+        self.assertIsNone(list_cost([row, meter()], self.rates))
+        self.assertIsNone(list_cost([row], None))
+        self.assertIsNone(list_cost([], self.rates))
 
     def test_partial_cache_breakdown_ranges_and_no_rate(self):
         with Store(self.path) as store:
@@ -97,8 +136,13 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
 
         def reply(endpoint, key, request, timeout):
             self.assertEqual(request["model"], "gpt-6-astra")
-            payload = json.loads(request["input"].split("\n", 1)[1])
-            content = asyncio.run(fixture(roles[request["instructions"]], payload))
+            role = roles[request["instructions"]]
+            text = request["input"]
+            if role != "TASK":  # This model bills cache writes, so only the instructions are cached.
+                self.assertEqual(request["prompt_cache_options"], {"mode": "explicit"})
+                text = "".join(block["text"] for block in request["input"][0]["content"])
+            payload = json.loads(text.split("\n", 1)[1])
+            content = asyncio.run(fixture(role, payload))
             return {"model": "gpt-6-astra", "status": "completed",
                     "usage": {"input_tokens": 300, "output_tokens": 20},
                     "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(content)}]}]}

@@ -143,6 +143,22 @@ def cost_bounds(rows, rates):
     return {"min": float(low / 1_000_000), "max": float(high / 1_000_000)}
 
 
+def list_cost(rows, rates):
+    """The price with every input token at the uncached rate. Cache reads and writes vary between runs, so profiles
+    are compared on this price, not on the measured one."""
+    if not rows or any(r["attempts_without_usage"] for r in rows):
+        return None
+    total = Decimal(0)
+    for row in rows:
+        tariff = row.get("rates", rates)
+        if tariff and row.get("long_context"):
+            tariff = tariff.get("long_context")
+        if not tariff:
+            return None
+        total += row["input_tokens"] * Decimal(tariff["uncached_input"]) + row["output_tokens"] * Decimal(tariff["output"])
+    return float(total / 1_000_000)
+
+
 def usage_totals(rows, rates):
     """Amounts count the tokens Azure returned. Missing responses are counted separately."""
     fields = ("attempts", "input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens",

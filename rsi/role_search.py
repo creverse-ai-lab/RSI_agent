@@ -5,10 +5,12 @@ import math
 from .model import BudgetExceeded, ROLES, call_parameters
 from .parameters import matches
 from .role_bench import builtin_cases, score_case
-from .search_policy import effort_tiers, search_policy
+from .search_policy import MIN_COST_SAVING, effort_tiers, search_policy
 
 
 BUILTIN_ROLES = ("R3", "R7", "R8")
+# A probe's measured upper price, and its price with every input token uncached.
+PRICES = ("cost_usd_upper", "cost_usd_list")
 
 
 def _choices(raw, name):
@@ -46,7 +48,7 @@ def _validate_cases(role, cases):
 def validate_role_search(raw):
     if isinstance(raw, list):
         raw = {"models": raw}
-    keys = {"models", "reasoning_efforts", "max_output_tokens", "roles", "role_cases", "strategy", "repeats"}
+    keys = {"models", "reasoning_efforts", "max_output_tokens", "roles", "role_cases", "strategy", "repeats", "reuse"}
     if not isinstance(raw, dict) or raw.keys() - keys:
         raise ValueError("Invalid rsi_model_search configuration")
     models = _choices(raw.get("models"), "models")
@@ -57,6 +59,9 @@ def validate_role_search(raw):
     if set(roles) - (ROLES - {"TASK"}):
         raise ValueError("rsi_model_search roles must be known RSI optimizer roles")
     cap = raw.get("max_output_tokens", 1500)
+    reuse = raw.get("reuse", True)
+    if type(reuse) is not bool:
+        raise ValueError("rsi_model_search.reuse must be true or false")
     role_cases = raw.get("role_cases", {})
     if not isinstance(role_cases, dict) or role_cases.keys() - set(roles):
         raise ValueError("role_cases must map selected roles to their calibration cases")
@@ -66,7 +71,7 @@ def validate_role_search(raw):
         elif role not in BUILTIN_ROLES:
             raise ValueError(f"No built-in cases for {role}; supply role_cases.{role}")
     config = {"models": models, "reasoning_efforts": efforts, "max_output_tokens": cap,
-              "roles": roles, "role_cases": role_cases, "strategy": strategy, "repeats": repeats}
+              "roles": roles, "role_cases": role_cases, "strategy": strategy, "repeats": repeats, "reuse": reuse}
     _profiles(config)  # Use the same parameter validation as an actual Azure role call.
     return config
 
@@ -123,7 +128,8 @@ def minimum_trials(config, completed=None):
 
 async def _observe(role, profile, case, custom, call_one):
     try:
-        response, price = await call_one(role, profile, case["payload"])
+        response, prices = await call_one(role, profile, case["payload"])
+        price = {key: prices.get(key) for key in PRICES}
     except BudgetExceeded:
         raise
     except (RuntimeError, ValueError, OSError) as err:
@@ -136,19 +142,23 @@ async def _observe(role, profile, case, custom, call_one):
     except BudgetExceeded:
         raise
     except (RuntimeError, ValueError, TypeError, KeyError, IndexError) as err:
-        return {"status": "score_error", "error": str(err), "cost_usd_upper": price, "response": response}
-    return {"status": "correct" if correct else "wrong", "cost_usd_upper": price, "response": response}
+        return {"status": "score_error", "error": str(err), **price, "response": response}
+    return {"status": "correct" if correct else "wrong", **price, "response": response}
 
 
 def _summarize(profile, outcomes):
     correct = sum(o["status"] == "correct" for o in outcomes)
     graded = sum(o["status"] in ("correct", "wrong") for o in outcomes)
     complete = graded == len(outcomes)
-    prices = [o.get("cost_usd_upper") for o in outcomes]
-    priced = complete and all(type(p) in (int, float) and math.isfinite(p) and p >= 0 for p in prices)
+
+    def mean(key):
+        # Observations stored before the list price existed lack it, so their mean is unknown.
+        prices = [o.get(key) for o in outcomes]
+        priced = complete and all(type(p) in (int, float) and math.isfinite(p) and p >= 0 for p in prices)
+        return sum(prices) / len(prices) if priced else None
     return {"parameters": profile, "samples": len(outcomes), "graded": graded, "correct": correct,
             "accuracy": correct / len(outcomes) if complete else None, "complete": complete,
-            "mean_usd_upper": sum(prices) / len(prices) if priced else None, "outcomes": outcomes}
+            "mean_usd_upper": mean("cost_usd_upper"), "mean_usd_list": mean("cost_usd_list"), "outcomes": outcomes}
 
 
 def _choose(rows, incumbent):
@@ -160,9 +170,10 @@ def _choose(rows, incumbent):
     ties = [r["parameters"] for r in tied] if len(tied) > 1 else []
     if len(tied) == 1:
         return tied[0]["parameters"], {"basis": "quality", "quality_ties": ties}
-    if all(r["mean_usd_upper"] is not None for r in tied):
-        minimum = min(r["mean_usd_upper"] for r in tied)
-        tied = [r for r in tied if math.isclose(r["mean_usd_upper"], minimum, rel_tol=1e-12)]
+    if all(r["mean_usd_list"] is not None for r in tied):
+        # A saving under MIN_COST_SAVING is within run-to-run variation and does not decide.
+        minimum = min(r["mean_usd_list"] for r in tied)
+        tied = [r for r in tied if r["mean_usd_list"] * (1 - MIN_COST_SAVING) <= minimum]
         if len(tied) == 1:
             return tied[0]["parameters"], {"basis": "measured_cost", "quality_ties": ties}
     if any(r["parameters"] == incumbent for r in tied):

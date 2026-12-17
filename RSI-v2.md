@@ -136,8 +136,8 @@ Azure 설정이 있는 환경에서 다음 명령은 실제 모델을 호출한�
 
 - `--pipeline-form preserve`는 단계 수·순서·연결·연산·실행 조건을 코드로 고정한다. 기존 단계의 지시문·예시·모델 설정은 수정할 수 있다. `--prompt-form preserve`는 R6·R7에 기존 문구와 형식을 최대한 보존하도록 요청한다. 매니페스트에서 `pipeline_form`이나 `prompt_form`을 `preserve`로 지정하면 CLI의 `free`로 풀리지 않는다. Optimas와 META의 독립 과제에는 각 과제의 설정을 적용한다.
 - `--revise-on-rejection`은 거부 시 한 번 다시 작성할 단계와 검증 단계를 지정한다. `--spec-from`, `--axis-review`, `--focus-axis`도 [기존 실행과 같은 방식](README.md#평가-기준-고정축-검수중점-축)으로 쓴다. 가져온 가중치와 새로 지정한 가중치가 다르면 실행 전에 중단한다.
-- [역할별 모델 시험](README.md#선택-레이어와-역할별-모델-시험)은 선택 사항이다. `rsi_model_search`는 첫 Phase 전에 한 번 수행하고 `optimization_layers.optimas`를 켜면 독립 과제에서 추가 검증한다. 모든 Phase와 정책 비교 양쪽에 같은 역할 설정을 적용한다. 기존 `calibrate-parameters` 결과를 `--parameters`로 지정하면 역할 시험을 다시 실행할 필요가 없다.
-- Optimas에서 품질 동률일 때 단가가 유리한 모델로 바꾸려면 현재 모델도 같은 추론 강도와 출력 한도로 시험한다. 기본 역할 한도는 6,000토큰이고 시험 후보의 기본 한도는 1,500토큰이다. 예를 들어 기본 모델이 Sol이라면 `"rsi_model_search": {"models": ["gpt-6.1-sol", "gpt-5.6-terra"], "roles": ["R8"], "max_output_tokens": 6000, "repeats": 2}`로 한도를 맞출 수 있다. 모든 비교 배포에 단가를 제공한다.
+- [역할별 모델 시험](README.md#선택-레이어와-역할별-모델-시험)은 선택 사항이다. `rsi_model_search`는 첫 Phase 전에 한 번 수행하고 `optimization_layers.optimas`를 켜면 독립 과제에서 추가 검증한다. 모든 Phase와 정책 비교 양쪽에 같은 역할 설정을 적용한다. 끝까지 성공한 시험 결과는 DB에 보관하고, 입력이 같은 이후 실행은 요청 없이 그대로 쓴다(`"reuse": false`로 다시 시험). 기존 `calibrate-parameters` 결과를 `--parameters`로 지정하면 역할 시험을 다시 실행할 필요가 없다.
+- Optimas에서 품질 동률일 때 단가가 유리한 모델로 바꾸려면 현재 모델도 같은 추론 강도와 출력 한도로 시험한다. 기본 역할 한도는 6,000토큰이고 시험 후보의 기본 한도는 1,500토큰이다. 예를 들어 기본 모델이 Sol이라면 `"rsi_model_search": {"models": ["gpt-6.1-sol", "gpt-5.6-terra"], "roles": ["R8"], "max_output_tokens": 6000, "repeats": 2}`로 한도를 맞출 수 있다. 모든 비교 배포에 단가를 제공한다. 비용은 모든 입력 토큰을 일반 입력 단가로 계산한 정가 기준으로 비교하며, 5% 이상 싸야 교체한다.
 - `joint_search` 또는 `optimization_layers.cognify`는 운영 파이프라인의 TASK 모델을 비교한다. 역할별 모델 시험과 함께 쓸 수 있다. 이때 후보 순위는 품질과 추론 비용으로 정하고 Layer 2의 선택 정책은 적용하지 않는다. 비용 절감만으로 선택한 후보는 최종 사례에서도 절감을 확인한다. META 과제에서 추가 모델 탐색은 금지한다.
 
 ### 검토 기록과 비용

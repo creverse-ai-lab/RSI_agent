@@ -95,6 +95,12 @@ class Store:
                 record TEXT NOT NULL,
                 PRIMARY KEY(run_id, round, position)
             );
+            CREATE TABLE IF NOT EXISTS role_searches (
+                fingerprint TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                report TEXT NOT NULL
+            );
         """)
         if not {"started_at", "finished_at"} <= self._run_columns():
             with self._write():
@@ -450,6 +456,24 @@ class Store:
         except sqlite3.OperationalError:  # A read-only database created before lessons existed.
             return []
         return [json.loads(row["record"]) for row in rows]
+
+    def role_search(self, fingerprint: str) -> dict | None:
+        """A finished role search with the same inputs, from any run in this database."""
+        try:
+            row = self.db.execute("SELECT run_id, created_at, report FROM role_searches WHERE fingerprint = ?",
+                                  (fingerprint,)).fetchone()
+        except sqlite3.OperationalError:  # A read-only database created before role searches were kept.
+            return None
+        return None if row is None else {"run_id": row["run_id"], "created_at": row["created_at"],
+                                         "report": json.loads(row["report"])}
+
+    def keep_role_search(self, fingerprint: str, run_id: str, report: dict):
+        if run_id not in self._locks:
+            raise ValueError(f"No execution lease for run {run_id}")
+        with self._write():
+            self.db.execute("""INSERT OR REPLACE INTO role_searches(fingerprint, run_id, created_at, report)
+                               VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'), ?)""",
+                            (fingerprint, run_id, _encode(report)))
 
     def pending(self, run_id: str, checkpoint: dict):
         if not isinstance(checkpoint.get("pipeline"), dict):

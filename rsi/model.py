@@ -1,5 +1,6 @@
 """Asynchronous Azure Responses calls with a shared request and concurrency budget."""
 import asyncio
+import hashlib
 import http.client
 import json
 import os
@@ -13,10 +14,12 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from .reliability import semantic_spec
-from .usage import cost_bounds, meter, reasoning_count, token_counts
+from .usage import cost_bounds, list_cost, meter, reasoning_count, token_counts
 
 MODEL = "gpt-6.1-sol"
 PROMPT_DIR = Path(__file__).parent / "prompts"
+# Every role request starts with this line. A cached request marks its end, so the two request shapes share it.
+INPUT_LEAD = "Return one JSON object.\n"
 ROLES = frozenset(["TASK", "CONTROL", "R9_reference", "DIAGNOSTIC_JUDGE", "PLAN_REVIEW", "STEP_REWARD", "META", "IMPORT", "AXIS_REVIEW", "WEIGHTS", "POLICY"] + [f"R{i}" for i in range(1, 11)])
 
 
@@ -270,6 +273,14 @@ class AzureModel:
                     prompts[role] = prompts[role].rstrip("\n") + "\n\n" + sentence + "\n"
         return prompts
 
+    def role_search_identity(self):
+        """Everything that decides what a role search sends and how it is priced. The endpoint is hashed; the key is left out."""
+        return {"prompts": self._shared_prompts, "prompt_form": self.prompt_form, "pipeline_form": self.pipeline_form,
+                "joint_instructions": self.joint_instructions, "planning_instructions": self.planning_instructions,
+                "transfer_instructions": self.transfer_instructions, "role_parameters": self.role_parameters,
+                "default_parameters": self.default_parameters, "model_tariffs": self.model_tariffs,
+                "endpoint": hashlib.sha256(self._endpoint.encode()).hexdigest()}
+
     @property
     def remaining(self):
         return self.max_calls - sum(self._attempts.values())
@@ -324,7 +335,8 @@ class AzureModel:
             raise ValueError("Role calibration requires an RSI role")
         result = await self.validation_call(role, payload, profile)
         bounds = result.usage["estimated_cost_range_usd"]
-        return result, bounds["max"] if bounds is not None else None
+        return result, {"cost_usd_upper": bounds["max"] if bounds is not None else None,
+                        "cost_usd_list": result.usage["list_cost_usd"]}
 
     async def __call__(self, role, payload):
         if role not in ROLES:
@@ -354,13 +366,20 @@ class AzureModel:
             shorter = without_repeats(payload)
             if shorter != payload:
                 payload, instructions = shorter, instructions + "\n" + R8_REFERENCES
+        text = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":") if compact else None)
         request = {
             "model": params["model"], "store": False, "reasoning": {"effort": params["reasoning_effort"]},
             "max_output_tokens": params["max_output_tokens"], "instructions": instructions,
-            "input": "Return one JSON object.\n" + json.dumps(
-                payload, ensure_ascii=False, allow_nan=False, separators=(",", ":") if compact else None),
+            "input": INPUT_LEAD + text,
             "text": {"format": {"type": "json_object"}},
         }
+        if role != "TASK" and "cache_write" in (self.model_tariffs.get(params["model"], {}).get("rates") or {}):
+            # Only the instructions repeat, so only they are written to the cache. A model that bills cache writes
+            # accepts these options; older models reject them, so their requests keep the plain shape.
+            request["prompt_cache_options"] = {"mode": "explicit"}
+            request["input"] = [{"role": "user", "content": [
+                {"type": "input_text", "text": INPUT_LEAD, "prompt_cache_breakpoint": {"mode": "explicit"}},
+                {"type": "input_text", "text": text}]}]
         return await self.request(role, request, attempt_limit=attempt_limit)
 
     async def request(self, role, request, *, attempt_limit=3):
@@ -389,6 +408,12 @@ class AzureModel:
                     failure = _error_body(err)
                     if failure.get("usage"):
                         ledger[-1] = self._record_usage(ticket, failure["usage"], model)
+                    elif err.code == 429:
+                        # A rate-limited request is rejected before processing and is not billed.
+                        ledger[-1] = self._record_usage(ticket, {
+                            "input_tokens": 0, "output_tokens": 0,
+                            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                            "output_tokens_details": {"reasoning_tokens": 0}}, model)
                     if err.code not in {429, 500, 502, 503, 504} or attempt == attempt_limit:
                         raise RuntimeError(_http_message(err, self._key, failure)) from None
                     wait = err.headers.get("Retry-After", "")
@@ -405,6 +430,7 @@ class AzureModel:
                     if role == "TASK" or attempt_limit == 1:
                         rates = self.model_tariffs.get(model, {}).get("rates")
                         result.usage["estimated_cost_range_usd"] = cost_bounds(ledger, rates)
+                        result.usage["list_cost_usd"] = list_cost(ledger, rates)
                     return result
                 finally:
                     self._elapsed += time.monotonic() - started

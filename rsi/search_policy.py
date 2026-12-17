@@ -5,6 +5,8 @@ from operator import itemgetter
 
 
 EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh")
+# A profile counts as cheaper only when its list price is at least this fraction lower.
+MIN_COST_SAVING = 0.05
 
 
 def search_policy(raw):

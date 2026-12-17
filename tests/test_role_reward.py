@@ -17,7 +17,7 @@ def repeated(profile, *, cost=None, correct=True):
     out = [{"repeat": run, "case_id": case, "status": "correct" if correct or run == 1 else "wrong"}
            for run in range(1, 3) for case in ("one", "two")]
     return {"parameters": profile, "outcomes": out, "correct": sum(o["status"] == "correct" for o in out),
-            "complete": True, "mean_usd_upper": cost}
+            "complete": True, "mean_usd_upper": cost, "mean_usd_list": cost}
 
 
 def progressive(rows, local):
@@ -96,8 +96,13 @@ class RoleRewardTest(unittest.IsolatedAsyncioTestCase):
                 calls.append(params["R3"])
                 return task_result([1])
             result = await align_roles(report, {"R3": baseline}, evaluate, 1)
-            self.assertEqual(calls, [baseline, other] if malformed == baseline else [])
+            # A perfect validation leaves only a cheaper option to test, and other has no known price.
+            self.assertEqual(calls, [baseline] if malformed == baseline else [])
             self.assertEqual(result["role_parameters"]["R3"], baseline)
+            if malformed == baseline:
+                info = result["alignment"]["roles"]["R3"]
+                self.assertEqual(info["stop_reason"], "validation_ceiling")
+                self.assertNotIn("local_repeats", info["ceiling_evidence"])
 
     async def test_pairwise_preference_changes_next_choice_and_preserves_context(self):
         rows = [arm("base", [0, 0, 1]), arm("b", [1, 1, 0]), arm("a", [1, 1, 0]), arm("c", [0, 0, 1])]
@@ -163,3 +168,39 @@ class RoleRewardTest(unittest.IsolatedAsyncioTestCase):
         result = await align_roles(report, {"R8": cfg("base")}, evaluate, 1)
         self.assertEqual(result["role_parameters"], {"R8": cfg("base")})
         self.assertEqual(result["alignment"]["roles"]["R8"]["excluded"], [cfg("wrong")])
+
+    async def test_a_cost_saving_needs_five_percent_of_the_list_price(self):
+        baseline, cheap = cfg("baseline"), cfg("cheap")
+        for price, accepted in ((.097, False), (.095, True), (.094, True)):
+            with self.subTest(price=price):
+                rows = [repeated(baseline, cost=.1), repeated(cheap, cost=price)]
+                rows[1]["mean_usd_upper"] = .001  # The measured price, with cache hits, does not decide.
+                calls = []
+                async def evaluate(params):
+                    calls.append(params["R3"])
+                    return task_result([1, 1])
+                result = await align_roles(progressive(rows, cheap), {"R3": baseline}, evaluate, 2)
+                self.assertEqual(calls, [baseline, cheap] if accepted else [baseline])
+                self.assertEqual(result["role_parameters"]["R3"], cheap if accepted else baseline)
+                if not accepted:
+                    self.assertEqual(result["alignment"]["roles"]["R3"]["stop_reason"], "confirmed_perfect_accuracy")
+
+    async def test_unprobed_incumbent_on_a_perfect_validation_runs_no_trial_that_cannot_be_accepted(self):
+        # The incumbent keeps its larger output limit, so no probed profile can win on efficiency.
+        incumbent = {**cfg("base"), "max_output_tokens": 6000}
+        rows = [repeated(cfg("base"), cost=.01), repeated(cfg("other"), cost=.001)]
+        # An imperfect incumbent is compared; once a candidate validates perfectly, the rest are not tried.
+        for scores, expected_calls in (([1, 1], 1), ([1, 0], 2)):
+            with self.subTest(scores=scores):
+                calls = []
+                async def evaluate(params):
+                    calls.append(params["R3"])
+                    return task_result(scores if params["R3"] == incumbent else [1, 1])
+                result = await align_roles(progressive(rows, cfg("other")), {"R3": incumbent}, evaluate, 2)
+                info = result["alignment"]["roles"]["R3"]
+                self.assertEqual(len(calls), expected_calls)
+                if scores == [1, 1]:
+                    self.assertEqual(info["stop_reason"], "validation_ceiling")
+                    self.assertEqual(info["ceiling_evidence"], {"parameters": incumbent, "validation": task_result([1, 1])})
+                    self.assertEqual(info["untested"], [cfg("base"), cfg("other")])
+                    self.assertEqual(result["role_parameters"]["R3"], incumbent)

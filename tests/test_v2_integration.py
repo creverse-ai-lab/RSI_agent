@@ -280,6 +280,18 @@ class CommandTest(unittest.TestCase):
         count = len(self.sent)
         self.assertEqual((self.v2({**USER, **SEARCH}, *flags)["id"], len(self.sent)), (report["id"], count))
 
+    def test_a_later_run_reuses_the_validated_role_search(self):
+        first = self.v2({**USER, **SEARCH}, "--max-calls", 500)
+        self.sent.clear()
+        second = self.v2({**USER, **SEARCH, "project": "same-inputs"}, "--max-calls", 500)
+        # Neither the probes nor the role validation project is asked again.
+        self.assertFalse([p for *_, p in self.sent if "probe" in p or CHECK["guide"] in json.dumps(p)])
+        self.assertNotIn("rsi_model_search", second["usage"])
+        self.assertNotIn("role_validation", second["usage"])
+        self.assertEqual(second["rsi_model_search"]["reused_from"]["run_id"], first["id"])
+        self.assertEqual(second["rsi_model_search"]["alignment"], first["rsi_model_search"]["alignment"])
+        self.assertEqual(second["role_parameters"], first["role_parameters"])
+
     def test_no_qualified_role_profile_ends_the_run_before_the_graph(self):
         self.good = "absent"
         for _ in range(2):  # Asking again reads the stored failure.

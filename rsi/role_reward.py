@@ -1,7 +1,7 @@
 """Finite discrete role search with a local reward aligned to paired system outcomes."""
 import math
 
-from .search_policy import EFFORT_ORDER
+from .search_policy import EFFORT_ORDER, MIN_COST_SAVING
 
 
 def _features(row, probe_ids):
@@ -43,8 +43,9 @@ def _efficiency_basis(candidate, champion, local):
             EFFORT_ORDER.index(cfg["reasoning_effort"]) < EFFORT_ORDER.index(start["reasoning_effort"])):
         return "validated_lower_effort"
     if cfg["reasoning_effort"] == start["reasoning_effort"]:
-        before, after = champion["mean_usd_upper"], candidate["mean_usd_upper"]
-        if before is not None and after is not None and after < before and not math.isclose(after, before, rel_tol=1e-12):
+        # List prices leave out cache hits, which differ between runs; a smaller saving is within that variation.
+        before, after = champion.get("mean_usd_list"), candidate.get("mean_usd_list")
+        if before is not None and after is not None and after <= before * (1 - MIN_COST_SAVING):
             return "validated_lower_estimated_cost"
     return None
 
@@ -118,7 +119,7 @@ async def align_roles(report, incumbent, evaluate, attempts_per_role):
         options = []
         excluded = []
         incumbent_features = None
-        incumbent_cost = None
+        incumbent_cost = {"mean_usd_upper": None, "mean_usd_list": None}
         for row in rows:
             cfg = row["parameters"]
             features = _features(row, probe_ids)
@@ -126,17 +127,19 @@ async def align_roles(report, incumbent, evaluate, attempts_per_role):
                 features = None
             if cfg == start:
                 incumbent_features = features
-                incumbent_cost = row.get("mean_usd_upper") if features else None
+                if features:
+                    incumbent_cost = {key: row.get(key) for key in incumbent_cost}
             elif features is not None and row["correct"] > 0:
-                options.append({"parameters": cfg, "features": features, "mean_usd_upper": row.get("mean_usd_upper")})
+                options.append({"parameters": cfg, "features": features, "mean_usd_upper": row.get("mean_usd_upper"),
+                                "mean_usd_list": row.get("mean_usd_list")})
             else:
                 excluded.append(cfg)
         info = {"incumbent": start, "local_winner": local, "probe_ids": probe_ids,
                 "initial_weights": list(weights), "comparisons": [], "preferences": [],
                 "excluded": excluded}
         if options:
-            champion = {"parameters": start, "features": incumbent_features,
-                        "mean_usd_upper": incumbent_cost, "result": await evaluate(dict(working))}
+            champion = {"parameters": start, "features": incumbent_features, **incumbent_cost,
+                        "result": await evaluate(dict(working))}
             observations = [champion]
         selection_basis = "keep_incumbent"
         for _ in range(min(attempts_per_role, len(options))):
@@ -145,12 +148,15 @@ async def align_roles(report, incumbent, evaluate, attempts_per_role):
                 return reward, option["parameters"] == local
 
             chosen = max(options, key=rank)
-            if progressive and champion["features"] and all(champion["features"]) and _perfect(role, champion["result"]):
-                info["ceiling_evidence"] = {"parameters": champion["parameters"], "local_repeats": repeats,
-                                            "local_correct": len(probe_ids), "validation": champion["result"]}
+            if progressive and _perfect(role, champion["result"]):
+                # A perfect validation leaves no quality gain to find, so only a cheaper option could still be accepted.
+                info["ceiling_evidence"] = {"parameters": champion["parameters"], "validation": champion["result"]}
+                local_ceiling = bool(champion["features"]) and all(champion["features"])
+                if local_ceiling:
+                    info["ceiling_evidence"].update(local_repeats=repeats, local_correct=len(probe_ids))
                 cheaper = next((o for o in options if _efficiency_basis(o, champion, local)), None)
                 if cheaper is None:
-                    info["stop_reason"] = "confirmed_perfect_accuracy"
+                    info["stop_reason"] = "confirmed_perfect_accuracy" if local_ceiling else "validation_ceiling"
                     break
                 chosen = cheaper
             options.remove(chosen)

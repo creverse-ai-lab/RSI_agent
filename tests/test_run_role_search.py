@@ -8,7 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rsi.__main__ import run
-from rsi.model import PROMPT_DIR, ROLES
+from rsi.model import PROMPT_DIR, ROLES, AzureModel
+from rsi.optimization_layers import search_fingerprint
+from rsi.role_search import validate_role_search
 from rsi.store import Store
 from .test_workflow import RoleFixture
 
@@ -127,3 +129,83 @@ class RunRoleSearchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["usage"]["rsi_model_search"]["attempts"], 4)
         self.assertEqual(result["status"], "pending")
         self.assertTrue(any(role == "TASK" for role, *_ in self.calls))
+
+    def probes(self):
+        return sum("probe" in payload for *_, payload in self.calls)
+
+    def kept(self, store):
+        return [dict(row) for row in store.db.execute("SELECT fingerprint, run_id FROM role_searches")]
+
+    async def test_a_finished_search_is_reused_by_later_runs_with_the_same_inputs(self):
+        with Store(self.db) as store:
+            first = await self.execute(store)
+            self.assertEqual((first["status"], self.probes()), ("pending", 4))
+            [row] = self.kept(store)
+            self.assertEqual(row["run_id"], first["id"])
+            searched = store.get(first["id"])["checkpoint"]
+
+            self.manifest["project"] = "another-project"
+            self.calls.clear()
+            second = await self.execute(store)
+            reused = store.get(second["id"])["checkpoint"]
+            self.assertEqual((second["status"], self.probes()), ("pending", 0))
+            self.assertNotIn("rsi_model_search", second["usage"])
+            self.assertEqual(reused["effective_role_parameters"], searched["effective_role_parameters"])
+            self.assertEqual(reused["rsi_model_search"]["reused_from"]["run_id"], first["id"])
+            self.assertEqual({k: v for k, v in reused["rsi_model_search"].items() if k != "reused_from"},
+                             searched["rsi_model_search"])
+            self.assertIn(("R1", *self.winner), [(role, m, e) for role, m, e, _ in self.calls])
+
+            # Turning reuse off searches again and replaces the stored result.
+            self.manifest.update(project="third-project", rsi_model_search={**self.manifest["rsi_model_search"], "reuse": False})
+            self.calls.clear()
+            third = await self.execute(store)
+            self.assertEqual(self.probes(), 4)
+            self.assertNotIn("reused_from", store.get(third["id"])["checkpoint"]["rsi_model_search"])
+            self.assertEqual(self.kept(store), [{**row, "run_id": third["id"]}])
+
+            # Another candidate order is another search.
+            self.manifest.update(project="fourth-project", rsi_model_search={
+                **self.manifest["rsi_model_search"], "reuse": True, "models": ["two", "one"]})
+            self.calls.clear()
+            await self.execute(store)
+            self.assertEqual((self.probes(), len(self.kept(store))), (4, 2))
+
+    async def test_a_failed_search_is_not_kept(self):
+        self.winner = None
+        with Store(self.db) as store:
+            self.assertEqual((await self.execute(store))["status"], "search_failed")
+            self.assertEqual(self.kept(store), [])
+            self.manifest["project"] = "another-project"
+            self.calls.clear()
+            self.assertEqual((await self.execute(store))["status"], "search_failed")
+            self.assertEqual(self.probes(), 4)
+
+    def test_fingerprint_follows_everything_the_search_sends_and_prices(self):
+        config = validate_role_search(self.manifest["rsi_model_search"])
+        profile = {"model": "ordinary", "reasoning_effort": "low", "max_output_tokens": 6000}
+        tariff = {"ordinary": {"rates": {"uncached_input": "2", "cached_input": "0.5", "output": "8"}}}
+
+        def fingerprint(config=config, incumbent=profile, manifest=None, **options):
+            options = {"model": "ordinary", "model_tariffs": tariff, **options}
+            return search_fingerprint(AzureModel(**options), manifest or self.manifest, config, {"R1": incumbent})
+
+        same = fingerprint()
+        self.assertEqual(fingerprint(config={**config, "reuse": False}), same)
+        with patch.dict(os.environ, {"AZURE_OPENAI_API_KEY": "another key"}):
+            self.assertEqual(fingerprint(), same)
+        note = {"version": 1, "notes": {"R3": [{"id": "n1", "text": "Prefer the shortest diagnosis."}]}}
+        optimas = {**self.manifest, "optimization_layers": {"optimas": {"calls_per_trial": 8}}}
+        for name, changed in [
+            ("candidates", fingerprint(config={**config, "models": ["one", "three"]})),
+            ("role prompt", fingerprint(strategy=note)),
+            ("prompt form", fingerprint(prompt_form="preserve")),
+            ("tariff", fingerprint(model_tariffs={"ordinary": {"rates": {**tariff["ordinary"]["rates"], "output": "9"}}})),
+            ("incumbent", fingerprint(incumbent={**profile, "max_output_tokens": 1500})),
+            ("role parameters", fingerprint(role_parameters={"R3": {"reasoning_effort": "high"}})),
+            ("optimas", fingerprint(manifest=optimas)),
+        ]:
+            with self.subTest(name):
+                self.assertNotEqual(changed, same)
+        with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://other.invalid"}):
+            self.assertNotEqual(fingerprint(), same)

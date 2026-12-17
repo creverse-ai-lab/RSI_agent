@@ -4,6 +4,11 @@ from rsi.model import BudgetExceeded
 from rsi.role_search import minimum_trials, search_roles, trial_count, validate_role_search
 
 
+def priced(value):
+    """The prices of one probe, as AzureModel.measure_role_profile reports them."""
+    return {"cost_usd_upper": value, "cost_usd_list": value}
+
+
 class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
     def config(self):
         return validate_role_search({
@@ -38,7 +43,7 @@ class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(payload), {"n"})
             calls.append((role, profile["model"], profile["reasoning_effort"], payload["n"]))
             correct = profile["reasoning_effort"] == "medium" or payload["n"] == 0
-            return {"answer": payload["n"] if correct else None}, prices[profile["model"]]
+            return {"answer": payload["n"] if correct else None}, priced(prices[profile["model"]])
 
         incumbent = {"R6": {"model": "primary", "reasoning_effort": "medium", "max_output_tokens": 1500}}
         report = await search_roles(config, incumbent, dispatch, {}, lambda _: None)
@@ -64,7 +69,7 @@ class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
                 raise RuntimeError("Azure HTTP 404 code=DeploymentNotFound")
             if len(calls) == 4:
                 raise BudgetExceeded("exhausted")
-            return {"answer": payload["n"]}, None
+            return {"answer": payload["n"]}, priced(None)
 
         journal = {}
         snapshots = []
@@ -89,7 +94,7 @@ class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
         async def dispatch(_role, profile, payload):
             if profile["model"] == "alternate" and payload["n"] == 2:
                 raise RuntimeError("Azure HTTP 503")
-            return {"answer": None if profile["model"] == "primary" else payload["n"]}, None
+            return {"answer": None if profile["model"] == "primary" else payload["n"]}, priced(None)
         report = await search_roles(config, {}, dispatch, {}, lambda _: None)
         self.assertEqual(report["role_parameters"], {})
         self.assertEqual(report["selection"]["R6"]["basis"], "no_qualified_profile")
@@ -114,8 +119,8 @@ class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
             if role == "R5" and effort == "low" and counts[key] == 2 and n == 0:
                 if p["model"] == "primary":
                     raise RuntimeError("temporary service failure")
-                return {"answer": -1}, .1
-            return {"answer": n}, .01 if p["model"] == "alternate" else .02
+                return {"answer": -1}, priced(.1)
+            return {"answer": n}, priced(.01 if p["model"] == "alternate" else .02)
 
         progress = {}
         report = await search_roles(config, {}, dispatch, progress, lambda _: None)
@@ -137,8 +142,55 @@ class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
         calls = []
         async def dispatch(role, p, payload):
             calls.append(p["reasoning_effort"])
-            return {"answer": payload["n"] if payload["n"] else -1}, 0.02
+            return {"answer": payload["n"] if payload["n"] else -1}, priced(0.02)
         report = await search_roles(config, {}, dispatch, {}, lambda _: None, max_new_trials=35)
         self.assertEqual(calls, ["low"] * 18)
         self.assertEqual(report["selection"]["R6"]["stop_reason"], "insufficient_tier_budget")
         self.assertEqual(report["trials"]["R6"][0]["accuracy"], 2/3)
+
+    async def test_a_saving_under_five_percent_of_list_price_does_not_decide(self):
+        config = self.config()
+        incumbent = {"R6": {"model": "primary", "reasoning_effort": "medium", "max_output_tokens": 1500}}
+        def probes(prices, upper):
+            async def dispatch(role, profile, payload):
+                model = profile["model"]
+                correct = profile["reasoning_effort"] == "medium" or payload["n"] == 0
+                return ({"answer": payload["n"] if correct else None},
+                        {"cost_usd_upper": upper[model], "cost_usd_list": prices[model]})
+            return dispatch
+
+        near = {"alternate": .097, "primary": .100}
+        for prices, upper, start, expected in [
+            # The measured price favours alternate by far, but it includes cache hits; the list prices are 3% apart.
+            (near, {"primary": .5, "alternate": .01}, incumbent, ("primary", "incumbent")),
+            # Without the incumbent among the near rows, the declared order decides.
+            (near, {"primary": .5, "alternate": .01}, {}, ("primary", "declared_order")),
+            ({"primary": .100, "alternate": .094}, {"primary": .01, "alternate": .5}, incumbent, ("alternate", "measured_cost")),
+            ({"primary": .100, "alternate": None}, {"primary": .5, "alternate": .01}, incumbent, ("primary", "incumbent")),
+        ]:
+            with self.subTest(prices=prices, incumbent=bool(start)):
+                report = await search_roles(config, start, probes(prices, upper), {}, lambda _: None)
+                chosen = report["role_parameters"]["R6"]["model"], report["selection"]["R6"]["basis"]
+                self.assertEqual(chosen, expected)
+
+    async def test_resumed_observations_without_a_list_price_leave_it_unknown(self):
+        config = self.config()
+        async def dispatch(role, profile, payload):
+            return {"answer": payload["n"]}, priced(.01 if profile["model"] == "alternate" else .5)
+        journal = {}
+        await search_roles(config, {}, dispatch, journal, lambda _: None)
+        for row in journal.values():
+            del row["cost_usd_list"]  # Stored by a run before the list price existed.
+        report = await search_roles(config, {}, dispatch, journal, lambda _: None)
+        self.assertTrue(all(row["mean_usd_list"] is None for row in report["trials"]["R6"]))
+        self.assertTrue(all(row["mean_usd_upper"] is not None for row in report["trials"]["R6"]))
+        self.assertEqual(report["selection"]["R6"]["basis"], "declared_order")
+
+    def test_reuse_is_an_optional_boolean(self):
+        base = {"models": ["one"]}
+        self.assertTrue(validate_role_search(base)["reuse"])
+        self.assertFalse(validate_role_search({**base, "reuse": False})["reuse"])
+        self.assertEqual(trial_count(validate_role_search({**base, "reuse": False})), trial_count(validate_role_search(base)))
+        for value in (1, "false", None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "reuse"):
+                validate_role_search({**base, "reuse": value})

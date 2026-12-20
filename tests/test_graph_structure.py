@@ -199,6 +199,24 @@ class ApprovalTest(unittest.IsolatedAsyncioTestCase):
                 {"checkpoint": {}})
             self.assertEqual((await decide(store, store.path, legacy["id"], "reject"))["status"], "rejected")
 
+    @unittest.skipUnless(HAS_SQLITE_SAVER, "langgraph-checkpoint-sqlite is not installed")
+    async def test_an_answer_that_is_not_a_string_never_blocks_the_decision(self):
+        manifest = trim_manifest()
+        with tempfile.TemporaryDirectory() as directory, Store(Path(directory, "runs.sqlite")) as store:
+            run_id = store.begin("test", manifest, {"rounds": 2})["id"]
+            async with open_checkpointer(store.path) as saver:
+                graph = build_graph(RoleFixture(), manifest, store, run_id, None, 2, checkpointer=saver)
+                await run_to_review(graph, run_id, {}, persistent=True)
+                for answer in (["approve"], {"a": 1}, None, 1):
+                    with self.subTest(answer=answer), self.assertRaisesRegex(ValueError, "approve, hold or reject"):
+                        await decide(store, store.path, run_id, answer)
+                # A thread that an older version resumed with a list replays it first on every resume.
+                refused = await graph.ainvoke(Command(resume=["approve"]), config=thread(run_id), durability="exit")
+                self.assertIn("approve, hold or reject", refused["__interrupt__"][0].value["error"])
+            self.assertEqual(store.get(run_id)["status"], "pending")
+            self.assertEqual((await decide(store, store.path, run_id, "hold"))["status"], "held")
+            self.assertEqual((await decide(store, store.path, run_id, "reject"))["status"], "rejected")
+
 
 if __name__ == "__main__":
     unittest.main()

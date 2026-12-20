@@ -52,6 +52,11 @@ def cli_command(db, manifest_path, options, env_file):
 
 def read_options(data):
     """Validate the run options a browser may set. The environment file is fixed when the server starts."""
+    if not isinstance(data, dict):
+        raise ValueError("options는 JSON 객체여야 합니다.")
+    unknown = sorted(set(data) - {"rounds", "max_calls", "model", "prompt_form", "pipeline_form", "patience"})
+    if unknown:
+        raise ValueError("대시보드 실행에 없는 옵션입니다: " + ", ".join(map(str, unknown)))
     options = {"rounds": data.get("rounds", 3), "max_calls": data.get("max_calls", 100),
                "model": data.get("model") or MODEL, "prompt_form": data.get("prompt_form", "free"),
                "pipeline_form": data.get("pipeline_form", "free"),
@@ -105,8 +110,11 @@ class Jobs:
         if code is not None and job["finished"] is None:
             job["finished"] = time.time()
         log = (job["folder"] / "err.log").read_text(errors="replace")
-        run_id = next((line.split()[1] for line in log.splitlines() if line.startswith("run ") and "version" in line), None)
+        line = next((line for line in log.splitlines() if line.startswith("run ") and "version" in line), None)
+        run_id = line.split()[1] if line else None
         state = {"id": job_id, "project": job["project"], "options": job["options"], "run_id": run_id,
+                 # The CLI returned a finished run with the same manifest and options instead of running.
+                 "existing": bool(line and "returned this existing run" in line),
                  "state": "running" if code is None else "done" if code == 0 else "failed", "returncode": code,
                  "elapsed_seconds": round((job["finished"] or time.time()) - job["started"], 1),
                  "error": log.strip().splitlines()[-1][:600] if code not in (None, 0) and log.strip() else None}
@@ -120,14 +128,19 @@ class Jobs:
 
 
 def example_names():
-    """Example files that are project manifests (others in the folder are tariffs or labels)."""
+    """Example files that are project manifests (others in the folder are tariffs or labels).
+
+    Benchmark tasks of run-v2 (`meta_modules`) are left out: `run` ignores that key and would optimize the benchmark.
+    """
     names = []
     for path in sorted(EXAMPLES.glob("*.json")):
         try:
-            validate_manifest(json.loads(path.read_text()))
+            manifest = json.loads(path.read_text())
+            validate_manifest(manifest)
         except (ValueError, TypeError, KeyError, AttributeError):
             continue
-        names.append(path.name)
+        if "meta_modules" not in manifest:
+            names.append(path.name)
     return names
 
 
@@ -259,11 +272,13 @@ def make_handler(db, jobs, token, importer):
                 if not 0 < length <= MAX_BODY:
                     raise ValueError("요청 본문이 비었거나 너무 큽니다.")
                 data = json.loads(self.rfile.read(length))
+                if not isinstance(data, dict):
+                    raise ValueError("요청 본문은 JSON 객체여야 합니다.")
                 path = self.path.split("?", 1)[0]
                 if path == "/api/run":
                     if not isinstance(data.get("manifest"), dict):
                         raise ValueError("manifest는 JSON 객체여야 합니다.")
-                    return self.reply(200, {"job_id": jobs.start(data["manifest"], data.get("options") or {})})
+                    return self.reply(200, {"job_id": jobs.start(data["manifest"], data.get("options", {}))})
                 if path == "/api/pipeline/import":
                     return self.reply(200, asyncio.run(import_pipeline(importer(), data.get("files"))))
                 if path == "/api/cases/parse":

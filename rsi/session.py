@@ -49,6 +49,9 @@ async def run_to_review(graph, run_id, checkpoint, *, persistent):
 
 async def decide(store, run_db, run_id, decision):
     """Answer the approval interrupt of a paused run. Runs without a paused thread are decided in the Store."""
+    # Checked before the graph is resumed: the thread keeps a resume value and replays it on later resumes.
+    if decision not in ("approve", "hold", "reject"):
+        raise ValueError("Decision must be approve, hold or reject")
     record = store.get(run_id)
     async with open_checkpointer(run_db) as saver:
         if saver is not None and await saver.aget_tuple(thread(run_id)) is not None:

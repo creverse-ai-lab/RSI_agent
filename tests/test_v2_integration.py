@@ -10,6 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from rsi.dashboard import run_report
 from rsi.__main__ import export_frozen_pool, main, read_fact_labels, review, run, run_two_layer
 from rsi.model import PRESERVE_PIPELINE_FORM, PRESERVE_PROMPT_FORM, PROMPT_DIR, ROLES, AzureModel
 from rsi.store import Store
@@ -202,6 +203,31 @@ class CommandTest(unittest.TestCase):
                     f"run {done['id']} · version 1 · pending: the same manifest and options returned this existing run;"
                     " nothing was run"])
                 self.assertEqual(len(self.sent), count)
+
+    def test_the_dashboard_report_holds_every_phase_and_every_request(self):
+        self.good = None
+        done = self.v2(USER, "--phases", 2, "--max-calls", 90, "--meta-max-calls", 40, "--concurrency", 2)
+        report = run_report(self.db, done["id"])
+        with Store(self.db, read_only=True) as store:
+            record = store.get(done["id"])
+            usage = store.usage_report(record)
+        rounds = [(row["round"], row["phase"], row["phase_round"]) for row in review(record)["rounds"]]
+        self.assertEqual(rounds, [(1, 1, 1), (2, 2, 1)])
+        self.assertEqual([(row["round"], row["phase"], row["phase_round"]) for row in report["flow"]["rounds"]], rounds)
+        self.assertEqual({(row["round"], row["phase"]) for row in report["targets"]}, {(1, 1), (2, 2)})
+        self.assertEqual([row["round"] for row in report["axes"]["rounds"]], [1, 2])
+        cost = report["cost"]
+        self.assertGreater(usage["meta"]["attempts"], 0)
+        self.assertEqual(sum(row["requests"] for row in cost["by_phase"]), usage["all"]["attempts"])
+        self.assertEqual((cost["requests"], sum(row["requests"] for row in cost["by_role"])), (usage["all"]["attempts"],) * 2)
+        self.assertIn("정책 제안 (Phase 1)", [row["phase"] for row in cost["by_phase"]])
+        self.assertIn("정책 비교 (Phase 1)", [row["phase"] for row in cost["by_phase"]])
+        layer2 = report["v2"]
+        self.assertEqual([(row["phase"], row["stop"]) for row in layer2["phases"]], [(1, "round_limit"), (2, "budget")])
+        self.assertEqual([(row["phase"], row["module"], row["status"], row["outcome"]) for row in layer2["changes"]],
+                         [(1, "selection", "adopted", "quality_improved")])
+        self.assertTrue(layer2["changes"][0]["reason"])
+        self.assertEqual(layer2["versions"]["selection"], 1)
 
     def test_unknown_keys_and_weights_of_run_are_reported_before_the_run(self):
         self.good = None

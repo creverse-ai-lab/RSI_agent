@@ -6,6 +6,7 @@ time from the database alone, by a local dashboard or by any other tool that rea
 from datetime import datetime
 
 from .contrast import directions
+from .history import iter_rounds
 from .replanning import repair_step_id
 from .pipeline import step_shape, trace_task_calls
 from .reliability import is_ready, run_score
@@ -123,10 +124,29 @@ def _candidate_verdict(key, arm, rd):
     return "no_gain", "점수 개선 없음"
 
 
+def _located(rd):
+    """The v2 phase of a round and its number inside that phase. Nothing for a v1 round."""
+    return {key: rd[key] for key in ("phase", "phase_round") if key in rd}
+
+
+def layer2(state):
+    """What Layer 2 did: why each phase stopped, the policy versions in use, and each proposed change of RSI's code."""
+    # A run saved before composition and planning became replaceable holds the selection policy alone.
+    policies = state.get("policies") or {"selection": state["policy"]}
+    return {"versions": {name: row["version"] for name, row in policies.items()},
+            "phases": [{"phase": row["phase"], "rounds": row.get("rounds"), "stop": row.get("stop"),
+                        "dev_mean_score": row.get("dev_mean_score"),
+                        "policy_versions": row.get("policy_versions") or {"selection": row.get("policy_version")}}
+                       for row in state.get("phases", [])],
+            "changes": [{"phase": row.get("phase"), "module": row.get("module", None if "outcome" in row else "selection"),
+                         **{key: row.get(key) for key in ("status", "outcome", "reason", "from_version", "to_version")}}
+                        for row in state.get("changes", [])]}
+
+
 def flow(record, checkpoint):
     """How the pipeline moved from its first version to the one under review, round by round."""
     rounds = []
-    for rd in checkpoint.get("rounds", []):
+    for rd in iter_rounds(checkpoint):
         sources = _sources(rd)
         candidates = []
         for key, arm in rd.get("candidates", {}).items():
@@ -136,7 +156,7 @@ def flow(record, checkpoint):
                                "steps": [step_shape(step) for step in arm["pipeline"]["steps"]]})
         candidates.sort(key=lambda row: (row["verdict"] != "selected", -(row["mean_gain"] or 0)))
         changed = rd.get("selected") in rd.get("candidates", {})
-        rounds.append({"round": rd["round"], "candidates": candidates, "changed": changed,
+        rounds.append({"round": rd["round"], **_located(rd), "candidates": candidates, "changed": changed,
                        "outcome": "후보 채택" if changed else "판정 보류" if rd.get("selected") is None else "기존 유지",
                        "routes": [{"case_id": case["case_id"], "route": case["route"]} for case in rd["cases"]]})
     final = checkpoint.get("final") or {}
@@ -177,7 +197,7 @@ def _plain(reason):
 def targets(checkpoint):
     """Every finding of every round: whether it was repaired, whether that repair is in the result, and why."""
     rows = []
-    for rd in checkpoint.get("rounds", []):
+    for rd in iter_rounds(checkpoint):
         selected = rd.get("selected")
         composed = rd.get("composition") or {}
         composed_selected = composed.get("pipeline_id") == selected and selected is not None
@@ -188,7 +208,8 @@ def targets(checkpoint):
             candidate = (case.get("repair_origin") or {}).get("candidate_id")
             arm = rd.get("candidates", {}).get(candidate)
             in_selected = candidate is not None and candidate == selected
-            in_composition = composed_selected and f"{rd['round']}/{case['case_id']}" in composed.get("sources", [])
+            # Composition names its sources by the round number inside the phase.
+            in_composition = composed_selected and f"{rd.get('phase_round', rd['round'])}/{case['case_id']}" in composed.get("sources", [])
             for item in case.get("items", []):
                 step = steps.get(item["id"])
                 modified, modified_label = _modified(item, step)
@@ -213,7 +234,7 @@ def targets(checkpoint):
                     reason = _plain((step or {}).get("reason") or item.get("reason") or case.get("reason") or "")
                 plan = item.get("repair_plan") or {}
                 rows.append({
-                    "round": rd["round"], "case_id": case["case_id"], "id": item["id"], "claim": item.get("claim"),
+                    "round": rd["round"], **_located(rd), "case_id": case["case_id"], "id": item["id"], "claim": item.get("claim"),
                     "step": item.get("step"), "repair_step": repair_step_id(item) if plan else None, "need": item.get("need"),
                     "validity": item.get("validity", {}).get("status"),
                     "feasibility": item.get("feasibility", {}).get("status"),
@@ -232,13 +253,28 @@ def _seconds(started, finished):
 
 def cost(usage, requests_by_role):
     total = usage.get("total", {})
+    if "all" in usage:  # v2: the run's own requests and the benchmark requests of its policy comparisons
+        total = usage["all"]
+        requests_by_role = {role: row["attempts"] for role, row in total.get("by_role", {}).items()}
     by_role = total.get("by_role", {})
     roles = [{"role": role, "requests": count, "input_tokens": by_role.get(role, {}).get("input_tokens"),
               "output_tokens": by_role.get(role, {}).get("output_tokens")}
              for role, count in sorted(requests_by_role.items(), key=lambda row: (-row[1], row[0]))]
-    phases = [{"phase": "준비", **_usage(usage.get("setup"))},
-              *({"phase": f"{row['round']}회차", **_usage(row["usage"])} for row in usage.get("rounds", [])),
-              {"phase": "최종 검증", **_usage(usage.get("final"))}]
+    layer2 = {}
+    for key, label in (("policy", "정책 제안"), ("meta", "정책 비교")):
+        for row in usage.get(key, []) if key == "policy" else (usage.get(key) or {}).get("by_phase", []):
+            layer2.setdefault(row["phase"], []).append(
+                {"phase": label + (f" (Phase {row['phase']})" if row["phase"] else ""), **_usage(row["usage"])})
+    rounds, phases = usage.get("rounds", []), [{"phase": "역할 모델 탐색", **_usage(usage.get("rsi_model_search"))},
+                                               {"phase": "역할 모델 시험", **_usage(usage.get("role_validation"))},
+                                               {"phase": "준비", **_usage(usage.get("setup"))}]
+    for index, row in enumerate(rounds):
+        located = f" (Phase {row['phase']})" if "phase" in row else ""
+        phases.append({"phase": f"{row['round']}회차{located}", **_usage(row["usage"])})
+        if index + 1 == len(rounds) or rounds[index + 1].get("phase") != row.get("phase"):
+            phases += layer2.pop(row.get("phase"), [])  # a phase's policy proposal and comparison follow its rounds
+    phases += [row for phase in sorted(layer2, key=lambda p: (p is None, p or 0)) for row in layer2[phase]]
+    phases += [{"phase": "최종 검증", **_usage(usage.get("final"))}, {"phase": "구간 미기록", **_usage(usage.get("unattributed"))}]
     return {"requests": sum(requests_by_role.values()), "input_tokens": total.get("input_tokens"),
             "output_tokens": total.get("output_tokens"), "estimated_cost_usd": total.get("estimated_cost_usd"),
             "by_role": roles, "by_phase": [row for row in phases if row["requests"]]}
@@ -270,12 +306,14 @@ def build_report(record, *, usage=None, requests_by_role=None, versions=(), deci
         "flow": flow(record, checkpoint),
         "cost": cost(usage or {}, requests_by_role or {}),
     }
-    spec, rounds = checkpoint.get("spec") or {}, checkpoint.get("rounds") or []
+    spec, rounds = checkpoint.get("spec") or {}, list(iter_rounds(checkpoint))
     # Which criteria graded this run, whether they were carried over, and where the outputs still fail them.
     report["axes"] = {"rubric_version": spec.get("rubric_version"), "frozen_from": spec.get("frozen_from"),
                       "review": spec.get("axis_review"),
-                      "rounds": [{k: rd.get(k) for k in ("round", "rubric_version", "focus_axis", "axis_scores", "axis_regressions")}
-                                 for rd in rounds if "axis_scores" in rd]}
+                      "rounds": [{**{k: rd.get(k) for k in ("round", "rubric_version", "focus_axis", "axis_scores", "axis_regressions")},
+                                  **_located(rd)} for rd in rounds if "axis_scores" in rd]}
+    if "v2" in checkpoint:
+        report["v2"] = layer2(checkpoint["v2"])
     if checkpoint.get("contrast"):
         # What separated accepted from rejected design outputs, and the direction each pattern gives a revision.
         report["contrast"] = {**checkpoint["contrast"], "directions": directions(spec)}

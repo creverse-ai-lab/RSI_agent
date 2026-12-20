@@ -1408,11 +1408,16 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         """Wait for the reviewer. Nothing is released until a person answers this interrupt."""
         cp = state["checkpoint"]
         final = cp.get("final", {})
-        decision = interrupt({
+        question = {
             "run_id": run_id, "project": manifest["project"], "choices": ["approve", "hold", "reject"],
             "release_blocked": bool(cp.get("rubric_blocked") or cp.get("release_blocked")),
             "release_reasons": final.get("release_reasons", []), "pipeline": cp["pipeline"],
-            "human_attention": cp.get("human_attention"), "error": state.get("decision_error")})
+            "human_attention": cp.get("human_attention"), "error": state.get("decision_error")}
+        decision = interrupt(question)
+        while not isinstance(decision, str):
+            # Only an older version resumed with other JSON values. The thread replays that answer first on
+            # every resume, so it is refused here and the next interrupt of this node takes the new answer.
+            decision = interrupt({**question, "error": "Decision must be approve, hold or reject"})
         # The store validates the decision (a blocked run cannot be approved) and keeps the audit record.
         # A refused answer must not fail the node: the thread would replay that same answer on every
         # later resume. It is reported and the graph waits again.

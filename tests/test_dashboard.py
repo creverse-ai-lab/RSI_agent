@@ -109,6 +109,17 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
         rd["selected"] = "base"
         self.assertFalse(targets({"rounds": [rd]})[0]["reflected"])
 
+    def test_a_later_phase_finds_its_composed_repairs_by_the_round_number_of_its_phase(self):
+        item = {"id": "i1", "claim": "c", "validity": {"status": "confirmed"}, "repair_attempted": True}
+        rd = {"round": 1, "selected": "merged", "composition": {"pipeline_id": "merged", "sources": ["1/c1"]},
+              "cases": [{"case_id": "c1", "items": [item], "repair_origin": {"candidate_id": "own"},
+                         "repair_steps": [{"id": "i1", "outcome": "verified"}]}],
+              "candidates": {"merged": {"pipeline": {"steps": []}, "comparison": {"eligible": True}}}}
+        checkpoint = {"v2": {"phases": [{"phase": 1, "round_log": [{**rd, "selected": None}]}], "changes": []}, "rounds": [rd]}
+        rows = targets(checkpoint)
+        self.assertEqual([(row["round"], row["phase"], row["phase_round"], row["reflected"]) for row in rows],
+                         [(1, 1, 1, False), (2, 2, 1, True)])
+
     def test_a_run_that_has_not_started_evaluating_still_reports(self):
         record = {"id": "r", "project": "p", "version": 1, "status": "running", "checkpoint": {},
                   "manifest": {"project": "p", "dev": [], "final": []}, "config": {}}
@@ -140,6 +151,9 @@ class StoreTimeTest(unittest.TestCase):
 
 def fake_command(db, manifest_path, options, env_file):
     script = "import sys; sys.stderr.write('run abc123 · version 1\\n'); print('{}')"
+    if json.loads(Path(manifest_path).read_text())["project"] == "again":  # rsi.__main__.announce
+        script = ("import sys; sys.stderr.write('run abc123 · version 1 · pending: the same manifest and options returned"
+                  " this existing run; nothing was run\\n'); print('{}')")
     if json.loads(Path(manifest_path).read_text())["project"] == "fails":
         script = "import sys; sys.stderr.write('ValueError: no credentials\\n'); sys.exit(2)"
     return [sys.executable, "-c", script]
@@ -190,6 +204,8 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         examples = json.loads(self.call("/api/examples")[1])
         self.assertIn("trim.json", examples["examples"])
         self.assertNotIn("joint-search-tariffs.json", examples["examples"])  # only project manifests are offered
+        self.assertNotIn("meta-flight.json", examples["examples"])  # a run-v2 benchmark task, not a project to optimize
+        self.assertIn("v2-voucher.json", examples["examples"])  # a plain project that `run` takes as it is
         for field in ('id="project"', 'id="guide"', 'id="metric"', 'id="steps"', 'id="cases"', 'id="no-pipeline"'):
             self.assertIn(field, page)
         self.assertNotIn('id="manifest"', page)  # the single JSON box was replaced by separate inputs
@@ -252,12 +268,15 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         job = self.wait(json.loads(body)["job_id"])
         self.assertEqual((job["state"], job["run_id"], job["project"], job["options"]["rounds"]),
                          ("done", "abc123", "trim-example", 1))
+        self.assertFalse(job["existing"])
+        job = self.wait(json.loads(self.call("/api/run", {"manifest": {**trim_manifest(), "project": "again"}}, token=self.token)[1])["job_id"])
+        self.assertEqual((job["state"], job["run_id"], job["existing"]), ("done", "abc123", True))
         failing = {**trim_manifest(), "project": "fails"}
         job = self.wait(json.loads(self.call("/api/run", {"manifest": failing}, token=self.token)[1])["job_id"])
         self.assertEqual((job["state"], job["returncode"]), ("failed", 2))
         self.assertIn("no credentials", job["error"])
         saved = list(Path(self.directory.name, "dashboard-jobs").glob("*/manifest.json"))
-        self.assertEqual(len(saved), 2)
+        self.assertEqual(len(saved), 3)
 
     def wait(self, job_id):
         for _ in range(100):
@@ -278,6 +297,19 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         report = json.loads(self.call(f"/api/run/{self.run_id}")[1])
         self.assertEqual((report["run"]["status"], report["release"]["can_decide"],
                           [row["decision"] for row in report["release"]["decisions"]]), ("approved", False, ["hold", "approve"]))
+
+    def test_a_body_or_options_that_are_not_an_object_are_refused_with_a_reason(self):
+        for path in ("/api/run", "/api/cases/parse", "/api/pipeline/import", f"/api/run/{self.run_id}/decide"):
+            for body in ([], "text", 1):
+                with self.subTest(path=path, body=body):
+                    status, text, _ = self.call(path, body, token=self.token)
+                    self.assertEqual((status, json.loads(text)["error"]), (400, "요청 본문은 JSON 객체여야 합니다."))
+        for options, error in (([1], "options는 JSON 객체여야 합니다."), (None, "options는 JSON 객체여야 합니다."),
+                               ({"bogus": 1, "phases": 2, "meta_task": "x"}, "대시보드 실행에 없는 옵션입니다: bogus, meta_task, phases")):
+            with self.subTest(options=options):
+                status, text, _ = self.call("/api/run", {"manifest": trim_manifest(), "options": options}, token=self.token)
+                self.assertEqual((status, json.loads(text)["error"]), (400, error))
+        self.assertFalse(Path(self.directory.name, "dashboard-jobs").exists())
 
     def test_case_templates_download_and_an_upload_is_parsed(self):
         for name, build in (("rsi-cases.csv", template_csv), ("rsi-cases.xlsx", template_xlsx)):

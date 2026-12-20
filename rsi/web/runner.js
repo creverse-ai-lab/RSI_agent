@@ -312,18 +312,20 @@
     const phase = status.phase ? (PHASES[status.phase] || status.phase) : "시작하는 중";
     const used = status.requests === undefined ? "" : ` · 요청 ${status.requests}/${limit}회`;
     const rounds = status.rounds ? ` · ${status.rounds}회차 완료` : "";
-    job.text.textContent = `${status.project} · ${phase}${rounds}${used} · ${Math.round(status.elapsed_seconds)}초 경과`;
+    job.text.textContent = status.existing ? `${status.project} · 같은 입력과 옵션의 기존 실행을 열었습니다. 새로 실행하지 않았습니다.`
+      : `${status.project} · ${phase}${rounds}${used} · ${Math.round(status.elapsed_seconds)}초 경과`;
     const position = status.state === "done" ? 1 : Math.max(0.03, (ORDER.indexOf(status.phase) + 1) / ORDER.length);
     job.bar.style.width = Math.round(position * 100) + "%";
     job.error.textContent = status.state === "failed" ? (status.error || "실행이 실패했습니다.") : "";
+    const result = "/run/" + status.run_id + (status.existing ? "?existing=1" : "");
     if (status.run_id && status.state !== "running") {
-      job.link.href = "/run/" + status.run_id;
+      job.link.href = result;
       job.link.classList.remove("hidden");
     }
     if (status.state === "running") return setTimeout(() => poll(id, limit).catch(showError), 2000);
     start.disabled = false;
     loadRuns(status.project);
-    if (status.state === "done" && status.run_id) location.href = "/run/" + status.run_id;
+    if (status.state === "done" && status.run_id) location.href = result;
   }
   function showError(problem) {
     error.textContent = problem.message;

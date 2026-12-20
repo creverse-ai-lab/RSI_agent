@@ -202,7 +202,7 @@
       el("div", {class: "scroll"}, el("table", {}, el("thead", {}, el("tr", {}, el("th", {class: "num", text: "회차"}), el("th", {text: "사례"}),
         el("th", {text: "수정 대상"}), el("th", {text: "단계"}), el("th", {text: "진단 판정"}), el("th", {text: "수정 여부"}),
         el("th", {text: "반영 여부"}), el("th", {text: "사유"}))), el("tbody", {}, rows.map((row) => el("tr", {},
-          el("td", {class: "num", text: row.round}), el("td", {class: "keep", text: row.case_id}),
+          el("td", {class: "num", text: row.round + (row.phase ? ` (Phase ${row.phase})` : "")}), el("td", {class: "keep", text: row.case_id}),
           el("td", {class: "wide"}, el("div", {text: row.claim || row.id}),
             row.action ? el("details", {}, el("summary", {text: "수정 계획"}), el("pre", {text: row.action})) : null),
           el("td", {class: "keep", text: row.step || "–"}),
@@ -226,7 +226,7 @@
         el("div", {}, el("strong", {text: row.source}), " · ", verdict[row.verdict] || row.verdict,
           row.mean_gain === null ? "" : ` · 평균 ${row.mean_gain >= 0 ? "+" : ""}${fmt(row.mean_gain, 3)}`),
         steps(row.steps)));
-      parts.push(arrow(), node(`${round.round}회차 · ${round.outcome}`,
+      parts.push(arrow(), node(`${round.round}회차${round.phase ? ` (Phase ${round.phase})` : ""} · ${round.outcome}`,
         [round.candidates.length ? `후보 ${round.candidates.length}개 비교` : "후보 없음"], candidates, round.changed));
     }
     const check = {complete: "완료", rubric_unresolved: "채점 기준 미확정", evidence_unavailable: "판정 증거 부족",
@@ -258,6 +258,28 @@
       withTable(responsive((width) => bars(cost.by_role, width)), roleTable), el("h3", {class: "gap", text: "구간별 사용량"}), phaseTable);
   }
 
+  // Layer 2: why each phase stopped and what became of each proposed change of RSI's own code.
+  function layer2(report) {
+    const data = report.v2;
+    if (!data) return null;
+    const stop = {round_limit: "회차 상한", budget: "요청 한도", goal_reached: "목표 달성", no_improvement: "개선 없음",
+      held: "판정 보류", nothing_to_change: "고칠 것 없음"};
+    const status = {adopted: "채택", rejected: "기각", held: "보류", skipped: "건너뜀", rolled_back: "되돌림"};
+    const versions = (map) => Object.entries(map || {}).map(([name, version]) => `${name} v${version}`).join(", ") || "–";
+    const head = (...names) => el("thead", {}, el("tr", {}, names.map((name) => el("th", {text: name}))));
+    const phases = el("div", {class: "scroll"}, el("table", {}, head("Phase", "회차", "멈춘 사유", "개발 평균 점수", "적용 정책"),
+      el("tbody", {}, data.phases.map((row) => el("tr", {}, el("td", {class: "num", text: row.phase}),
+        el("td", {class: "num", text: fmt(row.rounds)}), el("td", {text: stop[row.stop] || row.stop || "–"}),
+        el("td", {class: "num", text: fmt(row.dev_mean_score, 3)}), el("td", {class: "keep", text: versions(row.policy_versions)}))))));
+    const changes = data.changes.length ? el("div", {class: "scroll"}, el("table", {}, head("Phase", "모듈", "상태", "결과", "사유"),
+      el("tbody", {}, data.changes.map((row) => el("tr", {}, el("td", {class: "num", text: row.phase}),
+        el("td", {class: "keep", text: (row.module || "–") + (row.to_version === null || row.to_version === undefined ? "" : ` v${row.from_version} → v${row.to_version}`)}),
+        el("td", {class: "keep", text: status[row.status] || row.status || "–"}), el("td", {class: "keep", text: row.outcome || "–"}),
+        el("td", {class: "wide"}, el("span", {class: "reason", text: row.reason || "–"}))))))) :
+      el("p", {class: "muted", text: "제안된 정책 변경이 없습니다."});
+    return card("RSI 코드 수정 (Layer 2)", `현재 정책: ${versions(data.versions)}`, phases, el("h3", {class: "gap", text: "정책 변경"}), changes);
+  }
+
   async function load() {
     const report = await api("/api/run/" + runId);
     document.title = `${report.run.project} v${report.run.version} · RSI 결과`;
@@ -272,6 +294,9 @@
     if (report.release.attention) {
       notices.push(el("div", {class: "notice"}, el("strong", {text: "사람의 확인 요청 "}), report.release.attention.reason));
     }
+    if (new URLSearchParams(location.search).has("existing")) {
+      notices.push(el("div", {class: "notice", text: "같은 입력과 옵션으로 이미 만든 실행이라 새로 실행하지 않고 이 실행을 열었습니다."}));
+    }
     if (report.run.status === "running") {
       notices.push(el("div", {class: "notice", text: `아직 실행 중입니다 (${PHASES[report.run.phase] || report.run.phase || "시작"}). 끝난 구간까지만 표시합니다.`}));
     }
@@ -281,7 +306,7 @@
         el("span", {}, el("span", {class: "key swatch-after"}), "최종")),
       withTable(responsive((width) => dumbbell(report.cases, width)), caseTable(report.cases))) : null;
     content.replaceChildren(...[tiles(report), report.comparison.length ? comparison(report) : null, scoreCard, examples(report),
-      pipeline(report), targets(report), flow(report), costCard(report)].filter(Boolean));
+      pipeline(report), targets(report), flow(report), layer2(report), costCard(report)].filter(Boolean));
   }
 
   document.getElementById("decide").addEventListener("click", async (event) => {

@@ -39,7 +39,7 @@ from .role_search import role_case_identities, role_case_objects, validate_role_
 from .sandbox import CodeStepError, check_source
 from .session import run_to_review
 from .store import Store
-from .trial import final_evaluation_cost
+from .trial import final_evaluation_cost, traced_runs
 from .v2_cost import _actual_usage, _meta_usage, _spent, cost_saving
 from .workflow import (DEFAULT_PATIENCE, DEFAULT_POLICY, QUALITY_SIGNALS, baseline_pipeline, build_graph, comparison, digest,
                        evaluate, metrics, pair_checks, policy_choice, round_reserve, validate_manifest)
@@ -144,12 +144,32 @@ def overlaps(one, other):
             or bool(set(other["source_ids"]) & set(one.get("case_ids", []))))
 
 
+def calibration(project):
+    """Digests of what the role calibration of a task sends and no case of it holds as input, source_id or ID."""
+    raw, cases = project.get("rsi_model_search"), fingerprint({**project, "rsi_model_search": None}, True)
+    return ({digest(value) for _, value in role_case_identities(raw)} | {digest(value) for value in role_case_objects(raw)}
+            ) - {key for field in ("inputs", "source_ids", "case_ids") for key in cases[field]}
+
+
+def uncalibrated(known):
+    """`known` as runs recorded it before their target carried its calibration; inherited ones are kept as received."""
+    return {**known, "target": {key: value for key, value in known["target"].items() if key != "calibration"}}
+
+
 def legacy_provenance(known):
     """`known` as runs recorded it before their own fingerprints kept case IDs; inherited ones are kept as received."""
     def old(task):
         return {key: value for key, value in task.items() if key != "case_ids"}
+    known = uncalibrated(known)
     return {**known, "target": old(known["target"]), "meta": [old(task) for task in known["meta"]],
             **({"role_validation": old(known["role_validation"])} if "role_validation" in known else {})}
+
+
+def as_recorded(started, known):
+    """`known` in the form a run recorded its provenance in (`started`)."""
+    if "case_ids" not in started["target"]:
+        return legacy_provenance(known)
+    return known if "calibration" in started["target"] else uncalibrated(known)
 
 
 def shown(pipeline, project):
@@ -177,7 +197,10 @@ def provenance(manifest, tasks, memory=None):
         found = sorted(shown(project.get("pipeline"), project))
         return {**fingerprint(project, True), **({"sent": found} if found else {})}
 
-    own = {"target": fingerprint(manifest, True), "meta": [identity(task) for task in tasks], "inherited": []}
+    # The target's calibration goes on with it, so that a run that inherits this one can still tell it from a case.
+    found = sorted(calibration(manifest))
+    own = {"target": {**fingerprint(manifest, True), **({"calibration": found} if found else {})},
+           "meta": [identity(task) for task in tasks], "inherited": []}
     manifest = resolve_layers(manifest)
     if layer_enabled(manifest, "optimas"):
         own["role_validation"] = {**identity(manifest["optimization_layers"]["optimas"]["validation_project"]),
@@ -224,11 +247,6 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0, patience=DEFAUL
             raise ValueError("Benchmark tasks cannot run a model search of their own")
         if "spec_from" in task:
             raise ValueError("Benchmark tasks must derive their own evaluation criteria")
-        if "meta_modules" in task:
-            modules = task["meta_modules"]
-            if (not isinstance(modules, list) or not modules or not all(isinstance(name, str) for name in modules)
-                    or len(set(modules)) != len(modules) or not set(modules) <= MODULES.keys()):
-                raise ValueError(f"meta_modules must list distinct modules among: {', '.join(MODULES)}")
         identity = fingerprint(task, True)
         if any(overlaps(identity, fingerprint(other, True)) or _shares_data(task, other) for other in known):
             raise ValueError("Benchmark tasks must be independent of the optimized task, its role validation and each other")
@@ -1219,8 +1237,9 @@ async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROU
     if "v2" not in cp:
         # Later runs may learn from this one only if they can tell that their tasks are different.
         # A run the command line started before fingerprints kept case IDs recorded their absence in its configuration.
-        legacy = legacy_provenance(known)
-        state["provenance"] = legacy if stored["config"].get("v2", {}).get("provenance") == digest(legacy) else known
+        # A run started before its target carried its calibration recorded that in its configuration.
+        state["provenance"] = next((form for form in (legacy_provenance(known), uncalibrated(known))
+                                    if stored["config"].get("v2", {}).get("provenance") == digest(form)), known)
         state["settings"] = settings
         state["tasks"] = digest(list(tasks))
         if memory:
@@ -1233,7 +1252,7 @@ async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROU
     if any(value != digest(list(tasks)) for value in recorded):
         raise ValueError("A run must continue with the tasks and policy memory it was started with")
     started = state.get("provenance", known)
-    if (started != (known if "case_ids" in started["target"] else legacy_provenance(known))
+    if (started != as_recorded(started, known)
             or state.get("policy_memory", {}).get("sources") != (memory or {}).get("sources")):
         raise ValueError("A run must continue with the tasks and policy memory it was started with")
     if "v2" not in cp and stored["status"] == "running":
@@ -1281,7 +1300,7 @@ async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROU
                                         "stop": stop, "rounds": len(cp["rounds"]), "remaining_requests": call.remaining,
                                         "dev_mean_score": metrics(cp["runs"])["mean_score"]})
                 _roll_back(state, cp["rounds"])
-                reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"], cp["runs"].values())
+                reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"], traced_runs(cp))
                 if stop in CONTINUE and call.remaining <= reserve:
                     state["phases"][-1]["stop"] = stop = "budget"
                 state["stage"] = "layer2" if len(state["phases"]) < phases and stop in CONTINUE else "final"
@@ -1299,7 +1318,7 @@ async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROU
 
                     state["stage"] = "testing_policy"
                     save()
-                    reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"], cp["runs"].values())
+                    reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"], traced_runs(cp))
                     change = await layer2(call, state["policies"], state["phases"][-1], cp["rounds"], tasks, bench_call,
                                           rounds, patience, reserve, changes=state["changes"], cost_repeats=cost_repeats,
                                           save=save, memory=memory, check_memory=check_memory,

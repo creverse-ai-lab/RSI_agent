@@ -112,6 +112,35 @@ class IdFaultTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cp.get("phase"), "baseline")
 
 
+def padded_case_ids(role, payload, reply):
+    if role in ("PLAN_REVIEW", "R8"):
+        for row in reply["items"]:
+            row["id"] = f" {row['id']} "
+    if role == "R6" and "mode" not in payload and reply.get("ids"):
+        reply["ids"] = [f" {key} " for key in reply["ids"]]
+
+
+def ids_repeated_after_trimming(fault):
+    def repeat(role, payload, reply):
+        if fault == role == "R6" and "mode" not in payload and reply.get("ids"):
+            reply["ids"] = [*reply["ids"], f" {reply['ids'][0]} "]
+        if fault == role != "R6":
+            reply["items"].append({**reply["items"][0], "id": f" {reply['items'][0]['id']} "})
+    return repeat
+
+
+class PaddedCaseIdTest(unittest.IsolatedAsyncioTestCase):
+    async def test_padded_review_route_and_audit_ids_repair_like_clean_ones(self):
+        _, cp, error = await run(padded_case_ids, 99)
+        self.assertIsNone(error)
+        self.assertEqual((cp["phase"], cp["pipeline"] != cp["initial"]), ("review", True))
+
+    async def test_ids_that_repeat_after_trimming_stay_an_error(self):
+        for role in ("PLAN_REVIEW", "R6", "R8"):
+            _, cp, error = await run(ids_repeated_after_trimming(role), 99)
+            self.assertEqual((error, cp["pipeline"]), (None, cp["initial"]), role)
+
+
 def padded_assessment_fields(role, payload, reply):
     if role == "R9" and reply.get("assessments"):
         for row in reply["assessments"]:

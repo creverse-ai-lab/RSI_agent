@@ -20,7 +20,7 @@ from rsi.store import Store
 from contextvars import ContextVar
 
 from rsi.v2 import MODULES, _benchmark, _inherited, _interrupted, _paired_decisions, _unverified, layer2, run_v2, validate_v2
-from rsi.workflow import digest
+from rsi.workflow import digest, validate_manifest
 from tests.test_v2 import BENCH as SELECT_BENCH, SMALLEST, USER as SELECT_USER, World, task as select_task
 from tests.test_v2_modules import (BENCH, JOINT, LATEST, ORDER_BENCH, ORDER_USER, ROOT, USER, Marks, Orders, Phases,
                                    project, propose, run)
@@ -72,6 +72,8 @@ class MatchedComparisonTest(unittest.IsolatedAsyncioTestCase):
         for bad in ([], ["evaluator"], ["planning", "planning"], "planning", [["planning"]], None, {"planning": 1}):
             with self.subTest(bad), self.assertRaisesRegex(ValueError, "meta_modules"):
                 validate_v2(USER, [{**BENCH, "meta_modules": bad}], 2, 1)
+            with self.subTest(target=bad), self.assertRaisesRegex(ValueError, "meta_modules"):
+                validate_manifest({**USER, "meta_modules": bad})
 
     async def test_each_example_puts_one_decision_before_both_versions(self):
         for module, source in CHANGED.items():

@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from rsi.__main__ import run as run_project
 from rsi.model import AzureModel, PROMPT_DIR, ROLES
 from rsi.store import Store
-from rsi.usage import list_cost, meter, price_rates, token_counts, usage_scope
+from rsi.usage import cost_bounds, list_cost, meter, price_rates, token_counts, usage_scope
 from .test_workflow import RoleFixture
 
 
@@ -70,6 +70,49 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(total["cache_write_tokens"], 110)
             self.assertEqual(total["output_tokens"], 21)
             self.assertIsNone(total["estimated_cost_usd"])
+
+    async def test_the_measured_requests_keep_their_cost_when_others_were_not_measured(self):
+        with Store(self.path) as store:
+            run = store.begin("project", {}, self.cfg)
+            for role, counts in [*[("R6", (1000, 0, 0, 100))] * 128, ("R6", None), ("R8", None), ("R8", (1000, 0, 0, 100))]:
+                ticket = store.reserve_attempt(run["id"], role, 200)
+                if counts:  # A timeout or a 5xx without usage records nothing.
+                    store.record_usage(run["id"], ticket, *counts)
+            store.save(run["id"], {"phase": "finalize", "rounds": []})
+            report = store.usage_report(store.get(run["id"]))
+        each = (1000 * 10 + 100 * 50) / 1e6
+        total, r8 = report["total"], report["total"]["by_role"]["R8"]
+        self.assertEqual((total["attempts"], total["attempts_without_usage"]), (131, 2))
+        self.assertIsNone(total["estimated_cost_usd"])
+        self.assertAlmostEqual(total["measured_cost_usd"], 129 * each)
+        self.assertAlmostEqual(total["measured_cost_range_usd"]["max"], 129 * each)
+        self.assertEqual((r8["attempts_without_usage"], r8["estimated_cost_usd"]), (1, None))
+        self.assertAlmostEqual(r8["measured_cost_usd"], each)
+        self.assertAlmostEqual(report["setup"]["measured_cost_usd"], 129 * each)
+
+    async def test_a_model_without_a_tariff_stays_unpriced_in_the_measured_cost(self):
+        answer = {"model": "other-model", "status": "completed", "output": [{"type": "message", "content": [
+                      {"type": "output_text", "text": "{}"}]}], "usage": {"input_tokens": 1000, "output_tokens": 10}}
+        tariffs = {"gpt-6-astra": {"rates": self.rates}}
+        with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.invalid", "AZURE_OPENAI_API_KEY": "test"}):
+            model = AzureModel(model="other-model", max_calls=3, model_tariffs=tariffs)
+        with patch("rsi.model._post", side_effect=[answer, RuntimeError("lost")]):
+            await model("R6", {})
+            with self.assertRaises(RuntimeError):
+                await model("R6", {})
+        self.assertEqual(model.stats["attempts_without_usage"], 1)
+        self.assertIsNone(model.stats["estimated_cost_range_usd"])
+        self.assertIsNone(model.stats["measured_cost_range_usd"])
+        with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.invalid", "AZURE_OPENAI_API_KEY": "test"}):
+            model = AzureModel(model="gpt-6-astra", max_calls=3, model_tariffs=tariffs)
+        with patch("rsi.model._post", side_effect=[{**answer, "model": "gpt-6-astra"}, RuntimeError("lost")]):
+            await model("R6", {})
+            with self.assertRaises(RuntimeError):
+                await model("R6", {})
+        self.assertIsNone(model.stats["estimated_cost_range_usd"])
+        self.assertAlmostEqual(model.stats["measured_cost_range_usd"]["min"], (1000 * 10 + 10 * 50) / 1e6)
+        self.assertEqual(meter()["attempts_without_usage"], 1)
+        self.assertIsNone(cost_bounds([meter(1000, 0, 0, 10)], None, measured=True))
 
     async def test_rate_limited_attempts_count_as_measured_without_tokens(self):
         def limited():

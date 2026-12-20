@@ -1,10 +1,15 @@
 """What the candidate stages (redesign, examples, step search) share: when one may run, what a trial
 costs in requests, and how a trial pipeline is measured against the round's baseline."""
+from contextvars import ContextVar
+
 from .frozen_pool import grading_requests
+from .history import iter_rounds
 from .joint_search import llm_steps
 from .model import BudgetExceeded, request_reserve
 from .pipeline import fanouts, llm_calls, seen_fanout
 
+# A one-element list the workflow sets around one case's subgraph: the requests that case sent.
+case_requests = ContextVar("case_requests", default=None)
 LOCKED = {"status": "skipped", "reason": "A held rubric or frozen diagnostic fixes the pipeline under study."}
 
 
@@ -59,6 +64,38 @@ def final_evaluation_cost(manifest, spec, initial, working, runs=(), *, compared
     return total + grading_requests(spec, manifest.get("frozen_controls", []))
 
 
+def traced_runs(cp):
+    """Every run of a checkpoint whose trace can show how long a list was: the development runs, the candidates and
+    probes of this and earlier rounds, and the design runs."""
+    yield from cp.get("runs", {}).values()
+    yield from cp.get("initial_dev", {}).values()
+    rounds = list(iter_rounds(cp))
+    for arms in [cp.get("candidates") or {}, *(rd.get("candidates") or {} for rd in rounds)]:
+        for arm in arms.values():
+            yield from arm.get("runs", {}).values()
+    for row in [*cp.get("cases", []), *(row for rd in rounds for row in rd.get("cases", []))]:
+        if isinstance(row.get("probe"), dict):
+            yield row["probe"]
+    yield from ((cp.get("design_runs") or {}).get("runs") or {}).values()
+
+
+def fanout_shortfalls(manifest, plan, runs, seen):
+    """Release reasons for the `each` lists of final cases that were longer than the final-evaluation reserve counted.
+    A list a model writes is known only once it ran."""
+    reasons = []
+    for case in manifest["final"]:
+        run = runs.get(case["id"], {})
+        counted = fanouts(plan, case["input"], seen)
+        needed = {row["id"]: row["calls"] for row in run.get("trace", [])
+                  if row.get("op") == "llm" and "each" in row and "calls" in row}
+        if "fanout" in run:
+            needed[run["fanout"]["step"]] = run["fanout"]["needed"]
+        reasons.extend(f"final/{case['id']}: each 단계 {step}의 목록이 최종 평가 예약보다 길었습니다"
+                       f"(예약 {counted[step]}건, 필요 {count}건)."
+                       for step, count in needed.items() if step in counted and count > counted[step])
+    return reasons
+
+
 def left(call, default=None, *, reserve=0):
     """Requests available after honoring the larger of the stage and prospective finalist reserves."""
     if isinstance(call, ReservedCalls):
@@ -87,6 +124,8 @@ class ReservedCalls:
     def _check(self):
         if self.remaining <= 0:
             raise BudgetExceeded("No requests remain for exploration after reserving final evaluation")
+        if (count := case_requests.get()) is not None:
+            count[0] += 1
 
     async def __call__(self, role, payload):
         self._check()

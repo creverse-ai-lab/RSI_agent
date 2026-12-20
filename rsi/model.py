@@ -299,8 +299,10 @@ class AzureModel:
     @property
     def stats(self):
         unmeasured = sum(self._attempts.values()) - self._attempts_with_usage
-        # Present only with tariffs; None when a request was not measured or its price is unknown.
-        cost = {"estimated_cost_range_usd": None if unmeasured else cost_bounds(self._priced, {})} if self.model_tariffs else {}
+        # Present only with tariffs; None when a request was not measured or its price is unknown. The measured cost
+        # leaves the unmeasured requests out.
+        cost = {"estimated_cost_range_usd": None if unmeasured else cost_bounds(self._priced, {}),
+                "measured_cost_range_usd": cost_bounds(self._priced, {}, measured=True)} if self.model_tariffs else {}
         return {"attempts": sum(self._attempts.values()), "by_role": dict(self._attempts),
                 "input_tokens": self._input_tokens, "output_tokens": self._output_tokens,
                 "cached_input_tokens": self._cached_input_tokens, "cache_write_tokens": self._cache_write_tokens,

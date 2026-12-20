@@ -92,7 +92,7 @@ class RoleCaseTest(unittest.TestCase):
                                                 {"input": {"text": FINAL["text"], "extra": 1}}, {"input": FINAL["text"]}))
 
     def test_an_empty_object_or_array_in_a_payload_is_no_copy_of_an_empty_input(self):
-        from rsi.policy_memory import _calibration
+        from rsi.v2 import calibration as _calibration
         for empty in ([], {}):
             source = {**trim(), "final": [{"id": "held-out", "input": empty, "expected": 0}]}
             payload = {"mode": "plan", "prior_repairs": [], "experiment": {}, "items": [{"id": "i1"}]}

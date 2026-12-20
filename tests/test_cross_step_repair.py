@@ -2,7 +2,8 @@
 import unittest
 from unittest.mock import AsyncMock
 
-from rsi.cases import repair_record, route_case
+from rsi.cases import repair_record
+from .stages import route_case
 from rsi.pipeline import execute
 
 

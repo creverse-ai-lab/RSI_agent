@@ -3,7 +3,8 @@ import unittest
 from .test_workflow import planning_reply
 from unittest.mock import AsyncMock, patch
 
-from rsi.cases import explore, route_case
+from rsi.cases import explore
+from .stages import route_case
 from rsi.pipeline import OPS
 
 

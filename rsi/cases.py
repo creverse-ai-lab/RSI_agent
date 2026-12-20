@@ -390,12 +390,11 @@ async def verify_item(call, spec, case, base, baseline_run, item, visible_litera
     item["status"] = "deferred"
 
 
-async def upstream_feedback(call, base, baseline_run, items, remaining):
-    """Get one independent diagnostic response for observed upstream components."""
+def upstream_rows(base, baseline_run):
+    """Trace rows of the observed ancestors of the final observed stage: only they can explain its value."""
     trace = execution_evidence(baseline_run)["trace"]
-    if len(trace) < 2 or not items:
-        return []
-    # Only observed ancestors of the final observed stage can explain its value.
+    if len(trace) < 2:
+        return {}
     steps = {step["id"]: step for step in base["steps"]}
     upstream = set()
     sources = list(steps[trace[-1]["id"]]["sources"])
@@ -404,9 +403,16 @@ async def upstream_feedback(call, base, baseline_run, items, remaining):
         if source in steps and source not in upstream:
             upstream.add(source)
             sources.extend(steps[source]["sources"])
-    eligible = {row["id"]: row for row in trace[:-1] if row["id"] in upstream}
+    return {row["id"]: row for row in trace[:-1] if row["id"] in upstream}
+
+
+async def upstream_feedback(call, base, baseline_run, items, remaining):
+    """Get one independent diagnostic response for observed upstream components."""
+    eligible = upstream_rows(base, baseline_run) if items else {}
     if not eligible:
         return []
+    trace = execution_evidence(baseline_run)["trace"]
+    steps = {step["id"]: step for step in base["steps"]}
     if getattr(call, "remaining", remaining) <= 1:
         raise BudgetExceeded("Upstream diagnosis skipped to reserve the request for R6")
     symptoms = {item["id"]: item for item in items}
@@ -523,7 +529,7 @@ def read_audit(response, items):
         raise ValueError("R8 did not return one disposition for each checklist item")
     keyed = {}
     for row in rows:
-        key = required_text(row, "id")
+        key = required_text(row, "id").strip()
         if key in keyed or required_text(row, "status") not in {"reflected", "deferred", "regressed"}:
             raise ValueError("Invalid R8 item ID or status")
         keyed[key] = {"status": row["status"], "reason": required_text(row, "reason")}
@@ -1189,7 +1195,7 @@ async def plan_confirmed_items(call, spec, case, base, run, items):
         rows = response.get("items") if isinstance(response, dict) else None
         if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
             raise ValueError("Expected one scope review per submitted plan")
-        reviewed = {required_text(row, "id"): row for row in rows}
+        reviewed = {required_text(row, "id").strip(): row for row in rows}
         if len(rows) != len(reviewed) or set(reviewed) != {p["id"] for p in proposals}:
             raise ValueError("Scope review IDs do not match the proposed plans")
         for key, row in reviewed.items():
@@ -1294,6 +1300,8 @@ async def stage_route(call, spec, case, base, baseline_run, run_pipeline, routin
     items = result["items"]
     aligned = set(aligned)
     decision = await call("R6", {**routing, "baseline_trace": execution_evidence(baseline_run)["trace"]})
+    if isinstance(decision, dict) and isinstance(decision.get("ids"), list):
+        decision = {**decision, "ids": [i.strip() if isinstance(i, str) else i for i in decision["ids"]]}
     if decision.get("route") == "change":
         selected = selected_items(decision, items)
         ids = [i["id"] for i in selected if i["id"] in aligned and i["feasibility"]["status"] == "possible"]
@@ -1474,16 +1482,6 @@ async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, histo
                            item_routes=plans, verify_step=verify_step if guards else None,
                            **({"experience": experience} if experience else {}),
                            **({"regression_checks": regression_checks} if regression_checks else {}))
-
-
-async def route_case(call, spec, case, base, baseline_run, history, run_pipeline, routing, result, actionable,
-                     experience=()):
-    """Plan, route and repair in sequence. The case graph runs the same three stages as separate nodes."""
-    aligned = await stage_plan(call, spec, case, base, baseline_run, result)
-    plans, guards = await stage_route(call, spec, case, base, baseline_run, run_pipeline, routing, result,
-                                      actionable, aligned)
-    if plans:
-        await stage_repair(call, spec, case, base, baseline_run, run_pipeline, history, result, plans, guards, experience)
 
 
 async def prepare_route(call, spec, case, base, baseline_run, run_pipeline, route, result, actionable):

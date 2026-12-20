@@ -220,6 +220,12 @@ class CommandTest(unittest.TestCase):
         self.assertEqual(self.stderr.splitlines()[0], "RSI warning: weights are used by run-v2 only; run ignores them")
         self.command("run", self.file({**USER, "project": "plain"}), "--rounds", 1, "--model", "stub")
         self.assertNotIn("RSI warning", self.stderr)
+        # A target tagged like a benchmark task: the tag is checked, then reported as unused.
+        tagged = self.file({**USER, "project": "tagged", "meta_modules": ["planning"]})
+        for command in ("run", "run-v2"):
+            self.command(command, tagged, "--rounds", 1, "--model", "stub")
+            self.assertEqual(self.stderr.splitlines()[0],
+                             "RSI warning: meta_modules applies only to --meta-task files; the optimized manifest ignores it")
 
     def test_role_validation_follows_the_forms_of_its_own_project(self):
         forms = {"prompt_form": "preserve", "pipeline_form": "preserve"}

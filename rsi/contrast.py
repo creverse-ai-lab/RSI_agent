@@ -28,6 +28,7 @@ once it knows; until then every pattern is only a preference.
 """
 import asyncio
 import json
+import re
 
 from .model import request_reserve
 from .reliability import build_scoring_sheet, grade_output, same_output
@@ -104,18 +105,28 @@ def _quoted(value, quote):
                    for order in (True, False) for separators in (None, (",", ":"))))
 
 
+def _index(value):
+    """A rejected_index written as an integral number in a string or a float is that integer; anything else is None."""
+    if type(value) is float and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"\s*\d+\s*", value):
+        return int(value)
+    return value if type(value) is int else None
+
+
 def _ungrounded(row, pairs):
     """Why a difference cannot be used, or an empty string."""
     case = pairs.get(row.get("case_id"))
     if case is None:
         return "case_id names no design case with a rejected output"
-    index = row.get("rejected_index", 0)
-    if type(index) is not int or not 0 <= index < len(case["rejected"]):
+    index = _index(row.get("rejected_index", 0))
+    if index is None or not 0 <= index < len(case["rejected"]):
         return "rejected_index names no rejected output of that case"
     if not isinstance(row.get("property"), str) or not row["property"].strip():
         return "no property"
     sides = (("accepted_quote", case["expected"]), ("rejected_quote", case["rejected"][index]["output"]))
-    quotes = {name: row.get(name, "") for name, _ in sides}
+    # The prompt allows an empty quote, and null says the same.
+    quotes = {name: "" if row.get(name) is None else row[name] for name, _ in sides}
     if any(not isinstance(quote, str) for quote in quotes.values()) or not any(quote.strip() for quote in quotes.values()):
         return "no quotation from either output"
     for name, value in sides:
@@ -185,7 +196,7 @@ async def induce(call, design, validation=None, *, reserve=None, judge=True):
                      and row["case_id"].strip() in cases else row for row in atoms] for atoms in (found, shown))
     text = lambda row, names: {name: row[name] for name in names if isinstance(row.get(name), str) and row[name].strip()}
     differences, dropped = _atoms(found, lambda row: _ungrounded(row, pairs), lambda row: {
-        "case_id": row["case_id"], "rejected_index": row.get("rejected_index", 0), "property": row["property"].strip(),
+        "case_id": row["case_id"], "rejected_index": _index(row.get("rejected_index", 0)), "property": row["property"].strip(),
         **text(row, ("accepted_quote", "rejected_quote", "accepted_observation", "rejected_observation"))})
     # A strength the rejected output shows too is a behaviour to keep, not a reason for the rejection.
     strengths, unshown = _atoms(shown, lambda row: _unshown(row, cases), lambda row: {

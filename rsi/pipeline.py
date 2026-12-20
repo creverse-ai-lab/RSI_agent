@@ -384,6 +384,8 @@ async def execute(call, pipeline, case_input, *, reuse_prefix=()):
             try:
                 replies = await asyncio.gather(*requests)
             except BudgetExceeded as err:
+                if "each" in step and not repeats:
+                    err.fanout = {"step": step["id"], "needed": len(batches)}
                 if revision is not None:
                     entry.update(error=str(err), calls=0, elapsed_seconds=round(time.monotonic() - step_start, 6))
                     err.trace = [*trace, entry]

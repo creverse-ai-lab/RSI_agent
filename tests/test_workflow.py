@@ -258,3 +258,13 @@ class WorkflowTest(unittest.IsolatedAsyncioTestCase):
             m["design"][0][field] = m["dev"][0][field] = "collision"
             with self.assertRaises(ValueError):
                 validate_manifest(m)
+
+    def test_case_and_step_ids_must_equal_their_trimmed_form(self):
+        for key in (" ", " dev", "dev "):
+            m = deepcopy(self.manifest)
+            m["dev"][0]["id"] = key
+            with self.subTest(case=key), self.assertRaisesRegex(ValueError, "invalid or duplicate case id"):
+                validate_manifest(m)
+        m = {**deepcopy(self.manifest), "pipeline": {"steps": [{"id": "draft ", "op": "select", "sources": ["input"], "arg": "text"}]}}
+        with self.assertRaisesRegex(ValueError, "step ids must not start or end with spaces"):
+            validate_manifest(m)

@@ -155,11 +155,6 @@ def _cases(config, role):
     return builtin_cases(role)
 
 
-def trial_count(config):
-    """Upper bound on logical trials; a missing deployment can short-circuit dispatch."""
-    return config["repeats"] * len(_profiles(config)) * sum(len(_cases(config, role)) for role in config["roles"])
-
-
 def _schedule(role, cases, profiles, repeats):
     for rep in range(1, repeats + 1):
         for case_no, case in enumerate(cases):

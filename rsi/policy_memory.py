@@ -8,9 +8,7 @@ import math
 from collections import deque
 from copy import deepcopy
 
-from .role_search import role_case_identities, role_case_objects
-from .v2 import (PASSING, decisions, fingerprint, incident_pattern, legacy_provenance, overlaps, provenance, replay_v2, sent,
-                 shown)
+from .v2 import PASSING, as_recorded, calibration, decisions, incident_pattern, overlaps, provenance, replay_v2, sent, shown
 from .workflow import QUALITY_SIGNALS, digest
 
 MAX_SOURCES = 5
@@ -31,9 +29,7 @@ def _tasks(record):
     if "provenance" not in state:
         raise ValueError("it predates v2.4 and does not record which tasks it used")
     known = state["provenance"]
-    own = provenance(record["manifest"], [])
-    if "case_ids" not in known["target"]:
-        own = legacy_provenance(own)
+    own = as_recorded(known, provenance(record["manifest"], []))
     if (digest(record["manifest"]) != record["manifest_hash"] or digest(record["config"]) != record["config_hash"]
             or known["target"] != own["target"] or known["target"]["project"] != digest(record["project"])
             or known.get("role_validation") != own.get("role_validation")
@@ -136,13 +132,6 @@ def _direct(known):
     return [known["target"], *known["meta"], *([known["role_validation"]] if "role_validation" in known else [])]
 
 
-def _calibration(project):
-    """Digests of what the role calibration of a task sends and no case of it holds as input, source_id or ID."""
-    raw, cases = project.get("rsi_model_search"), fingerprint({**project, "rsi_model_search": None}, True)
-    return ({digest(value) for _, value in role_case_identities(raw)} | {digest(value) for value in role_case_objects(raw)}
-            ) - {key for field in ("inputs", "source_ids", "case_ids") for key in cases[field]}
-
-
 def _conflict(one, other, calibration=frozenset()):
     """Two runs may choose their roles on the same project, and calibrate them on the same values (`calibration`, sent
     by both and held by no case of either). Any other shared data would make them dependent.
@@ -180,12 +169,16 @@ async def load_policy_memory(store, run_ids, manifest, tasks):
                 *(shown(pipeline, record["manifest"]) for pipeline in (record["approved_pipeline"], cp.get("initial"),
                                                                         cp["pipeline"])), cp["v2"].get("shown", [])))
             used = [{**known["target"], **({"sent": theirs} if theirs else {})}, *_direct(known)[1:], *known["inherited"]]
-            # Only the two targets are read from manifests, so only there can a value be told to be calibration alone.
-            mutual = _calibration(record["manifest"]) & _calibration(manifest)
-            if (any(_conflict(task, other, mutual if task is used[0] and other is target else ()) for task in used
+            # A value both targets calibrate on and no case of either holds is no shared case. The source's target is
+            # read from its manifest; an inherited target carries its calibration since it was recorded with it.
+            # Fingerprints recorded without it count as before.
+            mutual = [(calibration(record["manifest"]) if task is used[0] else set(task.get("calibration", ())))
+                      & calibration(manifest) for task in used]
+            if (any(_conflict(task, other, shared if other is target else ()) for task, shared in zip(used, mutual)
                     for other in _direct(own))
-                    or showing & ({key for task in used[1:] for key in task["inputs"]} | set(used[0]["inputs"]) - mutual)
-                    or (inputs | set(target["inputs"]) - mutual) & {key for task in used for key in task.get("sent", [])}):
+                    or showing & {key for task, shared in zip(used, mutual) for key in set(task["inputs"]) - shared}
+                    or any((inputs | set(target["inputs"]) - shared) & set(task.get("sent", []))
+                           for task, shared in zip(used, mutual))):
                 raise ValueError("it shares a project, an input or a source_id with this task, its benchmark tasks "
                                  "or its role validation")
             memory["edits"].extend(await _edits(record, known))

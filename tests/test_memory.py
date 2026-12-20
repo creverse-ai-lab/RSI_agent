@@ -6,8 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 
 from rsi.__main__ import review
-from rsi.memory import (lessons_from_round, mechanism, memory_config, recall_checked, repair_template, reused_proposal,
-                        select_lessons)
+from rsi.memory import (_clip, _fold, _strings, held_texts, lessons_from_round, mechanism, memory_config, recall_checked,
+                        repair_template, reused_proposal, select_lessons)
 from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 from .test_redesign import DRAFT, Redesigner, code_step, proposal
@@ -195,6 +195,23 @@ class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(review(store.get(run_id))["rounds"][0]["memory_withheld"], withheld)
             self.assertNotIn("memory_withheld", cp)
 
+    async def test_the_redesign_recall_counts_what_it_withheld(self):
+        lesson = {"project": "alpha", "metric": "exact", "round": 1, "kind": "redesign", "need": None,
+                  "problem": "the designer saw alpha e..f-- once", "mechanism": [], "action": None, "rationale": None,
+                  "predicted": None, "local_outcome": "eliminated_on_unsolved_cases",
+                  "cross_case": "eliminated_on_unsolved_cases"}
+
+        class Writing(PunctuationRoles):
+            async def __call__(self, role, payload):
+                if role == "R8":
+                    # Another run stores a lesson quoting this run's held-out input after the cases recalled theirs.
+                    store.remember(other, 1, "alpha", [lesson])
+                return await super().__call__(role, payload)
+        with tempfile.TemporaryDirectory() as directory, Store(Path(directory, "db")) as store:
+            other = store.begin("alpha", manifest("alpha"), {"other": True})["id"]
+            _, cp = await self.run_in(store, Writing(), manifest("alpha", memory=True))
+            self.assertEqual(cp["rounds"][0]["memory_withheld"], 1)
+
     def test_held_out_values_are_matched_in_lesson_text(self):
         class Lessons:
             def __init__(self, rows):
@@ -214,6 +231,54 @@ class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kept, [rows[0], rows[3], rows[6]])
         self.assertEqual(withheld, 4)
         self.assertEqual(recall_checked(Lessons(rows), "r", {**data, "memory": False}), ([], 0))
+
+
+    def test_a_lesson_sharing_a_long_piece_of_a_held_out_string_is_withheld(self):
+        class Lessons:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def recall(self, run_id, limit, project=None):
+                return self.rows
+        message = "Please move the delivery of order G-7040 (standing desk, oak) to the office at 21 Teheran-ro. " * 4
+        data = {"project": "p", "memory": True, "dev": [{"id": "d", "input": "x"}],
+                "final": [{"id": "f", "input": {"message": message, "priority": "standard shipping"}}]}
+        rows = [{"problem": _clip("The output for " + message)},
+                {"problem": "R6 kept 'DELIVERY of order G-7040  (standing' unchanged"},
+                {"problem": "saw 'f order G-7040 (sta' only"},
+                {"action": 'set {"message": "Other text", "priority": "express"}'},
+                {"rationale": "the standard shipping rule held"}]
+        kept, withheld = recall_checked(Lessons(rows), "r", data)
+        # Twenty shared characters after folding case and spaces quote the case, also when the 300-character clip cut
+        # the quote; nineteen do not, a string shorter than twenty is matched whole as before, and the JSON keys and
+        # punctuation every case of the task shares are no quotation.
+        self.assertEqual((kept, withheld), ([rows[2], rows[3]], 3))
+
+    def test_ordinary_lessons_about_the_other_cases_of_an_example_pass(self):
+        class Lessons:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def recall(self, run_id, limit, project=None):
+                return self.rows
+        templates = ("The output for {} keeps text the guide says to remove.",
+                     'R8 confirmed the step now returns "{}" without the trailing marker.')
+        root = Path(__file__).resolve().parents[1] / "examples"
+        for name in ("trim.json", "v2-voucher.json", "contrast-validation.json", "joint-search.json"):
+            data = {**json.loads((root / name).read_text()), "memory": True}
+            visible = [text for case in [*data["dev"], *data.get("design", [])]
+                       for value in (case["input"], case.get("expected")) if value is not None
+                       for text in ([value] if isinstance(value, str)
+                                    else [*_strings(value), json.dumps(value, ensure_ascii=False)])]
+            rows = [{"problem": template.format(text)} for text in visible for template in templates]
+            whole, _ = held_texts(data)
+            matched_whole = sum(any(text in _fold(row["problem"]) for text in whole) for row in rows)
+            with self.subTest(example=name):
+                # A lesson quoting a development or design case shares no twenty characters with a held-out string:
+                # only the short held-out values matched whole, as before, withhold any of them.
+                kept, withheld = recall_checked(Lessons(rows), "r", data)
+                self.assertEqual(withheld, matched_whole)
+                self.assertLess(withheld, len(rows))
 
 
 class LessonTest(unittest.TestCase):

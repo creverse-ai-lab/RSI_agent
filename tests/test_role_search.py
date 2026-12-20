@@ -10,9 +10,14 @@ from unittest import mock
 
 from rsi.__main__ import main
 from rsi.model import BudgetExceeded
-from rsi.role_search import (check_held_out_role_cases, minimum_trials, role_case_identities, search_roles,
-                             trial_count, validate_role_search)
+from rsi.role_search import (_cases, _profiles, check_held_out_role_cases, minimum_trials, role_case_identities,
+                             search_roles, validate_role_search)
 from tests.test_v2 import BENCH, USER
+
+
+def trial_count(config):
+    """Upper bound on logical trials; a missing deployment can short-circuit dispatch."""
+    return config["repeats"] * len(_profiles(config)) * sum(len(_cases(config, role)) for role in config["roles"])
 
 
 def priced(value):

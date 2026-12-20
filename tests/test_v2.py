@@ -149,7 +149,8 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
                 return await super().__call__(role, p)
 
         arms = []
-        for budget, expected in ((60, ("skipped", "insufficient_budget")), (70, ("adopted", "quality_improved"))):
+        # The next phase needs one case's item repair besides the case overviews and routes before a round starts.
+        for budget, expected in ((75, ("skipped", "insufficient_budget")), (80, ("adopted", "quality_improved"))):
             call = Counted(budget)
             with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
                 rec = store.begin(USER["project"], USER, {})
@@ -158,7 +159,7 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
             state = rec["checkpoint"]["v2"]
             with self.subTest(budget=budget):
                 self.assertEqual((state["changes"][0]["status"], state["changes"][0]["outcome"]), expected)
-                if budget == 60:
+                if budget == 75:
                     self.assertEqual((arms, [role for role, _ in call.calls].count("POLICY")), ([], 0))
                     self.assertIn("requests remain", state["changes"][0]["reason"])
                 else:

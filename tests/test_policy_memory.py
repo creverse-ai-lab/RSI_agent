@@ -535,6 +535,37 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "shares"):
                 await load_policy_memory(self.store, [source], target, tasks)
 
+    async def test_a_source_that_inherited_the_same_calibration_may_be_read(self):
+        def probed(data, payload):
+            cases = {"R7": [{"payload": payload, "checks": [{"path": ["ok"], "equals": True}]}]}
+            return {**optimas(data), "rsi_model_search": {"strategy": "exhaustive", "roles": ["R7"], "models": ["one", "two"],
+                                                          "reasoning_efforts": ["low"], "role_cases": cases}}
+        payload = {"mode": "patch", "input": {"text": "calib--"}, "case": {"source_id": "calibration-doc-1"}}
+        first = await self.searched_source(probed({**ORDER_USER, "project": "calibrated-first"}, payload), [ORDER_BENCH])
+        heir = await self.searched_source(probed(project("user-6", ["u--"], ["v--"]), payload),
+                                          [project("bench-6", ["w--"], ["x--"])], sources=[first])
+        reader = probed(PLAN_TARGET, payload)
+        memory = await load_policy_memory(self.store, [heir], reader, [PLAN_BENCH])
+        self.assertIn("reusable", {edit["use"] for edit in memory["edits"]})
+        # A calibration value that is an input or a case ID of the reading run is still shared.
+        held = probed({**PLAN_TARGET, "final": [{"id": "x", "input": {"text": "calib--"}}]}, payload)
+        named = probed({**PLAN_TARGET, "dev": [{**PLAN_TARGET["dev"][0], "id": "calibration-doc-1"}]}, payload)
+        for target in (held, named):
+            with self.assertRaisesRegex(ValueError, "shares"):
+                await load_policy_memory(self.store, [heir], target, [PLAN_BENCH])
+
+        # An heir recorded before fingerprints carried their calibration stays a source, and is refused here as before.
+        def uncalibrated(cp):
+            known = cp["v2"]["provenance"]
+            for task in [known["target"], *known["inherited"]]:
+                task.pop("calibration", None)
+            return known
+        self.edit(heir, uncalibrated)
+        memory = await load_policy_memory(self.store, [heir], PLAN_TARGET, [PLAN_BENCH])
+        self.assertIn("reusable", {edit["use"] for edit in memory["edits"]})
+        with self.assertRaisesRegex(ValueError, "shares"):
+            await load_policy_memory(self.store, [heir], reader, [PLAN_BENCH])
+
     async def test_the_built_in_role_validation_is_shared_by_runs_but_not_with_their_tasks(self):
         builtin = resolve_layers(optimas(PLAN_TARGET))["optimization_layers"]["optimas"]["validation_project"]
         source = await self.searched_source(optimas(ORDER_USER), [ORDER_BENCH])
@@ -673,6 +704,34 @@ class CommandTest(unittest.IsolatedAsyncioTestCase):
             # Once that run is settled, the next one records case IDs again.
             again = await self.command(store, d, abstain, {**PLAN_TARGET, "guide": "Collapse every doubled mark!"}, PLAN_BENCH)
             self.assertIn("case_ids", store.get(again["id"])["checkpoint"]["v2"]["provenance"]["target"])
+
+    async def test_a_run_interrupted_before_its_target_carried_its_calibration_resumes_under_its_configuration(self):
+        from rsi.store import _digest, _encode
+        from rsi.v2 import uncalibrated
+        cases = {"R7": [{"payload": {"input": {"text": "calib--"}}, "checks": [{"path": ["ok"], "equals": True}]}]}
+        target = {**optimas(PLAN_TARGET), "rsi_model_search": {"strategy": "exhaustive", "roles": ["R7"], "models": ["one", "two"],
+                                                               "reasoning_efforts": ["low"], "role_cases": cases}}
+
+        async def settled(_call, _manifest, _store, record, _config, **_):
+            return {**record["checkpoint"], "effective_role_parameters": {}}
+        with (tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store,
+              mock.patch("rsi.v2.configure_run_roles", settled)):
+            with mock.patch("rsi.v2._compare", side_effect=InterruptedError("stop")), self.assertRaises(InterruptedError):
+                await self.command(store, d, propose("planning", LATEST), target, PLAN_BENCH)
+            [started] = store.runs(PLAN_TARGET["project"])
+            store._release(started["id"])
+            record = store.get(started["id"])
+            cp, config = record["checkpoint"], record["config"]
+            self.assertIn("calibration", cp["v2"]["provenance"]["target"])
+            # Written as the earlier version wrote it: the target without its calibration, the configuration to match.
+            cp["v2"]["provenance"] = uncalibrated(cp["v2"]["provenance"])
+            config["v2"]["provenance"] = digest(cp["v2"]["provenance"])
+            store.db.execute("UPDATE runs SET checkpoint=?, config=?, config_hash=? WHERE id=?",
+                             (json.dumps(cp), _encode(config), _digest(_encode(config)), started["id"]))
+            store.db.commit()
+            done = await self.command(store, d, abstain, target, PLAN_BENCH)
+            self.assertEqual((done["id"], done["status"]), (started["id"], "pending"))
+            self.assertNotIn("calibration", store.get(done["id"])["checkpoint"]["v2"]["provenance"]["target"])
 
     async def test_a_checkpoint_continues_only_with_its_own_memory(self):
         with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:

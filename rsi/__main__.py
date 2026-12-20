@@ -28,7 +28,8 @@ from .axes import axis_scores, frozen_criteria, pick_focus
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
 from .fewshot import check_held_out_examples
-from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, legacy_provenance, provenance, replay_v2, run_v2, validate_v2
+from .v2 import (COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, legacy_provenance, provenance, replay_v2, run_v2, uncalibrated,
+                 validate_v2)
 from .workflow import (DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, frozen_weights,
                        unknown_keys, validate_manifest)
 
@@ -286,6 +287,8 @@ def prepare_run(args, store, *, weighted=False):
     check_role_validation(manifest)
     if manifest.get("axis_review") and manifest.get("metric") == "exact":
         raise ValueError("axis_review reviews the semantic scoring sheet; an exact metric grades by the reference output")
+    if "meta_modules" in manifest:
+        warn("meta_modules applies only to --meta-task files; the optimized manifest ignores it")
     if manifest.get("weights") is not None and not weighted:
         warn("weights are used by run-v2 only; run ignores them")
     if "spec_from" in manifest:
@@ -430,12 +433,14 @@ async def run_two_layer(args, store):
                 "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls,
                        "meta_cost_repeats": args.meta_cost_repeats, "provenance": digest(provenance),
                        **({"policy_memory": memory["sources"]} if memory else {})}}
-    cfg, legacy = configured(known), configured(legacy_provenance(known))
+    cfg = configured(known)
     for latest in store.runs(manifest["project"], 1):
-        # An interrupted run started before fingerprints kept case IDs continues if nothing else differs.
+        # An interrupted run started before fingerprints kept case IDs, or before its target carried its calibration,
+        # continues if nothing else differs.
         latest = store.get(latest["id"])
-        if (latest["status"], latest["manifest"], latest["config"]) == ("running", manifest, legacy):
-            cfg = legacy
+        for older in (configured(legacy_provenance(known)), configured(uncalibrated(known))):
+            if (latest["status"], latest["manifest"], latest["config"]) == ("running", manifest, older):
+                cfg = older
     client = partial(client, v2_planning=True)
     record, model = begin_run(client, args, store, manifest, cfg, tasks)
     announce(record)

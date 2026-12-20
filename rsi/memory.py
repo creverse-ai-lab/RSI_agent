@@ -4,7 +4,7 @@ The optimizer repairs one pipeline per run and needs nothing from other runs to 
 `memory: true` a run also reads what earlier runs of the same project tried; `{"scope": "all"}` extends
 that to every project in the database. Each lesson records the kind of problem, the mechanism that was changed and why, what was predicted,
 and what was measured: the local audit and the cross-case comparison. It stores no case fields, but the roles'
-free text may quote a case: a lesson quoting a held-out value of the reading run is withheld. A later run reads lessons from other runs as a prior on which mechanism
+free text may quote a case: a lesson quoting a held-out value of the reading run, whole or in part, is withheld. A later run reads lessons from other runs as a prior on which mechanism
 to try; the current case's own verification still decides what may be edited.
 Opt-in repair reuse also retains structural arguments from eligible deterministic repairs.
 """
@@ -19,6 +19,9 @@ TEXT_LIMIT = 300
 RECALL_WINDOW = 200
 # A held-out value shorter than this (after folding case and spaces) names no particular case and is not matched.
 MIN_HELD_TEXT = 4
+# A lesson sharing a contiguous piece this long with a held-out string quotes it, also when the quote was cut. On the
+# repository's examples and benchmarks no lesson quoting another case of the same task shares more than 14 characters.
+MIN_SHARED_TEXT = 20
 
 
 def memory_config(manifest):
@@ -244,37 +247,44 @@ def _strings(value):
 
 
 def held_texts(manifest):
-    """Folded text of every held-out input, reference answer and rejected output of this manifest: a string value
-    itself, a structured value as its JSON text (compact and spaced) and each string inside it."""
-    texts = set()
+    """(whole, pieces) of every held-out input, reference answer and rejected output of this manifest, folded. `whole`
+    holds a string value itself, a structured value as its JSON text (compact and spaced) and each string inside it;
+    `pieces` holds every MIN_SHARED_TEXT-character piece of those strings. The JSON text gives no pieces: the keys and
+    punctuation that the cases of one task share would match lessons about the other cases."""
+    whole, pieces = set(), set()
     for _, case in held_out(manifest):
         values = [case["input"], *([case["expected"]] if "expected" in case else []),
                   *(row["output"] for row in case.get("rejected") or () if isinstance(row, dict) and "output" in row)]
         for value in values:
-            found = {value} if isinstance(value, str) else {*_strings(value), json.dumps(value, ensure_ascii=False),
-                                                            json.dumps(value, ensure_ascii=False, separators=(",", ":"))}
-            texts.update(text for text in map(_fold, found) if len(text) >= MIN_HELD_TEXT)
-    return texts
+            strings = {*map(_fold, _strings(value))}
+            found = strings if isinstance(value, str) else {*strings, *map(_fold, (
+                json.dumps(value, ensure_ascii=False), json.dumps(value, ensure_ascii=False, separators=(",", ":"))))}
+            whole.update(text for text in found if len(text) >= MIN_HELD_TEXT)
+            for text in strings:
+                pieces.update(text[i:i + MIN_SHARED_TEXT] for i in range(len(text) - MIN_SHARED_TEXT + 1))
+    return whole, pieces
+
+
+def quotes(folded, held):
+    whole, pieces = held
+    return (any(text in folded for text in whole)
+            or any(folded[i:i + MIN_SHARED_TEXT] in pieces for i in range(len(folded) - MIN_SHARED_TEXT + 1)))
 
 
 def recall_checked(store, run_id, manifest):
     """(lessons from other runs, newest first, number withheld). A store without memory yields none. Lessons are role
-    text about other runs' cases; one that quotes a held-out value of this manifest is withheld whole."""
+    text about other runs' cases; one that quotes a held-out value of this manifest, whole or a MIN_SHARED_TEXT-character
+    piece of it, is withheld whole. A paraphrase is not detected."""
     config = memory_config(manifest)
     if config is None:
         return [], 0
     project = manifest["project"]
     lessons = store.recall(run_id, RECALL_WINDOW, project=project if config["scope"] == "project" else None)
     held = held_texts(manifest)
-    kept = [lesson for lesson, folded in ((row, _fold("\n".join(_strings(row)))) for row in lessons)
-            if not any(text in folded for text in held)]
+    kept = [row for row in lessons if not quotes(_fold("\n".join(_strings(row))), held)]
     return [lesson if (config.get("reuse_repairs") and lesson.get("metric") == manifest.get("metric", "semantic"))
             else {key: value for key, value in lesson.items() if key != "repair_template"}
             for lesson in kept], len(lessons) - len(kept)
-
-
-def recall(store, run_id, manifest):
-    return recall_checked(store, run_id, manifest)[0]
 
 
 def remember(store, run_id, manifest, rd, metric, parent):

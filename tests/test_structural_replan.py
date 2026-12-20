@@ -1,7 +1,8 @@
 import unittest
 from copy import deepcopy
 
-from rsi.cases import change_candidate, reviewed_route, route_case
+from rsi.cases import change_candidate, reviewed_route
+from .stages import route_case
 from rsi.pipeline import execute
 
 

@@ -118,8 +118,14 @@ def meter(
     }
 
 
-def cost_bounds(rows, rates):
-    if (not rows and rates is None) or any(r["attempts_without_usage"] for r in rows):
+def cost_bounds(rows, rates, *, measured=False):
+    """The price range of these requests, or None when one is unmeasured or unpriced. With `measured`, the price of the
+    tokens Azure reported: requests without usage are left out, not priced at zero, and an unpriced one still gives None."""
+    if measured:
+        rows = [r for r in rows if r["attempts"] > r["attempts_without_usage"]]
+    elif any(r["attempts_without_usage"] for r in rows):
+        return None
+    if not rows and rates is None:
         return None
     low = high = Decimal(0)
     for row in rows:
@@ -165,11 +171,15 @@ def usage_totals(rows, rates):
     """Amounts count the tokens Azure returned. Missing responses are counted separately."""
     fields = ("attempts", "input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens",
               "attempts_without_usage", "attempts_without_cache_breakdown", "attempts_without_cache_write_breakdown")
-    bounds = cost_bounds(rows, rates)
-    exact = bounds["min"] if bounds is not None and bounds["min"] == bounds["max"] else None
+    def exact(bounds):
+        return bounds["min"] if bounds is not None and bounds["min"] == bounds["max"] else None
+    bounds, measured = cost_bounds(rows, rates), cost_bounds(rows, rates, measured=True)
+    # The measured cost leaves out the attempts_without_usage requests; the estimate stays unknown while any exists.
     return {**{key: sum(r[key] for r in rows) for key in fields},
             "reasoning_tokens": sum(r.get("reasoning_tokens", 0) for r in rows),
             "attempts_without_reasoning_breakdown": sum(
                 r.get("attempts_without_reasoning_breakdown", r["attempts"]) for r in rows),
-            "estimated_cost_usd": exact,
-            "estimated_cost_range_usd": bounds}
+            "estimated_cost_usd": exact(bounds),
+            "estimated_cost_range_usd": bounds,
+            "measured_cost_usd": exact(measured),
+            "measured_cost_range_usd": measured}

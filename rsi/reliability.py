@@ -240,16 +240,30 @@ def check_weights(rows, sheet):
     return dict(zip(keys, values))
 
 
-async def item_weights(call, spec, explicit, examples):
-    """Freeze the weights once: the person's own mapping when given, otherwise the design agent's proposal."""
+async def item_weights(call, spec, explicit, examples, *, reserve=0):
+    """Freeze the weights once: the person's own mapping when given, otherwise the design agent's proposal.
+
+    One invalid proposal is asked for again, naming what was wrong, unless that takes one of the `reserve` requests
+    the run still needs; a second invalid proposal is an error."""
     sheet = spec["scoring_sheet"]
     if explicit is not None:
-        rows = [{"id": key, "weight": value} for key, value in explicit.items()] if isinstance(explicit, dict) else None
-    else:
-        criteria = [{key: item.get(key) for key in ("id", "kind", "question", "scoring_rule", "scope")} for item in sheet]
-        reply = await call("WEIGHTS", {"guide": spec["guide"], "examples": examples, "criteria": criteria})
-        rows = reply.get("weights") if isinstance(reply, dict) else None
-    return check_weights(rows, sheet)
+        return check_weights([{"id": key, "weight": value} for key, value in explicit.items()]
+                             if isinstance(explicit, dict) else None, sheet)
+    from .model import BudgetExceeded, request_reserve
+    criteria = [{key: item.get(key) for key in ("id", "kind", "question", "scoring_rule", "scope")} for item in sheet]
+    payload = {"guide": spec["guide"], "examples": examples, "criteria": criteria}
+    weights = lambda reply: check_weights(reply.get("weights") if isinstance(reply, dict) else None, sheet)
+    try:
+        return weights(await call("WEIGHTS", payload))
+    except ValueError as first:
+        token = request_reserve.set(max(reserve, request_reserve.get()))
+        try:
+            reply = await call("WEIGHTS", {**payload, "response_format_error": str(first)})
+        except BudgetExceeded:
+            raise first from None
+        finally:
+            request_reserve.reset(token)
+        return weights(reply)
 
 
 def apply_weights(grade, weights):

@@ -323,6 +323,20 @@ class Run(Calls):
             self.r1_answered = len(self.payloads)
         return reply
 
+class BadWeights(Run):
+    """Run, whose first `bad` WEIGHTS replies leave out a criterion."""
+    def __init__(self, max_calls, bad):
+        super().__init__(max_calls)
+        self.bad, self.sent = bad, []
+
+    async def __call__(self, role, payload):
+        reply = await super().__call__(role, payload)
+        if role == "WEIGHTS":
+            self.sent.append(payload.get("response_format_error"))
+            return {"weights": reply["weights"][1:]} if len(self.sent) <= self.bad else reply
+        return reply
+
+
 class Designed(Run):
     """Run, with no pipeline given: R7 designs `steps` model steps in a chain and TASK copies the input text."""
     def __init__(self, max_calls, steps=1, **options):
@@ -478,6 +492,23 @@ class BudgetTest(unittest.IsolatedAsyncioTestCase):
             async for _ in build_graph(call, data, store, run["id"], None, 1).astream({"checkpoint": {}}, stream_mode="updates"):
                 pass
         self.assertEqual([role for role, _ in call.payloads][:7], ["R1", "R2", *["R9"] * 4, "R7"])
+
+    async def test_one_invalid_weights_reply_is_asked_for_again_and_a_second_stays_an_error(self):
+        data = run_manifest()
+        del data["design_validation"]
+        error = "weights must name every scoring sheet ID exactly once"
+        # 5 requests are required (R1, R2, WEIGHTS, the dev and final grades); at 5 no request is left to ask again.
+        for bad, budget, sent in ((1, 20, [None, error]), (2, 20, [None, error]), (1, 5, [None])):
+            with self.subTest(bad=bad, budget=budget):
+                call = BadWeights(budget, bad)
+                if len(sent) == bad:
+                    with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+                        with self.assertRaisesRegex(ValueError, error):
+                            await run_v2(call, data, store, store.begin("p", data, {"rounds": 1}), phases=1, rounds=1)
+                else:
+                    cp = await self.run_v2(call, data)
+                    self.assertEqual(set(cp["spec"]["weights"]), {row["id"] for row in cp["spec"]["scoring_sheet"]})
+                self.assertEqual(call.sent, sent)
 
     async def test_an_exact_metric_without_a_sheet_keeps_the_directions_and_judges_nothing(self):
         data = run_manifest(metric="exact")

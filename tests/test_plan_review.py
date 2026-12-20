@@ -2,7 +2,8 @@ import unittest
 from copy import deepcopy
 from unittest.mock import AsyncMock
 
-from rsi.cases import plan_confirmed_items, reviewed_route, route_case
+from rsi.cases import plan_confirmed_items, reviewed_route
+from .stages import route_case
 from rsi.model import BudgetExceeded
 
 

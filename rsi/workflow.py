@@ -11,12 +11,12 @@ from langgraph.types import Send, interrupt
 from .axes import axis_regressions, axis_scores, fails_axis, frozen_criteria, pick_focus, review_axes
 from .case_graph import build_case_graph
 from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, extract_required_facts, new_case_result,
-                    review_repair)
+                    review_repair, upstream_rows)
 from .composition import carry_repairs, compose_candidate
 from .contrast import candidates, check_rejected, check_validation, confirm, induce
-from .fewshot import check_held_out_examples, few_shot_candidate, few_shot_config
+from .fewshot import check_held_out_examples, few_shot_candidate, few_shot_config, target_steps
 from .history import iter_rounds, round_offset
-from .memory import memory_config, recall, recall_checked, remember, select_lessons
+from .memory import memory_config, recall_checked, remember, select_lessons
 from .model import BudgetExceeded, PIPELINE_FORMS, PROMPT_FORMS, request_reserve
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
@@ -27,16 +27,18 @@ from .optimization_layers import check_validation_project, layer_enabled, resolv
 from .profile_guard import guard_task_profiles
 from .regression_checks import learn_regression_checks, regression_failures
 from .role_search import check_held_out_role_cases, validate_role_search
-from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, trace_task_calls, validate_pipeline
+from .pipeline import (PipelineExecutionError, execute, pipeline_structure, seen_fanout, structure_locked, trace_task_calls,
+                       validate_pipeline)
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import CodeStepError, run_policy, verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, grading_evidence,
-                          is_ready, item_weights, readiness, run_score, same_output, score_delta,
+                          falls_short, is_ready, item_weights, readiness, run_score, same_output, score_delta,
                           validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import independent_frozen_diagnostic, scoped_hold
-from .trial import ReservedCalls, case_cost, final_evaluation_cost, left
+from .trial import (ReservedCalls, case_cost, case_requests, final_evaluation_cost, fanout_shortfalls, left, locked,
+                    traced_runs)
 
 
 def digest(value):
@@ -144,6 +146,12 @@ def validate_manifest(data):
     if (data.get("focus_axis", "auto") != "auto" and data.get("metric") == "exact"
             and not research_features(data)["evalgen"]):
         raise ValueError("focus_axis names a scoring sheet ID, and an exact metric without evalgen has no scoring sheet")
+    if "meta_modules" in data:
+        from .v2 import MODULES  # v2 imports this module
+        modules = data["meta_modules"]
+        if (not isinstance(modules, list) or not modules or not all(isinstance(name, str) for name in modules)
+                or len(set(modules)) != len(modules) or not set(modules) <= MODULES.keys()):
+            raise ValueError(f"meta_modules must list distinct modules among: {', '.join(MODULES)}")
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
@@ -164,7 +172,7 @@ def validate_manifest(data):
                 raise ValueError(f"{split} case needs a reference for this evaluation")
             check_rejected(case, "design" if labelled else split)
             key = case["id"]
-            if not isinstance(key, str) or not key or key in seen:
+            if not isinstance(key, str) or not key.strip() or key != key.strip() or key in seen:
                 raise ValueError(f"invalid or duplicate case id: {key!r}")
             seen.add(key)
             for table, fingerprint in ((groups, digest(case.get("source_id", key))), (inputs, digest(case["input"]))):
@@ -184,6 +192,8 @@ def validate_manifest(data):
                 raise ValueError("frozen_controls must use independent case IDs, sources and inputs")
     if data.get("pipeline") is not None:
         validate_pipeline(data["pipeline"])
+        if padded := [step["id"] for step in data["pipeline"]["steps"] if step["id"] != step["id"].strip()]:
+            raise ValueError(f"step ids must not start or end with spaces: {padded!r}")
         check_held_out_examples(data["pipeline"], data)
     check_held_out_role_cases(data)
     check_validation_project(data)
@@ -207,7 +217,8 @@ async def evaluate(call, spec, pipeline, cases):
             return {**result, **grade_error(error)}
         return {**result, "grade": grade}
     results = await asyncio.gather(*(one(case) for case in cases), return_exceptions=True)
-    return {case["id"]: ({"error": str(result)} if isinstance(result, Exception) else result)
+    return {case["id"]: ({"error": str(result), **({"fanout": result.fanout} if hasattr(result, "fanout") else {})}
+                         if isinstance(result, Exception) else result)
             for case, result in zip(cases, results)}
 
 
@@ -468,12 +479,47 @@ DEFAULT_PATIENCE = 2
 UNVERIFIED_FOR_BUDGET = "Insufficient requests for candidate verification."
 
 
-def round_reserve(manifest, cp, queued=None):
+# What one case's item repair sends besides its overview and routing decision: a lens report, R4 and R5 for its
+# finding, R6's plan, the plan review, R7's patch and R8's audit. Its probe may reuse every model output.
+ITEM_REPAIR = 7
+
+
+def candidate_floor(manifest, cp, active, *, carried=False):
+    """The fewest requests beyond an overview and a routing decision per scheduled case that any way to a candidate
+    needs. An item repair needs ITEM_REPAIR, one more for textgrad's upstream diagnosis when every case's trace has an
+    observed ancestor of its last step, one less when memory may reuse a patch, and at least what the cheapest case
+    that produced a candidate in an earlier round of this run needed. A redesign needs the diagnosis up to R6's plan
+    for one confirmed finding (4), the R7 design and one more request per active case. Worked examples need the
+    design cases' runs unless they are cached for this pipeline. A step search or a carried repair needs none."""
+    spec, pipeline = cp["spec"], cp["pipeline"]
+    if carried or (manifest.get("joint_search") and not locked(cp)):
+        return 0
+    features = spec.get("research_features", {})
+    runs = [cp["runs"].get(case["id"], {}) for case in active]
+    item = (ITEM_REPAIR + int(bool(features.get("textgrad")) and all(
+                "output" in run and "trace" in run and upstream_rows(pipeline, run) for run in runs))
+            - int(bool((memory_config(manifest) or {}).get("reuse_repairs"))))
+    used = [rd["case_requests"][row["case_id"]] - 2 for rd in iter_rounds(cp) for row in rd["cases"]
+            if row.get("candidate") is not None and row["case_id"] in rd.get("case_requests", {})]
+    floors = [max([item, *([min(used)] if used else [])])]
+    if not locked(cp):
+        per_case = case_cost(spec, pipeline)
+        if redesign_config(manifest) and not structure_locked(spec):
+            floors.append(5 + len(active) * (case_cost(spec, pipeline, spare=1, floor=1) - per_case))
+        design = manifest.get("design", [])
+        if (few_shot_config(manifest) and design and target_steps(pipeline, [])
+                and any(falls_short(run) for run in runs)):
+            cached = (cp.get("design_runs") or {}).get("pipeline_id") == digest(pipeline)
+            floors.append(0 if cached else len(design) * per_case)
+    return min(floors)
+
+
+def round_reserve(manifest, cp, queued=None, *, carried=False):
     """Requests that must remain for a round to start, or None when no case can be scheduled. A round is worth
-    starting only if a candidate it finds can be adopted: at least an overview and a routing decision per scheduled
-    case, the candidate's development run and blind pair checks, a grade spare, and the final evaluation that
-    compares it with the initial pipeline. The candidate is counted at the current pipeline's size. rsi.v2 asks it
-    too before it buys a policy proposal for the next phase."""
+    starting only if a candidate it finds can be adopted: an overview and a routing decision per scheduled case, the
+    cheapest way to a candidate (candidate_floor), the candidate's development run and blind pair checks, a grade
+    spare, and the final evaluation that compares it with the initial pipeline. The candidate is counted at the
+    current pipeline's size. rsi.v2 asks it too before it buys a policy proposal for the next phase."""
     dev = manifest["dev"]
     held = cp.get("held_scopes", [])
     active = [case for case in dev if case.get("scope") not in held] if held else dev
@@ -482,9 +528,9 @@ def round_reserve(manifest, cp, queued=None):
     if not queued:
         return None
     spec, semantic = cp["spec"], int(cp["spec"]["metric"] == "semantic")
-    final = final_evaluation_cost(manifest, spec, cp["initial"], cp["pipeline"],
-                                  [*cp.get("runs", {}).values(), *cp.get("initial_dev", {}).values()], compared=True)
-    return final + semantic + 2 * queued + len(active) * case_cost(spec, cp["pipeline"]) + 2 * len(dev) * semantic
+    final = final_evaluation_cost(manifest, spec, cp["initial"], cp["pipeline"], traced_runs(cp), compared=True)
+    return (final + semantic + 2 * queued + candidate_floor(manifest, cp, active, carried=carried)
+            + len(active) * case_cost(spec, cp["pipeline"]) + 2 * len(dev) * semantic)
 
 
 def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None, patience=DEFAULT_PATIENCE,
@@ -625,7 +671,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         async def weigh():
             # Weighed once, on the sheet the run is graded by.
             if spec["metric"] == "semantic" and weighted:
-                spec["weights"] = await item_weights(call, spec, frozen_weights(manifest, spec), examples)
+                known = pipeline or {"steps": []}
+                need = (int(designed and not defer) + int(bool(manifest.get("axis_review")))
+                        + len(dev) * case_cost(spec, known) + final_evaluation_cost(manifest, spec, known, known))
+                spec["weights"] = await item_weights(call, spec, frozen_weights(manifest, spec), examples, reserve=need)
 
         score_sheet()
         if not defer:
@@ -690,14 +739,13 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     slots = manifest.get("case_slots_per_round", len(dev))
 
     def final_cost(cp, pipeline=None):
-        return final_evaluation_cost(manifest, cp["spec"], cp["initial"], pipeline or cp["pipeline"],
-                                     [*cp.get("runs", {}).values(), *cp.get("initial_dev", {}).values()])
+        return final_evaluation_cost(manifest, cp["spec"], cp["initial"], pipeline or cp["pipeline"], traced_runs(cp))
 
     def exploration_reserve(cp):
         return final_cost(cp) + int(cp["spec"]["metric"] == "semantic")
 
-    def fits_round(cp, queued=None):
-        needed = round_reserve(manifest, cp, queued)
+    def fits_round(cp, queued=None, carried=False):
+        needed = round_reserve(manifest, cp, queued, carried=carried)
         return needed is not None and call.total_remaining >= needed
 
     def reserve_final(node, *, preserve_audit=False):
@@ -727,7 +775,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             # Fill a freed slot only with another failure. Do not add a diagnosis of a solved case.
             extra = [c["id"] for c in ranked[slots:] if not is_ready(cp["runs"][c["id"]])]
             queue = [key for key in queue if key not in covered] + extra[:len(covered)]
-        if not fits_round(cp, len(queue)):
+        if not fits_round(cp, len(queue), bool(carried)):
             return {**commit(cp, "finalize", stop_reason="insufficient_exploration_budget"), "round_context": None}
         # Fit local step rewards to the trials measured so far (none exist in the first round).
         token = request_reserve.set(exploration_reserve(cp) + 2 * len(queue))
@@ -777,19 +825,23 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
 
     async def case(payload):
         """Run one case's experiment subgraph. A crash becomes an error result, not a lost round."""
-        token = request_reserve.set(payload.get("request_reserve", 0))
+        token, count = request_reserve.set(payload.get("request_reserve", 0)), [0]
+        counted = case_requests.set(count)
         try:
             result = (await case_graph.ainvoke(payload))["result"]
         except Exception as error:  # noqa: BLE001 - the other cases of the round still count.
             result = {"case_id": payload["case"]["id"], "candidate": None, "items": [], "route": "error",
                       "repair_attempted": False, "reason": str(error)}
         finally:
+            case_requests.reset(counted)
             request_reserve.reset(token)
-        return {"case_results": [result]}
+        return {"case_results": [{**result, "requests": count[0]}]}
 
     async def collect(state):
         cp, context = state["checkpoint"], state["round_context"]
-        by_id = {result["case_id"]: result for result in state.get("case_results") or []}
+        by_id = {result["case_id"]: {k: v for k, v in result.items() if k != "requests"}
+                 for result in state.get("case_results") or []}
+        used = {result["case_id"]: result["requests"] for result in state.get("case_results") or []}
         outcomes = []
         for case in dev:
             result = by_id.get(case["id"], {"case_id": case["id"], "candidate": None, "items": [],
@@ -804,7 +856,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                                            "candidate_id": digest(result["candidate"]),
                                            "rubric_version": cp["spec"].get("rubric_version", 1)}
             outcomes.append(result)
-        return {**commit(cp, "compare", cases=outcomes, step_rewards=context["rewards"],
+        return {**commit(cp, "compare", cases=outcomes, case_requests=used, step_rewards=context["rewards"],
                          **({"carried_repairs": context["carried"]} if context.get("carried") else {}),
                          **({"memory_withheld": context["memory_withheld"]} if context.get("memory_withheld") else {}),
                          step_reward_report=context["reward_report"]), "case_results": None}
@@ -899,10 +951,13 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if structure_locked(cp["spec"]):
             return commit(cp, "few_shot", redesign={"status": "skipped", "reason": "The pipeline structure is locked."})
         active = active_cases(cp)
-        lessons = select_lessons(recall(store, run_id, manifest), (), lesson_limit, kinds=("redesign", "few_shot"))
+        recalled, withheld = recall_checked(store, run_id, manifest)
+        lessons = select_lessons(recalled, (), lesson_limit, kinds=("redesign", "few_shot"))
         report, extra = await redesign_candidate(call, cp, manifest, active, evaluate, digest, compare_outputs,
                                                  experience=lessons)
-        return commit(cp, "few_shot", redesign=report, candidates={**cp["candidates"], **extra})
+        # Both recalls of a round read the same window of lessons; the round reports the larger count.
+        return commit(cp, "few_shot", redesign=report, candidates={**cp["candidates"], **extra},
+                      **({"memory_withheld": withheld} if withheld > cp.get("memory_withheld", 0) else {}))
 
     async def few_shot(state):
         """Try the current pipeline with worked examples taken from the design split."""
@@ -1084,7 +1139,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 policy_record["chosen"] = selected
         chosen = cp if withheld else results.get(selected, base)
         number = len(cp["rounds"]) + 1
-        rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "composition": cp.get("composition"),
+        rounds = [*cp["rounds"], {"round": number, "cases": cp["cases"], "case_requests": cp.get("case_requests", {}),
+                                  "composition": cp.get("composition"),
                                   "redesign": cp.get("redesign"), "few_shot": cp.get("few_shot"),
                                   "step_rewards": cp.get("step_reward_report"),
                                   "baseline": digest(base["pipeline"]),
@@ -1148,7 +1204,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         stop = ((withheld and not held_scopes) or number >= max_rounds or stalled or solved or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
-        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues", "memory_withheld"}}
+        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues", "memory_withheld", "case_requests"}}
         # Phases restart the count; what outlives a phase is numbered over the whole run.
         shown = number + round_offset(cp)
         # Candidates that win a case but cannot be selected stay available to the next redesign.
@@ -1257,6 +1313,11 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if final_gap:
             reasons.append("최종 확인 사례에 현재 명세로 채점할 수 없는 출력이 있습니다.")
         reasons.extend(f"final/{key}: {message}" for key, message in missing.items())
+        if missing:
+            seen = seen_fanout(traced_runs(cp))
+            reasons.extend(fanout_shortfalls(manifest, cp["initial"], initial, seen))
+            if final is not initial:
+                reasons.extend(fanout_shortfalls(manifest, cp["pipeline"], final, seen))
         for key, pair in review["pairs"].items():
             if pair.get("delta", 0) < 0 or pair.get("new_violations") or pair.get("readiness_regressed"):
                 reasons.append(f"final/{key}: 기존 기준판 대비 회귀")

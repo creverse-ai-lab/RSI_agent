@@ -57,6 +57,15 @@ class ResearchDiagnosisTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(items)
         self.assertEqual(len(gaps), 3)
 
+    async def test_non_text_step_need_or_excerpt_is_stored_as_absent(self):
+        item = {"claim": "c", "evidence": "e", "alternative": "a", "step": ["draft"], "need": {"kind": "format"},
+                "runtime_excerpt": 7}
+        call = AsyncMock(side_effect=[{"lenses": ["content"]}, {"items": [item, {**item, "step": "draft", "need": "format"}]}])
+        items, gaps = await diagnose(call, self.spec, self.case, self.pipeline, self.run, [])
+        self.assertEqual(gaps, [])
+        self.assertEqual([(i["step"], i["need"], i["runtime_excerpt"]) for i in items],
+                         [(None, None, None), ("draft", "format", None)])
+
     async def test_case_facts_require_both_guide_and_source_provenance(self):
         guide = "Retain every stated closing time."
         case = {**self.case, "input": {"excerpt": ["The park closes at 8.", "The park closes at 8."]}}

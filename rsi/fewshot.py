@@ -137,7 +137,7 @@ def target_steps(pipeline, cases):
     """Model steps without examples; those named by a confirmed finding when any is."""
     available = [step["id"] for step in pipeline["steps"] if _open(step)]
     blamed = {item.get("step") for row in cases for item in row.get("items", [])
-              if item.get("validity", {}).get("status") == "confirmed"}
+              if item.get("validity", {}).get("status") == "confirmed" and isinstance(item.get("step"), str)}
     return [key for key in available if key in blamed] or available
 
 

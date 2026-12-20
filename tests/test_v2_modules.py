@@ -580,7 +580,8 @@ class JointAuditTest(unittest.IsolatedAsyncioTestCase):
     async def compose(self, freeze, **changes):
         sources = {"1/a": self.source("a", "route", [freeze]), "1/b": self.source("b", "summary")}
         sources["1/a"]["case"]["items"][0]["repair_plan"].update(changes)
-        runs = {key: {"output": "new", "trace": [{"id": "summary", "output": "new"}, {"id": "route", "output": "new"}],
+        runs = {key: {"output": "new", "trace": [{"id": "summary", "op": "llm", "output": "new"},
+                                                {"id": "route", "op": "llm", "output": "new"}],
                       "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0}, "elapsed_seconds": 0,
                       "grade": {"score": 1, "violations": []}} for key in "ab"}
         cp = {"spec": {"guide": "Route and answer."}, "rounds": [], "pipeline": self.base, "candidates": {}, "runs": runs,

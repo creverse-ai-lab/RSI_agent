@@ -293,7 +293,9 @@ async def diagnose(call, spec, case, base, baseline_run, history, *,
         for raw in report["items"]:
             try:
                 item = {k: required_text(raw, k) for k in ("claim", "evidence", "alternative")}
-                item.update({k: raw.get(k) for k in ("need", "step", "runtime_excerpt")})
+                # Optional hints: a value that is not text is kept as absent, like a missing or unknown one.
+                item.update({k: v if isinstance(v := raw.get(k), str) else None
+                             for k in ("need", "step", "runtime_excerpt")})
             except ValueError as error:
                 gaps.append({"lens": lens, "reason": str(error)})
                 continue

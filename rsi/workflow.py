@@ -32,7 +32,8 @@ from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import CodeStepError, run_policy, verify_new_code
 from .step_reward import learn_step_rewards, score_traces, step_reward_config
 from .reliability import (async_verify_checks, build_scoring_sheet, grade_error, grade_output, grading_evidence,
-                          is_ready, item_weights, readiness, run_score, same_output, validate_full_score_exception, verify_pair)
+                          is_ready, item_weights, readiness, run_score, same_output, score_delta,
+                          validate_full_score_exception, verify_pair)
 from .rubric import audit
 from .scope import independent_frozen_diagnostic, scoped_hold
 from .trial import ReservedCalls, case_cost, final_evaluation_cost, left
@@ -222,14 +223,18 @@ def comparison(base, trial):
     A candidate is eligible when no case regresses (score, new violation, readiness) and at least one thing
     improves. A tie in mean score is not a reason to refuse it: a case that becomes ready, a violation that is
     resolved, more scoring criteria met, or fewer model calls each count. Readiness, violations and criteria
-    are counted only on cases whose output changed, so a regrade of an identical output cannot pass for a gain.
+    are counted only on cases whose grading input (output and execution evidence) changed, so a regrade of an
+    identical input cannot pass for a gain.
     """
-    pairs = {}
+    pairs, unchanged = {}, set()
     for key, before in base.items():
         after = trial[key]
         if "error" in before or "error" in after:
             pairs[key] = {"error": after.get("error", before.get("error"))}
             continue
+        if (same_output(before["output"], after["output"])
+                and same_output(grading_evidence(before), grading_evidence(after))):
+            unchanged.add(key)
         a, b = before["grade"], after["grade"]
         if a["score"] is None or b["score"] is None:
             pairs[key] = {"rubric_gaps": [*a.get("rubric_gaps", []), *b.get("rubric_gaps", [])],
@@ -241,27 +246,27 @@ def comparison(base, trial):
             pairs[key] = {"rubric_gaps": ["The grader applied different criteria to two outputs of the same input."],
                           "evidence_gaps": [], "before": before["output"], "after": after["output"]}
             continue
-        if ("applicable" in a and "applicable" in b and a["score"] != b["score"]
-                and same_output(before["output"], after["output"])):
+        if "applicable" in a and "applicable" in b and a["score"] != b["score"] and key in unchanged:
             pairs[key] = {"rubric_gaps": ["An unchanged output received different weighted scores."],
                           "evidence_gaps": [], "before": before["output"], "after": after["output"]}
             continue
-        extra = [v for v in b["violations"] if v not in a["violations"]]
         old, new = readiness(a), readiness(b)
-        pairs[key] = {"delta": b["score"] - a["score"], "new_violations": extra,
+        # A crashed baseline had no output to grade: what the grader finds in the first output is no regression.
+        extra = [] if "execution_failed" in a["violations"] else [v for v in b["violations"] if v not in a["violations"]]
+        pairs[key] = {"delta": score_delta(a["score"], b["score"]), "new_violations": extra,
                       "resolved_violations": [v for v in a["violations"] if v not in b["violations"]],
                       "readiness_before": old, "readiness_after": new,
                       "readiness_regressed": READINESS_RANK[new] < READINESS_RANK[old],
                       "unmet_before": _unmet(a), "unmet_after": _unmet(b),
                       "before": before["output"], "after": after["output"]}
     complete = all("delta" in p for p in pairs.values())
-    quality = sum(p.get("delta", 0) for p in pairs.values()) / len(pairs)
+    quality = round(sum(p.get("delta", 0) for p in pairs.values()) / len(pairs), 9)
     baseline_metrics, candidate_metrics = metrics(base), metrics(trial)
     calls = candidate_metrics["task_calls"]
     trace_complete = all("trace" in run for runs in (base, trial) for run in runs.values())
     fewer_calls = trace_complete and calls < baseline_metrics["task_calls"]
     safe = complete and all(p["delta"] >= 0 and not p["new_violations"] and not p["readiness_regressed"] for p in pairs.values())
-    changed = [p for p in pairs.values() if "delta" in p and not same_output(p["before"], p["after"])]
+    changed = [p for key, p in pairs.items() if "delta" in p and key not in unchanged]
     readiness_gain = sum(READINESS_RANK[p["readiness_after"]] - READINESS_RANK[p["readiness_before"]] for p in changed)
     resolved = sum(len(p["resolved_violations"]) for p in changed)
     criteria_gain = sum(p["unmet_before"] - p["unmet_after"] for p in changed)

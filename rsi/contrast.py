@@ -97,9 +97,11 @@ def check_rejected(case, split):
 
 
 def _quoted(value, quote):
-    # A quotation from structured output may be written as JSON with or without spaces.
+    # A quotation from structured output may be written as JSON with or without spaces, in sorted key order or in
+    # the order R2 was shown.
     return (_contains_quote(value, quote) or quote in _json(value)
-            or quote in json.dumps(value, ensure_ascii=False, sort_keys=True))
+            or any(quote in json.dumps(value, ensure_ascii=False, sort_keys=order, separators=separators)
+                   for order in (True, False) for separators in (None, (",", ":"))))
 
 
 def _ungrounded(row, pairs):
@@ -139,7 +141,8 @@ def _atoms(found, why, shape):
     kept, dropped = {}, []
     for row in found:
         key = row.get("id") if isinstance(row, dict) else None
-        if not isinstance(key, str) or not key.strip():
+        key = key.strip() if isinstance(key, str) else None
+        if not key:
             dropped.append({"id": None, "reason": "no ID"})
         elif key in kept or any(key == gone["id"] for gone in dropped):
             # The first row keeps the ID; a second row under it cannot be cited unambiguously.
@@ -156,7 +159,7 @@ def _atoms(found, why, shape):
 def _cited(row, name, kept):
     cited = row.pop(name, [])
     keys = cited if isinstance(cited, list) else []
-    return bool(cited), list(dict.fromkeys(key for key in keys if isinstance(key, str) and key in kept))
+    return bool(cited), list(dict.fromkeys(key.strip() for key in keys if isinstance(key, str) and key.strip() in kept))
 
 
 async def induce(call, design, validation=None, *, reserve=None, judge=True):

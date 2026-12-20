@@ -39,6 +39,23 @@ class TieSelectionTest(unittest.TestCase):
         worse_b = run("worse b", 1, "edit", [], ["P2"])
         self.assertFalse(comparison(BASE, {"a": run("new a", 0.8, "ready", ["G1"], ["G1", "P1"]), "b": worse_b})["eligible"])
 
+    def test_a_crash_that_now_runs_but_is_still_wrong_is_no_new_violation(self):
+        crash = {"output": None, "trace": [], "elapsed_seconds": 0.0, "execution_error": "s: boom",
+                 "usage": {"calls": 0, "input_tokens": 0, "output_tokens": 0},
+                 "grade": {"score": 0, "reason": "boom", "violations": ["execution_failed"]}}
+        wrong = run("almost", 0, "edit", ["exact mismatch"])
+        base = {"c": crash, "d": run("x", 0, "edit", ["exact mismatch"])}
+        result = comparison(base, {"c": wrong, "d": run("right", 1, "ready")})
+        self.assertEqual(result["pairs"]["c"]["new_violations"], [])
+        self.assertTrue(result["eligible"])
+        # A violation added to an output that was graded before, or a graded output that now crashes, still counts.
+        base = {"c": run("old", 0, "edit", ["G1"]), "d": base["d"]}
+        self.assertFalse(comparison(base, {"c": run("new", 0, "edit", ["G1", "P1"]), "d": run("right", 1, "ready")})["eligible"])
+        self.assertFalse(comparison(base, {"c": crash, "d": run("right", 1, "ready")})["eligible"])
+        # So does one added to an output the grader read and called invalid: only a crash left nothing to grade.
+        base = {"c": run("old", 0, "invalid", ["G1"]), "d": base["d"]}
+        self.assertFalse(comparison(base, {"c": run("new", 0, "invalid", ["G1", "P1"]), "d": run("right", 1, "ready")})["eligible"])
+
     def test_a_higher_score_ranks_above_a_tie_and_readiness_above_criteria(self):
         score = comparison(BASE, {**BASE, "a": run("new a", 0.9, "edit", ["G1"], ["G1", "P1"])})
         ready = comparison(BASE, {**BASE, "a": run("new a", 0.8, "ready", ["G1"], ["G1", "P1"])})

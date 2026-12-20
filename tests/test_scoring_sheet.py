@@ -47,6 +47,16 @@ class SheetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(grade["score"])
         self.assertEqual(grade["rubric_gaps"], [])
 
+    async def test_abstention_question_matches_its_gap_after_trimming(self):
+        weighted = {**self.spec, "weights": {"G1": 0.5, "G2": 0.5}}
+        for row_question, gap in ((self.question + "\n", self.question + "\n"), (self.question, f" {self.question} ")):
+            reply = deepcopy(self.reply)
+            reply["rubric_gaps"] = [gap]
+            reply["assessments"][1]["question"] = row_question
+            call = AsyncMock(return_value=reply)
+            grade = await grade_output(call, weighted, self.case, "blue")
+            self.assertEqual((call.await_count, len(grade["rubric_gaps"])), (1, 1))
+
     async def test_validation_rejects_missing_duplicated_or_invented_dispositions(self):
         a, b = self.reply["assessments"]
         for change in ({"assessments": [a]}, {"assessments": [a, a]}, {"assessments": [a, {**b, "id": "fake"}]},

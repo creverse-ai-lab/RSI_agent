@@ -169,6 +169,9 @@ class ExampleFieldTest(unittest.IsolatedAsyncioTestCase):
         blamed = [{"items": [{"step": "write", "validity": {"status": "confirmed"}},
                              {"step": "extract", "validity": {"status": "rejected"}}]}]
         self.assertEqual(target_steps(plan, blamed), ["write"])
+        # A finding saved with a non-text step names no step; it must not stop the run.
+        stored = [{"items": [{"step": ["write"], "validity": {"status": "confirmed"}}]}]
+        self.assertEqual(target_steps(plan, stored), ["extract", "write"])
 
         def run(case, score):
             return {"grade": {"score": score, "violations": [], "readiness": "ready" if score else "edit"},

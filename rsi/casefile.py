@@ -13,6 +13,7 @@ Columns (first row):  구역 | 사례ID | 입력 | 기대값 | 검수의견 | �
 import csv
 import io
 import json
+import math
 import re
 import zipfile
 from xml.etree import ElementTree
@@ -140,6 +141,11 @@ def _text(node, ns):
 
 def read_xlsx(data):
     """Rows of the first sheet as lists of strings."""
+    return _sheet_rows(data)[0]
+
+
+def _sheet_rows(data):
+    """The first sheet's nonblank rows and their row numbers in the sheet, which may skip blank rows."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile:
@@ -160,7 +166,7 @@ def read_xlsx(data):
             raise
         except (KeyError, IndexError, StopIteration, ValueError, ElementTree.ParseError):
             raise CaseFileError("엑셀 파일에서 첫 시트를 찾을 수 없습니다.") from None
-        rows = []
+        rows, numbers, number = [], [], 0
         for row in sheet.iter(f"{ns}row"):
             cells = []
             for cell in row.iter(f"{ns}c"):
@@ -177,6 +183,8 @@ def read_xlsx(data):
                 elif value is None or value.text is None:
                     text = ""
                 elif kind == "s":
+                    if not value.text.strip().isdecimal() or int(value.text) >= len(strings):
+                        raise CaseFileError("엑셀 파일의 글자 목록이 손상되었습니다. 엑셀에서 다시 저장하세요.")
                     text = strings[int(value.text)]
                 elif kind == "b":
                     text = "true" if value.text == "1" else "false"
@@ -184,10 +192,14 @@ def read_xlsx(data):
                     text = value.text
                 cells.extend([""] * (index - len(cells) + 1))
                 cells[index] = text
+            number = int(row.get("r")) if (row.get("r") or "").isdecimal() else number + 1
+            if not any(cell.strip() for cell in cells):
+                continue  # a formatted but empty row
             rows.append(cells)
+            numbers.append(number)
             if len(rows) > MAX_ROWS + 1:
                 raise CaseFileError(f"사례는 {MAX_ROWS}행까지 읽습니다.")
-        return rows
+        return rows, numbers
 
 
 def read_csv(data):
@@ -202,7 +214,7 @@ def read_csv(data):
         rows = list(csv.reader(io.StringIO(text, newline="")))
     except csv.Error as error:
         raise CaseFileError(f"CSV 형식이 올바르지 않습니다: {error}") from None
-    if len(rows) > MAX_ROWS + 1:
+    if sum(any(cell.strip() for cell in row) for row in rows) > MAX_ROWS + 1:
         raise CaseFileError(f"사례는 {MAX_ROWS}행까지 읽습니다.")
     return rows
 
@@ -211,28 +223,52 @@ def _reject(token):
     raise ValueError(token)
 
 
+def _finite(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise CaseFileError(f"숫자 {token}는 너무 커서 읽을 수 없습니다. 글자로 쓰려면 큰따옴표로 감싸세요.")
+    return value
+
+
 def parse_value(text):
     """JSON when the cell is valid JSON, otherwise the text exactly as written."""
     try:
-        return json.loads(text, parse_constant=_reject)
+        return json.loads(text, parse_constant=_reject, parse_float=_finite)
+    except CaseFileError:
+        raise
     except ValueError:
         return text
 
 
-def parse_rows(rows):
-    """Turn sheet rows into {"design": [...], "dev": [...], "final": [...]}, plus "design_validation" when used."""
+def _cell_value(number, text):
+    try:
+        return parse_value(text)
+    except CaseFileError as error:
+        raise CaseFileError(f"{number}행: {error}") from None
+
+
+def parse_rows(rows, numbers=None):
+    """Turn sheet rows into {"design": [...], "dev": [...], "final": [...]}, plus "design_validation" when used.
+
+    `numbers` gives each row's number in the sheet when that is not its position (counted from 1)."""
     rows = [[cell if isinstance(cell, str) else "" for cell in row] for row in rows]
+    numbers = list(numbers or range(1, len(rows) + 1))
     while rows and not any(cell.strip() for cell in rows[0]):
         rows.pop(0)
+        numbers.pop(0)
     if not rows:
         raise CaseFileError("파일이 비어 있습니다.")
     columns = [_COLUMNS.get(re.sub(r"[\s_]", "", cell).lower()) for cell in rows[0]]
+    for name in set(columns) - {None}:
+        same = [rows[0][index].strip() for index, column in enumerate(columns) if column == name]
+        if len(same) > 1:
+            raise CaseFileError(f"첫 줄의 {', '.join(same)} 열은 같은 항목입니다. 하나만 남기세요.")
     missing = [name for key, name in (("split", "구역"), ("input", "입력")) if key not in columns]
     if missing:
         raise CaseFileError(f"첫 줄에 {', '.join(missing)} 열이 없습니다. 양식을 내려받아 그 열 이름을 그대로 쓰세요.")
     cases = {split: [] for split in SPLITS}
     seen = {}
-    for number, row in enumerate(rows[1:], 2):
+    for number, row in zip(numbers[1:], rows[1:]):
         cell = {name: row[index] for index, name in enumerate(columns) if name and index < len(row)}
         if not any(value.strip() for value in cell.values()):
             continue
@@ -242,19 +278,21 @@ def parse_rows(rows):
         if cell.get("input", "") == "":
             raise CaseFileError(f"{number}행: 입력이 비어 있습니다.")
         rows_of_split = cases.setdefault(split, [])
-        case = {"id": cell.get("id", "").strip() or f"{split}-{len(rows_of_split) + 1}", "input": parse_value(cell["input"])}
+        case = {"id": cell.get("id", "").strip() or f"{split}-{len(rows_of_split) + 1}",
+                "input": _cell_value(number, cell["input"])}
         if case["id"] in seen:
             raise CaseFileError(f"{number}행: 사례ID {case['id']!r}가 {seen[case['id']]}행과 겹칩니다.")
         seen[case["id"]] = number
         if cell.get("expected", "") != "":
-            case["expected"] = parse_value(cell["expected"])
+            case["expected"] = _cell_value(number, cell["expected"])
         for name in ("review", "source_id", "scope"):
             if cell.get(name, "").strip():
-                case[name] = cell[name]
+                # A source ID is matched across splits, like the case ID it may name.
+                case[name] = cell[name].strip() if name == "source_id" else cell[name]
         if cell.get("rejected", "") != "":
             if split not in ("design", "design_validation"):
                 raise CaseFileError(f"{number}행: 반려출력은 설계, 설계검증 사례에만 쓸 수 있습니다.")
-            case["rejected"] = [{"output": parse_value(cell["rejected"]),
+            case["rejected"] = [{"output": _cell_value(number, cell["rejected"]),
                                  **({"review": cell["rejected_review"]} if cell.get("rejected_review", "").strip() else {})}]
         elif cell.get("rejected_review", "").strip():
             raise CaseFileError(f"{number}행: 반려사유만 있고 반려출력이 없습니다.")
@@ -268,7 +306,7 @@ def parse_case_file(name, data):
     """Read an uploaded .csv or .xlsx in the case format."""
     lowered = name.lower()
     if lowered.endswith(".xlsx") or data[:2] == b"PK":
-        return parse_rows(read_xlsx(data))
+        return parse_rows(*_sheet_rows(data))
     if lowered.endswith(".xls"):
         raise CaseFileError("예전 엑셀 형식(.xls)은 읽지 못합니다. .xlsx나 CSV로 다시 저장하세요.")
     if lowered.endswith(".csv"):

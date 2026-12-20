@@ -148,6 +148,28 @@ class ParseTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(CaseFileError, message):
                 parse_rows(rows)
 
+    def test_two_headers_for_one_field_an_infinite_number_and_a_padded_source_are_caught(self):
+        for message, rows in {
+            "입력, input": [["구역", "입력", "input"], ["설계", "first", "second"]],
+            "3행: .*1e400": [["구역", "입력", "기대값"], ["설계", "x", "1"], ["설계", "y", "[1e400]"]],
+        }.items():
+            with self.subTest(message=message), self.assertRaisesRegex(CaseFileError, message):
+                parse_rows(rows)
+        cases = parse_rows([["구역", "입력", "source_id"], ["개발", "x", " doc-1 "]])
+        self.assertEqual(cases["dev"][0]["source_id"], "doc-1")
+
+    def test_workbook_rows_keep_their_sheet_numbers_and_only_filled_rows_count(self):
+        shared = "<si><t>구역</t></si><si><t>입력</t></si><si><t>개발</t></si><si><t>운영</t></si>"
+        head = '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>'
+        good = '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>'
+        with self.assertRaisesRegex(CaseFileError, "^5행"):
+            parse_case_file("x.xlsx", workbook(head + good + '<row r="5"><c r="A5" t="s"><v>3</v></c><c r="B5" t="s"><v>3</v></c></row>', shared))
+        styled = "".join(f'<row r="{n}"><c r="A{n}" s="1"/></row>' for n in range(3, 2600))
+        self.assertEqual(len(parse_case_file("x.xlsx", workbook(head + good + styled, shared))["dev"]), 1)
+        for index in ("99", "x", "-1"):
+            with self.subTest(index=index), self.assertRaisesRegex(CaseFileError, "엑셀"):
+                parse_case_file("x.xlsx", workbook(head + f'<row r="2"><c r="A2" t="s"><v>{index}</v></c></row>', shared))
+
     @staticmethod
     def empty_zip():
         data = io.BytesIO()

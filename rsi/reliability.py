@@ -203,7 +203,7 @@ def _assessed_violations(grade, spec):
             if cause not in ("evidence", "policy"):
                 raise ValueError("Abstention requires an evidence or policy cause")
             field = "evidence_gaps" if cause == "evidence" else "rubric_gaps"
-            if item["kind"] != "preference" and question not in grade[field]:
+            if item["kind"] != "preference" and question not in [q.strip() for q in grade[field]]:
                 raise ValueError(f"Abstention question missing from {field}")
         needs_rule = item["scoring_rule"] is None and status in ("met", "unmet")
         if needs_rule or row.get("rule_id") is not None:
@@ -268,7 +268,7 @@ def apply_weights(grade, weights):
         row = status[key]
         if row["status"] == "cannot_assess":
             field = "evidence_gaps" if row["cause"] == "evidence" else "rubric_gaps"
-            if row["question"] not in grade[field]:
+            if row["question"] not in [q.strip() for q in grade[field]]:
                 grade[field].append(row["question"])
     if total <= 0 and not (grade["rubric_gaps"] or grade["evidence_gaps"]):
         grade["rubric_gaps"].append("No weighted criterion applies to this input.")
@@ -278,6 +278,11 @@ def apply_weights(grade, weights):
     else:
         grade["score"] = sum(weights[key] for key in applicable if status[key]["status"] == "met") / total
     return grade
+
+
+def score_delta(before, after):
+    # Weighted scores are float sums: an equal-weight trade, also against a score saved earlier, is a tie.
+    return round(after - before, 9) + 0.0
 
 
 def same_output(left, right):
@@ -486,7 +491,7 @@ async def verify_pair(call, spec, case, before, after):
     if gaps:
         return {"status": "inconclusive", "reason": " | ".join(gaps), "orders": orders}
 
-    delta = grades[1]["score"] - grades[0]["score"]
+    delta = score_delta(grades[0]["score"], grades[1]["score"])
     scored_winner = "after" if delta > 0 else "before" if delta < 0 else "tie"
     expected = dict(zip(("before", "after"), map(readiness, grades)))
     winner_flipped = forward["winner"] != reverse["winner"]

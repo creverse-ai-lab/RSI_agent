@@ -323,6 +323,36 @@ class WeightedScoreTest(unittest.IsolatedAsyncioTestCase):
             arm["grade"]["applicable"] = list(WEIGHTS)
         self.assertFalse(comparison({"a": before}, {"a": after})["eligible"])
 
+    def test_the_same_output_after_a_different_execution_is_a_changed_grading_input(self):
+        before, after = graded("same", 0.5, "edit", ["G1"], ["G1"]), graded("same", 1, "ready")
+        after["trace"] = [{"id": "lookup", "op": "llm", "output": "record 7"}]
+        for arm in (before, after):
+            arm["grade"]["applicable"] = list(WEIGHTS)
+        result = comparison({"a": before}, {"a": after})
+        self.assertNotIn("rubric_gaps", result["pairs"]["a"])
+        self.assertEqual(result["improvements"], ["score", "readiness", "violations", "criteria"])
+
+    async def test_an_equal_weight_trade_is_a_tie_in_both_directions(self):
+        weights = {"A": 0.1, "B": 0.2, "C": 0.3, "D": 0.4}
+
+        def met(keys):
+            return apply_weights({"score": 0.5, "readiness": "edit", "violations": [], "rubric_gaps": [], "evidence_gaps": [],
+                                  "assessments": [{"id": k, "status": "met" if k in keys else "unmet"} for k in weights]},
+                                 weights)
+        # A stored score from before rounding meets a new one: still a tie.
+        two, one = met("AB"), met("C")
+        stored = {**two, "score": 0.1 + 0.2}
+        for old, new in ((one, two), (two, one), (stored, one), (one, stored)):
+            result = comparison({"a": {**graded("old", 0, "edit"), "grade": old}},
+                                {"a": {**graded("new", 0, "edit"), "grade": new}})
+            self.assertEqual((result["mean_gain"], result["pairs"]["a"]["delta"]), (0, 0))
+            self.assertNotIn("score", result["improvements"])
+            spec ={"metric": "semantic", "weights": weights}
+            tie = {"winner": "tie", "A": "edit", "B": "edit", "reason": "same"}
+            check = await verify_pair(mock.AsyncMock(return_value=tie), spec, {"input": "x"},
+                                      {**graded("old", 0, "edit"), "grade": old}, {**graded("new", 0, "edit"), "grade": new})
+            self.assertEqual(check["status"], "stable")
+
     def test_weights_must_cover_the_sheet_once_and_sum_to_one(self):
         rows = [{"id": key, "weight": value} for key, value in WEIGHTS.items()]
         self.assertEqual(check_weights(rows, SHEET), WEIGHTS)

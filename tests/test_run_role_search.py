@@ -4,12 +4,14 @@ import os
 import tempfile
 import unittest
 from argparse import Namespace
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from rsi.__main__ import run
 from rsi.model import PROMPT_DIR, ROLES, AzureModel
-from rsi.optimization_layers import search_fingerprint
+from rsi.optimization_layers import reusable_search, search_fingerprint
 from rsi.role_search import validate_role_search
 from rsi.store import Store
 from .test_workflow import RoleFixture
@@ -97,6 +99,21 @@ class RunRoleSearchTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 store.decide(result["id"], "approve")
 
+    async def test_the_same_command_searches_again_after_a_failed_search(self):
+        self.winner = None
+        with Store(self.db) as store:
+            failed = await self.execute(store)
+            self.winner = ("two", "medium")
+            self.calls.clear()
+            again = await self.execute(store)
+            self.assertEqual((failed["version"], again["version"], again["status"]), (1, 2, "pending"))
+            self.assertEqual(self.probes(), 4)
+            self.assertEqual(store.get(failed["id"])["status"], "search_failed")
+            # Any other status is returned as it is: a pending run is not searched or run again.
+            self.calls.clear()
+            self.assertEqual((await self.execute(store))["id"], again["id"])
+            self.assertEqual(self.calls, [])
+
     async def test_invalid_or_underfunded_search_makes_no_requests(self):
         with Store(self.db) as store:
             self.args.max_calls = 5
@@ -180,6 +197,56 @@ class RunRoleSearchTests(unittest.IsolatedAsyncioTestCase):
             self.calls.clear()
             self.assertEqual((await self.execute(store))["status"], "search_failed")
             self.assertEqual(self.probes(), 4)
+
+    async def test_a_search_that_lost_a_request_or_ran_short_is_neither_kept_nor_reused(self):
+        reply = self.reply
+
+        def missing(endpoint, key, request, timeout):
+            if request["model"] == "one" and "probe" in json.loads(request["input"].split("\n", 1)[1]):
+                body = json.dumps({"error": {"code": "DeploymentNotFound", "message": "gone"}}).encode()
+                raise HTTPError("https://example.invalid", 404, "x", {}, BytesIO(body))
+            return reply(endpoint, key, request, timeout)
+        with Store(self.db) as store:
+            with patch("rsi.model._post", side_effect=missing):
+                first = await self.execute(store)
+            statuses = {o["status"] for rows in store.get(first["id"])["checkpoint"]["rsi_model_search"]["trials"].values()
+                        for row in rows for o in row["outcomes"]}
+            self.assertEqual((first["status"], self.kept(store)), ("pending", []))
+            self.assertIn("deployment_unavailable", statuses)
+            self.manifest["project"] = "healthy"
+            self.calls.clear()
+            second = await self.execute(store)
+            self.assertEqual(self.probes(), 4)
+            [row] = self.kept(store)
+            self.assertEqual(row["run_id"], second["id"])
+            # A row kept before this rule may hold a failed request: it is read with the same test.
+            kept = json.loads(store.db.execute("SELECT report FROM role_searches").fetchone()[0])
+            kept["trials"]["R1"][0]["outcomes"][0]["status"] = "call_error"
+            store.db.execute("UPDATE role_searches SET report = ?", (json.dumps(kept),))
+            store.db.commit()
+            self.manifest["project"] = "after-old-row"
+            self.calls.clear()
+            third = await self.execute(store)
+            self.assertEqual(self.probes(), 4)
+            self.assertNotIn("reused_from", store.get(third["id"])["checkpoint"]["rsi_model_search"])
+            # A search that stopped a tier for budget is not kept either.
+            self.manifest.update(project="short", rsi_model_search={**self.manifest["rsi_model_search"],
+                                                                    "strategy": "progressive", "repeats": 5})
+            self.args.max_calls = 21
+            self.calls.clear()
+            short = await self.execute(store)
+            stops = {row["stop_reason"] for row in store.get(short["id"])["checkpoint"]["rsi_model_search"]["selection"].values()}
+            self.assertEqual(stops, {"insufficient_tier_budget"})
+            self.assertEqual([row["run_id"] for row in self.kept(store)], [third["id"]])
+
+    def test_an_invalid_optimas_trial_makes_a_search_unusable(self):
+        local = {"selection": {"R1": {"stop_reason": "profiles_exhausted"}},
+                 "trials": {"R1": [{"outcomes": [{"status": "correct"}, {"status": "wrong"}]}]}}
+        aligned = {**local, "selection": {"R1": {"basis": "keep_incumbent"}}, "local_role_search": local,
+                   "global_validation": {"runs": [{"result": {"valid": True}}, {"result": {"valid": True}}]}}
+        self.assertTrue(reusable_search(local) and reusable_search(aligned))
+        aligned["global_validation"]["runs"][1]["result"]["valid"] = False
+        self.assertFalse(reusable_search(aligned))
 
     def test_fingerprint_follows_everything_the_search_sends_and_prices(self):
         config = validate_role_search(self.manifest["rsi_model_search"])

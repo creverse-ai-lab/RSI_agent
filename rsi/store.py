@@ -162,7 +162,9 @@ class Store:
                 SELECT r.* FROM projects p JOIN runs r ON r.id = p.current_run
                 WHERE p.name = ?
             """, (project,)).fetchone()
-            if current and (manifest_hash, config_hash) == (current["manifest_hash"], current["config_hash"]):
+            # A failed role search has nothing to resume or review, so the same command searches again.
+            if (current and current["status"] != "search_failed"
+                    and (manifest_hash, config_hash) == (current["manifest_hash"], current["config_hash"])):
                 record = self.get(current["id"])
                 if current["status"] == "running":
                     if validate_baseline is not None:

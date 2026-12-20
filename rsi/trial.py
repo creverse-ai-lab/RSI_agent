@@ -1,8 +1,9 @@
 """What the candidate stages (redesign, examples, step search) share: when one may run, what a trial
 costs in requests, and how a trial pipeline is measured against the round's baseline."""
+from .frozen_pool import grading_requests
 from .joint_search import llm_steps
 from .model import BudgetExceeded, request_reserve
-from .pipeline import llm_calls
+from .pipeline import fanouts, llm_calls, seen_fanout
 
 LOCKED = {"status": "skipped", "reason": "A held rubric or frozen diagnostic fixes the pipeline under study."}
 
@@ -16,16 +17,20 @@ def has_selectable(cp):
     return any(arm["comparison"]["eligible"] for arm in cp["candidates"].values())
 
 
-def case_cost(spec, pipeline, *, spare=0, floor=0):
-    """Nominal requests for one case, including one repair attempt and a semantic grade."""
+def case_cost(spec, pipeline, *, spare=0, floor=0, fanout=None):
+    """Nominal requests for one case, including one repair attempt and a semantic grade.
+
+    `fanout` gives an `each` step's request count by step id; without it such a step counts once."""
     steps = pipeline["steps"]
+    fanout = fanout or {}
     retry = 0
     for index, writer in enumerate(steps):
         if gates := writer.get("revise_on_rejection"):
             last_gate = max(i for i, step in enumerate(steps) if step["id"] in gates)
-            retry = sum(llm_calls(step) for step in steps[index:last_gate + 1])
+            retry = sum(llm_calls(step, fanout.get(step["id"], 1)) for step in steps[index:last_gate + 1])
             break
-    return max(llm_steps(pipeline), floor) + retry + spare + int(spec.get("metric") == "semantic")
+    calls = sum(llm_calls(step, fanout.get(step["id"], 1)) for step in steps) if fanout else llm_steps(pipeline)
+    return max(calls, floor) + retry + spare + int(spec.get("metric") == "semantic")
 
 
 def final_reserve(manifest, per_case):
@@ -33,12 +38,25 @@ def final_reserve(manifest, per_case):
     return len(manifest["final"]) * 2 * per_case
 
 
-def final_evaluation_cost(manifest, spec, initial, working):
-    """Nominal TASK, single-grade and blind pair requests for final verification."""
-    per_case = case_cost(spec, initial)
-    if initial != working:
-        per_case += case_cost(spec, working) + 2 * int(spec["metric"] == "semantic")
-    return len(manifest["final"]) * per_case
+def final_evaluation_cost(manifest, spec, initial, working, runs=(), *, compared=None):
+    """Nominal TASK, single-grade and blind pair requests for final verification, and the grades of the labelled
+    controls that follow it.
+
+    An `each` step counts one request per element of its list on each final input (see `fanouts`); a list that
+    depends on a model output counts as the largest fan-out the traces of `runs` showed. `compared` counts `working`
+    as a pipeline other than `initial` (a candidate of its size) even when the two are equal."""
+    seen = seen_fanout(runs)
+
+    def cost(plan, case):
+        each = any("each" in step for step in plan["steps"])
+        return case_cost(spec, plan, fanout=fanouts(plan, case["input"], seen) if each else None)
+    total = 0
+    compared = initial != working if compared is None else compared
+    for case in manifest["final"]:
+        total += cost(initial, case)
+        if compared:
+            total += cost(working, case) + 2 * int(spec["metric"] == "semantic")
+    return total + grading_requests(spec, manifest.get("frozen_controls", []))
 
 
 def left(call, default=None, *, reserve=0):

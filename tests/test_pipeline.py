@@ -108,6 +108,29 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(cheaper["eligible"])
         self.assertEqual(cheaper["task_calls"], 1)
 
+    async def test_odd_retry_headers_and_raw_read_errors_are_retried(self):
+        import ssl
+        reply = {"model": "gpt-6.1-sol", "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 2},
+                 "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps({"x": 3})}]}]}
+        delays = []
+
+        async def sleep(delay):
+            delays.append(delay)
+        # A failure while reading the answer is not wrapped in URLError by urllib.
+        for failure in (HTTPError("https://x", 429, "busy", {"Retry-After": "\u00b2"}, None),
+                        ssl.SSLEOFError(8, "EOF occurred in violation of protocol"), OSError(65, "No route to host")):
+            with self.subTest(failure=type(failure).__name__), patch.dict(os.environ, {
+                    "AZURE_OPENAI_ENDPOINT": "https://test.openai.azure.com", "AZURE_OPENAI_API_KEY": "unused"}), \
+                    patch("rsi.model._post", side_effect=[failure, reply]), patch("rsi.model.asyncio.sleep", sleep):
+                model = AzureModel(max_calls=2)
+                self.assertEqual(await model("R1", {}), {"x": 3})
+                self.assertEqual(model.stats["attempts"], 2)
+        self.assertEqual(delays, [2, 2, 2])
+        with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://test.openai.azure.com",
+                                     "AZURE_OPENAI_API_KEY": "unused"}), patch("rsi.model._post", side_effect=[reply]):
+            with self.assertRaises(BudgetExceeded):
+                await AzureModel(max_calls=0)("R1", {})
+
     async def test_budget_applies_to_retries_and_parallel_tasks(self):
         calls = []
         post_threads = []

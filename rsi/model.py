@@ -428,8 +428,10 @@ class AzureModel:
                     if err.code not in {429, 500, 502, 503, 504} or attempt == attempt_limit:
                         raise RuntimeError(_http_message(err, self._key, failure)) from None
                     wait = err.headers.get("Retry-After", "")
-                    delay = min(int(wait), 60) if wait.isdigit() else 2 ** attempt
-                except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError):
+                    delay = min(int(wait), 60) if wait.isascii() and wait.isdigit() else 2 ** attempt
+                # urllib wraps what fails while connecting in URLError; a failure while reading the answer
+                # (ssl.SSLError, a reset or a timeout) arrives as the raw OSError. _post raises no other OSError.
+                except (OSError, http.client.HTTPException):
                     if attempt == attempt_limit:
                         raise RuntimeError(f"Azure connection failed after {attempt_limit} attempt(s)") from None
                     delay = 2 ** attempt

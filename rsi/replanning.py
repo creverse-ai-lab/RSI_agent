@@ -1,6 +1,7 @@
 """Try one independently reviewed alternative when a confirmed repair is blocked."""
 from copy import deepcopy
 
+from .model import BudgetExceeded
 from .pipeline import OPS, dependencies, structure_locked
 from .preservation import merge_preservation, path_identities, path_identity, reviewed_preservation
 
@@ -64,7 +65,7 @@ async def alternative_route(call, spec, case, pipeline, run, item, route, contra
     remaining = getattr(call, "remaining", None)
     try:
         if isinstance(remaining, int) and remaining < 5 + reserve:
-            raise ValueError("Too few requests for replanning, scope review, R5, patch and audit")
+            raise BudgetExceeded("Too few requests for replanning, scope review, R5, patch and audit")
         response = await call("R6", {"mode": "replan_blocked_item", "guide": spec["guide"],
                               "id": item["id"], "finding": blind_allegation(item, case, run).get("claim", item["step"]),
                               "blocked_plan": item["repair_plan"],

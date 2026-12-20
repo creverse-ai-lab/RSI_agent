@@ -42,7 +42,7 @@ from .store import Store
 from .trial import final_evaluation_cost
 from .v2_cost import _actual_usage, _meta_usage, _spent, cost_saving
 from .workflow import (DEFAULT_PATIENCE, DEFAULT_POLICY, QUALITY_SIGNALS, baseline_pipeline, build_graph, comparison, digest,
-                       evaluate, metrics, pair_checks, policy_choice, validate_manifest)
+                       evaluate, metrics, pair_checks, policy_choice, round_reserve, validate_manifest)
 
 MAX_PHASES = 3
 MAX_PHASE_ROUNDS = 5
@@ -870,11 +870,12 @@ def _decision_input_digest(incident):
 
 
 async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, patience, reserve, *, changes=(),
-                 cost_repeats=0, save=lambda change: None, memory=None, check_memory=lambda: None):
+                 cost_repeats=0, save=lambda change: None, memory=None, check_memory=lambda: None, next_round=0):
     """At most one proposed change to one module. Returns its record; `to_version` is set only on adoption.
 
     `memory` (rsi.policy_memory) holds verified changes of other runs. They only inform this one proposal.
     `check_memory` raises ValueError once a source of it was decided against or altered.
+    `next_round` is what must remain for the next phase to start a round (rsi.workflow.round_reserve), None if it cannot.
     """
     number = phase["phase"]
     found = decisions(number, rounds_log)
@@ -905,6 +906,12 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
     if not any(name in task.get("meta_modules", MODULES) for task in tasks for name in citable):
         # Any proposal would be held at its benchmark stage, so it is not requested.
         return close("held", "no_benchmark", f"No independent benchmark task applies to {', '.join(citable)}.")
+    remaining = getattr(call, "remaining", None)
+    if next_round is None or isinstance(remaining, int) and remaining < next_round + 1:
+        # A change could only be tried in a round that the remaining requests cannot start.
+        return close("skipped", "insufficient_budget", "No development case can be scheduled in the next phase."
+                     if next_round is None else f"{remaining} requests remain; the proposal needs 1 and the next "
+                     f"phase {next_round} to start a round.")
     # The latest decisions describe the policy's remaining problems best.
     citable = {name: rows[-MAX_INCIDENTS:] for name, rows in citable.items()}
     shown, offers = [], {}
@@ -1272,7 +1279,7 @@ async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROU
                                         "stop": stop, "rounds": len(cp["rounds"]), "remaining_requests": call.remaining,
                                         "dev_mean_score": metrics(cp["runs"])["mean_score"]})
                 _roll_back(state, cp["rounds"])
-                reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
+                reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"], cp["runs"].values())
                 if stop in CONTINUE and call.remaining <= reserve:
                     state["phases"][-1]["stop"] = stop = "budget"
                 state["stage"] = "layer2" if len(state["phases"]) < phases and stop in CONTINUE else "final"
@@ -1290,10 +1297,11 @@ async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROU
 
                     state["stage"] = "testing_policy"
                     save()
-                    reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
+                    reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"], cp["runs"].values())
                     change = await layer2(call, state["policies"], state["phases"][-1], cp["rounds"], tasks, bench_call,
                                           rounds, patience, reserve, changes=state["changes"], cost_repeats=cost_repeats,
-                                          save=save, memory=memory, check_memory=check_memory)
+                                          save=save, memory=memory, check_memory=check_memory,
+                                          next_round=round_reserve(manifest, cp))
                 state.pop("pending_change", None)
                 state["changes"].append(change)
                 if change["status"] == "adopted":

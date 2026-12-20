@@ -12,7 +12,7 @@ from urllib.error import HTTPError
 from rsi.__main__ import run as run_project
 from rsi.model import AzureModel, PROMPT_DIR, ROLES
 from rsi.store import Store
-from rsi.usage import list_cost, meter, price_rates, token_counts
+from rsi.usage import list_cost, meter, price_rates, token_counts, usage_scope
 from .test_workflow import RoleFixture
 
 
@@ -101,6 +101,20 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((total["attempts"], total["attempts_without_usage"]), (5, 0))
             self.assertEqual(total["attempts_without_reasoning_breakdown"], 0)
             self.assertAlmostEqual(total["estimated_cost_usd"], cost)
+
+    def test_the_criteria_review_and_regression_checks_belong_to_setup(self):
+        for phase in ("specify", "axis_review", "baseline", "learn_checks"):
+            self.assertEqual(usage_scope({"phase": phase, "rounds": []}), "setup")
+        self.assertEqual(usage_scope({"phase": "swarm", "rounds": []}), "round:1")
+
+    def test_one_price_has_one_text_and_common_spellings_keep_theirs(self):
+        for spellings, text in ((("10", "10.0", "1e1", 10, 10.0), "10"), (("0.10", "0.1", 0.1, "1E-1"), "0.1"),
+                                (("2.5", "2.50", 2.5), "2.5"), (("0", "0.000", "-0"), "0"), (("12", "0.2"), None)):
+            for value in spellings:
+                self.assertEqual(price_rates([value, 1, 1])["uncached_input"], text or str(value))
+        from rsi.parameters import read_profiles
+        sheet = {"model_tariffs": {"m": {"rates": {"uncached_input": 1.0, "cached_input": "1", "output": 1e0}}}}
+        self.assertEqual(read_profiles([sheet], "m")[1]["m"]["rates"], price_rates(["1", "1", "1"]))
 
     def test_list_cost_prices_every_input_token_as_uncached(self):
         row = meter(1000, 600, 300, 10, threshold=None)

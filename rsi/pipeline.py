@@ -15,7 +15,7 @@ import jmespath
 from jmespath.exceptions import JMESPathError
 
 from .model import BudgetExceeded, step_parameters
-from .sandbox import check_source, check_tests, run_calls
+from .sandbox import check_source, check_tests, run_calls, run_calls_now
 
 
 OPS = {"llm", "select", "strip", "join", "replace", "expr", "code"}
@@ -177,9 +177,60 @@ def structure_locked(spec):
     return spec.get("pipeline_form") == "preserve"
 
 
-def llm_calls(step):
-    """Lower bound of TASK requests one execution of this step makes."""
-    return step.get("samples", 1) if step["op"] == "llm" else 0
+def llm_calls(step, fanout=1):
+    """TASK requests one execution of this step makes when its `each` list has `fanout` elements."""
+    if step["op"] != "llm":
+        return 0
+    return step.get("samples", fanout if "each" in step else 1)
+
+
+def seen_fanout(runs):
+    """The largest fan-out of an `each` llm step in these runs' traces, at least 1."""
+    return max([1, *(step.get("calls", 1) for run in runs for step in run.get("trace", [])
+                     if step.get("op") == "llm" and "each" in step)])
+
+
+def _offline(step, values):
+    sources = {name: values[name] for name in step["sources"]}
+    when = step.get("when")
+    if when is not None:
+        held = _expression(when["test"]).search(values[when["on"]])
+        if held is None or held is False or held in ("", [], {}):
+            return values[when["else"]]
+    batches = [sources]
+    if "each" in step:
+        elements = sources[step["each"]]
+        if not isinstance(elements, list) or len(elements) > MAX_FANOUT:
+            raise ValueError("each needs a short list")
+        batches = [{**sources, step["each"]: element} for element in elements]
+    if step["op"] == "code":
+        rows = run_calls_now(step["arg"], [list(inputs.values()) for inputs in batches])
+        if any("error" in row for row in rows):
+            raise ValueError("code failed")
+        outputs = [row["ok"] for row in rows]
+    else:
+        outputs = [_tool(step["op"], step["arg"], list(inputs.values())) for inputs in batches]
+    return outputs if "each" in step else outputs[0]
+
+
+def fanouts(pipeline, case_input, seen=1):
+    """TASK requests of every `each` llm step on this input, by step id. Steps no model output feeds are run here
+    without a request, so a list they produce is counted exactly; any other list counts as `seen`. Only the counts
+    leave this function: held-out inputs pass through it for the final-evaluation reserve."""
+    values, counts = {"input": case_input}, {}
+    for step in pipeline["steps"]:
+        if step["op"] == "llm":
+            if "each" in step:
+                elements = values.get(step["each"])
+                counts[step["id"]] = (min(len(elements), MAX_FANOUT) if step["each"] in values and isinstance(elements, list)
+                                      else seen)
+            continue
+        if all(name in values for name in dependencies(step)):
+            try:
+                values[step["id"]] = _offline(step, values)
+            except (ValueError, TypeError, ArithmeticError, JMESPathError, RecursionError):
+                pass
+    return counts
 
 
 def trace_task_calls(trace):

@@ -128,6 +128,26 @@ class ParameterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["trials"][1]["correct"], 0)
         self.assertEqual(result["role_parameters"], {})
 
+    async def test_a_rate_limited_sample_is_no_cheap_measurement(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        cfg = {**self.config, "min_accuracy": 0.5, "cases": [*self.cases, {**self.cases[0], "payload": {"question": "again"}}],
+               "candidates": [{"model": "ordinary", "reasoning_effort": "low"}, {"model": "compact", "reasoning_effort": "low"}]}
+        limited = []
+
+        def post(_, __, request, ___):
+            if request["model"] == "compact" and not limited:
+                limited.append(request)
+                raise HTTPError("https://test.invalid", 429, "x", {"Retry-After": "0"}, BytesIO(b"{}"))
+            return self.response(request)
+
+        with patch("rsi.model._post", side_effect=post):
+            report = await calibrate(cfg, env_file=None, max_calls=4)
+        ordinary, compact = report["trials"]
+        self.assertEqual((compact["correct"], compact["mean_usd_upper"]), (1, ordinary["mean_usd_upper"]))
+        self.assertIn("429", compact["outcomes"][0]["error"])
+        self.assertEqual(report["role_parameters"]["R6"]["model"], "ordinary")
+
     async def test_validate_entire_experiment_before_dispatch(self):
         with patch("rsi.model._post") as post:
             for spec, limit in [

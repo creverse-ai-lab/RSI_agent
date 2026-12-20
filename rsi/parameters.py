@@ -111,10 +111,14 @@ async def measure_case(role, case, cfg, threshold, env_file):
         on_metered_usage=record,
     )
     try:
-        response = await client(role, case["payload"])
+        # One attempt: a retry would need a second request, and its refusal would hide the provider's error.
+        response = await client.validation_call(role, case["payload"], cfg)
         result = {"correct": matches(response, case["checks"])}
-    except (ValueError, RuntimeError, OSError) as err:
+    except ValueError as err:
+        # A reply that arrived, also one cut short (IncompleteResponse), was billed and counts in the mean cost.
         result = {"correct": False, "error": str(err)}
+    except (RuntimeError, OSError) as err:
+        result = {"correct": False, "error": str(err), "unanswered": True}
     return result, row
 
 
@@ -135,8 +139,10 @@ async def _measure_tier(role, cases, options, repeats, prices, quality, ceiling,
     for cfg, outcomes, ledger in zip(options, samples, measured):
         usage = usage_totals(ledger, prices[cfg["model"]]["rates"])
         correct = sum(x["correct"] for x in outcomes)
-        bounds = usage["estimated_cost_range_usd"]
-        upper = bounds["max"] / len(outcomes) if bounds else None
+        # A request that got no reply (a 429 is recorded at zero tokens) is no measurement of a reply's cost.
+        answered = [row for row, x in zip(ledger, outcomes) if not x.get("unanswered")]
+        bounds = usage_totals(answered, prices[cfg["model"]]["rates"])["estimated_cost_range_usd"] if answered else None
+        upper = bounds["max"] / len(answered) if bounds else None
         eligible = (
             correct / len(outcomes) >= quality
             and upper is not None

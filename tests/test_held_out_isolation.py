@@ -91,9 +91,25 @@ class RoleCaseTest(unittest.TestCase):
         check_held_out_role_cases(self.manifest({"note": FINAL["text"], "case": {"id": "held-out", "input": DESIGN}},
                                                 {"input": {"text": FINAL["text"], "extra": 1}}, {"input": FINAL["text"]}))
 
+    def test_an_empty_object_or_array_in_a_payload_is_no_copy_of_an_empty_input(self):
+        from rsi.policy_memory import _calibration
+        for empty in ([], {}):
+            source = {**trim(), "final": [{"id": "held-out", "input": empty, "expected": 0}]}
+            payload = {"mode": "plan", "prior_repairs": [], "experiment": {}, "items": [{"id": "i1"}]}
+            with self.subTest(empty=empty):
+                validate_manifest({**source, "rsi_model_search": searching(payload)})
+                self.assertNotIn(digest(empty), _calibration({**trim(), "rsi_model_search": searching(payload)}))
+        with self.assertRaisesRegex(ValueError, "role_cases repeats"):
+            validate_manifest({**trim(), "final": [{"id": "held-out", "input": [0], "expected": 0}],
+                               "rsi_model_search": searching({"items": [0]})})
+        task = {"project": "bench", "guide": "Count.", "metric": "exact", "pipeline": trim()["pipeline"],
+                "design": [], "dev": [{"id": "dev-0", "input": [], "expected": 0}],
+                "final": [{"id": "final-0", "input": [1], "expected": 1}]}
+        validate_v2({**trim(), "rsi_model_search": searching({"mode": "plan", "prior_repairs": []})}, [task], 1, 1)
+
     def test_optimas_validation_shares_no_role_case_input_but_may_reuse_local_ids(self):
         def layers(target, validation):
-            return resolve_layers({**target, "optimization_layers": {"optimas": {"validation_project": validation}}})
+            return validate_manifest({**target, "optimization_layers": {"optimas": {"validation_project": validation}}})
 
         validation = trim()
         validation.update(project="other", pipeline={"steps": [{"id": "draft", "op": "select", "sources": ["input"], "arg": "text"}]})
@@ -243,6 +259,33 @@ class CrossProjectTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "of project 'm'"):
                 await run_v2(call, manifest, store, run, phases=1, rounds=1, tasks=[meta], bench_call=Learner)
             self.assertEqual(call.calls, [])
+
+    def test_a_malformed_target_gets_the_same_message_with_optimas(self):
+        for change, message in (({"dev": [{"id": "leading"}]}, "dev cases need id and input"),
+                                ({"design": None}, "design must contain evaluation cases"),
+                                ({"final": ["x"]}, "final cases need id and input")):
+            for layers in ({}, {"rsi_model_search": ["one"], "optimization_layers": {"optimas": True}}):
+                with self.subTest(change=change, layers=layers), self.assertRaisesRegex(ValueError, message):
+                    validate_manifest({**trim(), **change, **layers})
+
+    async def test_a_stored_run_the_validation_project_check_now_refuses_can_still_be_decided(self):
+        from rsi.session import decide, open_checkpointer, run_to_review
+        from .test_graph_structure import trim_manifest
+        validation = {"project": "roles-check", "guide": "Trim.", "metric": "exact", "design": [],
+                      "pipeline": with_examples({"text": " held "}),
+                      "dev": [{"id": "rv-dev", "input": {"text": " other "}, "expected": "other"}],
+                      "final": [{"id": "rv-final", "input": {"text": " held "}, "expected": "held"}]}
+        manifest = {**trim_manifest(), "rsi_model_search": ["one"],
+                    "optimization_layers": {"optimas": {"validation_project": validation}}}
+        with self.assertRaisesRegex(ValueError, "worked example repeats"):
+            validate_manifest(manifest)
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            run_id = store.begin("test", manifest, {"rounds": 2})["id"]
+            with mock.patch("rsi.workflow.check_held_out_examples", lambda *_a, **_k: None):  # as an earlier version accepted it
+                async with open_checkpointer(store.path) as saver:
+                    graph = build_graph(RoleFixture(), manifest, store, run_id, None, 2, checkpointer=saver)
+                    self.assertIsNotNone(await run_to_review(graph, run_id, {}, persistent=True))
+            self.assertEqual((await decide(store, store.path, run_id, "approve"))["status"], "approved")
 
     async def test_r7_examples_are_refused_for_the_held_out_inputs_of_every_project_of_the_run(self):
         target, meta = punctuation("t", "a--", "b.."), punctuation("m", "c--", "d..")

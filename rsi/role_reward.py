@@ -141,8 +141,11 @@ async def align_roles(report, incumbent, evaluate, attempts_per_role):
             champion = {"parameters": start, "features": incumbent_features, **incumbent_cost,
                         "result": await evaluate(dict(working))}
             observations = [champion]
+            if not champion["result"]["valid"]:
+                # Every comparison with an invalid incumbent trial is invalid_validation, so none is bought.
+                info["stop_reason"] = "invalid_incumbent_validation"
         selection_basis = "keep_incumbent"
-        for _ in range(min(attempts_per_role, len(options))):
+        for _ in range(min(attempts_per_role, len(options)) if "stop_reason" not in info else 0):
             def rank(option):
                 reward = sum(w * f for w, f in zip(weights, option["features"]))
                 return reward, option["parameters"] == local

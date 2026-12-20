@@ -63,8 +63,7 @@ def _shares_data(one, other):
                 or named(theirs, ("source_id",)) & named(mine, ("case_id",)))
 
 
-def _validation(raw, target):
-    from .workflow import validate_manifest
+def _validation(raw):
     if raw is True:
         raw = {}
     if not isinstance(raw, dict) or raw.keys() - {"validation_project", "max_trials_per_role", "calls_per_trial"}:
@@ -73,13 +72,26 @@ def _validation(raw, target):
     if (not isinstance(project, dict) or project.get("metric") != "exact" or
             {"optimization_layers", "rsi_model_search", "joint_search"} & project.keys()):
         raise ValueError("Use an independent exact validation_project without nested search")
-    validate_manifest(project)
-    if _shares_data(project, target):
-        raise ValueError("Optimas validation examples overlap the target project")
     n, limit = raw.get("max_trials_per_role", 2), raw.get("calls_per_trial", 32)
     if type(n) is not int or n < 1 or type(limit) is not int or limit < 2:
         raise ValueError("Optimas needs positive max_trials_per_role and calls_per_trial >= 2")
     return {"validation_project": project, "max_trials_per_role": n, "calls_per_trial": limit}
+
+
+def check_validation_project(manifest):
+    """The validation project's own cases, and that it shares no data with the target.
+
+    rsi.workflow.validate_manifest asks this once the target's own cases passed, so a malformed target gets the
+    message it gets without Optimas. It is not in resolve_layers: a stored run is rebuilt to be decided or reviewed
+    under the checks it was started with.
+    """
+    from .workflow import validate_manifest
+    if not layer_enabled(manifest, "optimas"):
+        return
+    project = manifest["optimization_layers"]["optimas"]["validation_project"]
+    validate_manifest(project)
+    if _shares_data(project, manifest):
+        raise ValueError("Optimas validation examples overlap the target project")
 
 
 def check_role_validation(manifest):
@@ -132,7 +144,7 @@ def resolve_layers(manifest):
     if optimas is not False:
         if "rsi_model_search" not in result:
             raise ValueError("optimas requires rsi_model_search with role candidate models")
-        optimas = _validation(optimas, result)
+        optimas = _validation(optimas)
         result["optimization_layers"] = {**layers, "optimas": optimas}
     return result
 
@@ -171,6 +183,7 @@ class _ValidationClient:
         self.limit = limit
         self.called = Counter()
         self.failed = []
+        self.request_failed = False
 
     @property
     def remaining(self):
@@ -185,6 +198,7 @@ class _ValidationClient:
             return await self.client.validation_call(role, payload, profile, forms=self.forms)
         except (ValueError, RuntimeError, OSError) as error:
             self.failed.append(str(error))
+            self.request_failed |= isinstance(error, (RuntimeError, OSError)) and not isinstance(error, BudgetExceeded)
             raise
 
     async def __call__(self, role, payload):
@@ -231,16 +245,19 @@ async def _global_trial(project, profiles, model, cap):
                   if row.get("route") == "error"]
         return {"scores": scores, "valid": len(scores) == len(project["final"]) and not (client.failed or errors),
                 "release_blocked": checkpoint["release_blocked"], "called": dict(client.called),
-                "reasons": [*final.get("release_reasons", []), *client.failed, *errors]}
+                "reasons": [*final.get("release_reasons", []), *client.failed, *errors],
+                **({"request_failed": True} if client.request_failed else {})}
     except (KeyError, ValueError, RuntimeError, OSError) as error:
         return {"scores": {}, "valid": False, "release_blocked": True,
-                "called": dict(client.called), "reasons": [str(error), *client.failed]}
+                "called": dict(client.called), "reasons": [str(error), *client.failed],
+                **({"request_failed": True} if client.request_failed else {})}
 
 
 async def validate_role_changes(manifest, report, incumbent, model, save_state, state, setup=2):
     from .role_reward import align_roles
     cfg = manifest["optimization_layers"]["optimas"]
     trials = dict(state or {})
+    lost = []  # Trials a failed request voided: reported, but run again on resume rather than read back.
 
     async def evaluate(profiles):
         key = _key(profiles)
@@ -250,13 +267,16 @@ async def validate_role_changes(manifest, report, incumbent, model, save_state, 
             # Its R7 must not show the target's held-out inputs either.
             with held_elsewhere(manifest):
                 trial = await _global_trial(cfg["validation_project"], profiles, model, cfg["calls_per_trial"])
+            if trial.get("request_failed"):
+                lost.append({"profiles": dict(profiles), "result": trial})
+                return trial
             trials[key] = {"profiles": dict(profiles), "result": trial}
             save_state(dict(trials))
         return trials[key]["result"]
 
     aligned = await align_roles(report, incumbent, evaluate, cfg["max_trials_per_role"])
     return {**aligned, "global_validation": {"project": cfg["validation_project"]["project"],
-            "metric": "exact", "runs": list(trials.values())}}
+            "metric": "exact", "runs": [*trials.values(), *lost]}}
 
 
 def _code_version():
@@ -274,6 +294,16 @@ def search_fingerprint(model, manifest, config, incumbent):
                  "code": _code_version()})
 
 
+def reusable_search(report):
+    """Only a search that ran to its end is reused: no role stopped for budget, no probe was a failed request or met
+    a missing deployment, and every Optimas validation trial is valid. Read back too, for rows kept before this rule."""
+    local = report.get("local_role_search", report)
+    return (all(row.get("stop_reason") != "insufficient_tier_budget" for row in local["selection"].values())
+            and not any(outcome["status"] in ("call_error", "deployment_unavailable", "skipped_unavailable")
+                        for rows in local["trials"].values() for row in rows for outcome in row["outcomes"])
+            and all(run["result"]["valid"] for run in report.get("global_validation", {}).get("runs", [])))
+
+
 async def configure_run_roles(model, manifest, store, record, config, weighted=False):
     """Choose the RSI role profiles once per run. The phase stays rsi_model_search when no profile qualifies.
 
@@ -289,7 +319,8 @@ async def configure_run_roles(model, manifest, store, record, config, weighted=F
     fingerprint = search_fingerprint(model, manifest, config, incumbent)  # Before the search changes the profiles.
     progress = cp.get("role_search_observations", {})
     report = cp.get("rsi_model_search")
-    if report is None and not progress and config["reuse"] and (kept := store.role_search(fingerprint)):
+    if (report is None and not progress and config["reuse"] and (kept := store.role_search(fingerprint))
+            and reusable_search(kept["report"])):
         # An earlier run finished this search with the same inputs, so its result is used without a request.
         report = {**kept["report"], "reused_from": {"run_id": kept["run_id"], "created_at": kept["created_at"]}}
         model.role_parameters.update(report["role_parameters"])
@@ -335,5 +366,6 @@ async def configure_run_roles(model, manifest, store, record, config, weighted=F
     model.role_parameters.update(report["role_parameters"])
     cp.update(phase="specify", effective_role_parameters=dict(model.role_parameters))
     store.save(run_id, cp)
-    store.keep_role_search(fingerprint, run_id, report)
+    if reusable_search(report):
+        store.keep_role_search(fingerprint, run_id, report)
     return cp

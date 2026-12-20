@@ -55,7 +55,8 @@ def price_rates(values, cache_write=None):
         raise ValueError("Pricing requires three nonnegative finite USD rates per million tokens") from error
     if len(rates) != len(keys) or any(not r.is_finite() or r < 0 for r in rates):
         raise ValueError("Pricing requires three nonnegative finite USD rates per million tokens")
-    return dict(zip(keys, map(str, rates)))
+    # One text per value (10, 10.0 and 1e1 are one price): no exponent and no trailing fractional zeros.
+    return dict(zip(keys, (format((rate + 0).normalize(), "f") for rate in rates)))
 
 
 def usage_scope(checkpoint):
@@ -66,7 +67,8 @@ def usage_scope(checkpoint):
         return f"policy:{current_phase(checkpoint)}"
     if phase in ("rsi_model_search", "role_validation"):
         return phase
-    if phase in (None, "specify", "baseline"):
+    # The criteria review and the regression checks come once, between specify and the first round.
+    if phase in (None, "specify", "axis_review", "baseline", "learn_checks"):
         return "setup"
     if phase in ("finalize", "freeze_pool", "pool_select", "generate_controls", "score_controls",
                  "pool_audit", "review"):

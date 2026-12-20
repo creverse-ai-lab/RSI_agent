@@ -66,3 +66,26 @@ class ImportTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImportBudgetTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_retried_request_still_leaves_the_corrected_proposal(self):
+        import io
+        import json
+        import os
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from rsi.__main__ import import_model
+
+        def answer(content):
+            return {"model": "m", "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 2},
+                    "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(content)}]}]}
+
+        async def no_sleep(_):
+            pass
+        replies = [HTTPError("https://x", 503, "busy", {"Retry-After": "0"}, io.BytesIO(b"{}")),
+                   answer(reply([{"id": "broken"}])), answer(reply())]
+        with patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://test.invalid", "AZURE_OPENAI_API_KEY": "k"}), \
+                patch("rsi.model._post", side_effect=replies), patch("rsi.model.asyncio.sleep", no_sleep):
+            result = await import_pipeline(import_model(None, "m"), SOURCE)
+        self.assertEqual(result["pipeline"], {"steps": STEPS})

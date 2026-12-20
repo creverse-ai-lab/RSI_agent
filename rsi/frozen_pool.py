@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from copy import deepcopy
 
+from .model import BudgetExceeded
 from .reliability import check_grade, grade_error, grade_output, readiness, semantic_spec
 
 
@@ -133,6 +134,13 @@ def _select(outputs, grades):
     return {"status": "chosen" if distinct > 1 else "single_output", "selected": top}
 
 
+def grading_requests(spec, pool):
+    """Requests select_frozen_pool sends for these rows: a reference and a current grade per distinct output."""
+    if spec.get("metric") == "exact":
+        return 0
+    return 2 * sum(len({_fingerprint(output) for output in row["outputs"].values()}) for row in pool)
+
+
 async def select_frozen_pool(call, spec, pool):
     """Lock both blinded arms before independent labels or expected control outcomes are read."""
     cases = _public_rows(pool)
@@ -153,7 +161,7 @@ async def select_frozen_pool(call, spec, pool):
                 return grade
             return await grade_output(call, semantic_spec(spec) if arm == "reference" else spec, case, output)
         except Exception as error:
-            return grade_error(error)
+            return {**grade_error(error), **({"budget_exhausted": True} if isinstance(error, BudgetExceeded) else {})}
 
     panels = {"reference": {}, "current": {}}
     for case in cases:

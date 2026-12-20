@@ -294,9 +294,10 @@ class CommandTest(unittest.TestCase):
 
     def test_no_qualified_role_profile_ends_the_run_before_the_graph(self):
         self.good = "absent"
-        for _ in range(2):  # Asking again reads the stored failure.
+        for attempt in (1, 2):  # A failed search has nothing to resume: the same command starts a new version.
             report = self.v2({**USER, **SEARCH}, "--max-calls", 300, code=2)
-            self.assertEqual((report["status"], report["final_status"], len(self.sent)), ("search_failed", "role_search_failed", 2))
+            self.assertEqual((report["status"], report["final_status"], report["version"], len(self.sent)),
+                             ("search_failed", "role_search_failed", attempt, 2 * attempt))
         self.assertNotIn("v2", report)
 
 

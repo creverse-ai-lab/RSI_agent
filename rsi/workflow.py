@@ -23,7 +23,7 @@ from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_c
                           select_frozen_pool, validate_frozen_pool)
 from .joint_search import (apply_cost_objective, effective_id, hierarchical_variants, joint_rank, llm_steps, profile_variants,
                            validate_joint_search)
-from .optimization_layers import layer_enabled, resolve_layers, role_validation
+from .optimization_layers import check_validation_project, layer_enabled, resolve_layers, role_validation
 from .profile_guard import guard_task_profiles
 from .regression_checks import learn_regression_checks, regression_failures
 from .role_search import check_held_out_role_cases, validate_role_search
@@ -173,6 +173,7 @@ def validate_manifest(data):
         validate_pipeline(data["pipeline"])
         check_held_out_examples(data["pipeline"], data)
     check_held_out_role_cases(data)
+    check_validation_project(data)
 
 
 async def evaluate(call, spec, pipeline, cases):
@@ -451,6 +452,28 @@ MAX_ROUNDS = 10
 DEFAULT_PATIENCE = 2
 
 
+UNVERIFIED_FOR_BUDGET = "Insufficient requests for candidate verification."
+
+
+def round_reserve(manifest, cp, queued=None):
+    """Requests that must remain for a round to start, or None when no case can be scheduled. A round is worth
+    starting only if a candidate it finds can be adopted: at least an overview and a routing decision per scheduled
+    case, the candidate's development run and blind pair checks, a grade spare, and the final evaluation that
+    compares it with the initial pipeline. The candidate is counted at the current pipeline's size. rsi.v2 asks it
+    too before it buys a policy proposal for the next phase."""
+    dev = manifest["dev"]
+    held = cp.get("held_scopes", [])
+    active = [case for case in dev if case.get("scope") not in held] if held else dev
+    if queued is None:
+        queued = min(manifest.get("case_slots_per_round", len(dev)), len(active))
+    if not queued:
+        return None
+    spec, semantic = cp["spec"], int(cp["spec"]["metric"] == "semantic")
+    final = final_evaluation_cost(manifest, spec, cp["initial"], cp["pipeline"],
+                                  [*cp.get("runs", {}).values(), *cp.get("initial_dev", {}).values()], compared=True)
+    return final + semantic + 2 * queued + len(active) * case_cost(spec, cp["pipeline"]) + 2 * len(dev) * semantic
+
+
 def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpointer=None, patience=DEFAULT_PATIENCE,
                 policies=None, dev_only=False, weighted=False):
     """Each completed node commits its entire boundary before scheduling the next.
@@ -654,16 +677,15 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     slots = manifest.get("case_slots_per_round", len(dev))
 
     def final_cost(cp, pipeline=None):
-        return final_evaluation_cost(manifest, cp["spec"], cp["initial"], pipeline or cp["pipeline"])
+        return final_evaluation_cost(manifest, cp["spec"], cp["initial"], pipeline or cp["pipeline"],
+                                     [*cp.get("runs", {}).values(), *cp.get("initial_dev", {}).values()])
 
     def exploration_reserve(cp):
         return final_cost(cp) + int(cp["spec"]["metric"] == "semantic")
 
     def fits_round(cp, queued=None):
-        # Each case needs at least an overview and a routing decision.
-        if queued is None:
-            queued = min(slots, len(active_cases(cp)))
-        return bool(queued) and call.total_remaining >= exploration_reserve(cp) + 2 * queued
+        needed = round_reserve(manifest, cp, queued)
+        return needed is not None and call.total_remaining >= needed
 
     def reserve_final(node, *, preserve_audit=False):
         async def run(state):
@@ -969,7 +991,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                         pairs = 2 * len(dev) * int(cp["spec"]["metric"] == "semantic")
                         if call.total_remaining < reserve + pairs:
                             candidates[key] = {**arm, "comparison": {**arm["comparison"], "eligible": False,
-                                                                     "withheld": "Insufficient requests for candidate verification."}}
+                                                                     "withheld": UNVERIFIED_FOR_BUDGET}}
                             continue
                         token = request_reserve.set(reserve)
                         try:
@@ -1028,6 +1050,9 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                     if r["comparison"]["eligible"] and call.remaining >= final_cost(cp, r["pipeline"])]
         if pair_issues and not eligible:
             judge_issues.extend(f"{key[:12]}/{reason}" for key, reason in pair_issues.items())
+        # A candidate the remaining requests could not verify ends the exploration for budget, not for no improvement.
+        unverified = not eligible and any(arm["comparison"].get("withheld") == UNVERIFIED_FOR_BUDGET
+                                          for arm in results.values())
         withheld = unresolved or budget_stopped or bool(judge_issues)
         policy_record = None
         if joint:
@@ -1096,7 +1121,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         streak = next((count for count, rd in enumerate(reversed(rounds)) if rd.get("improved")), len(rounds))
         # Rounds that keep failing to improve it are a question for a person, not a reason to keep spending.
         perfect = bool(chosen["runs"]) and all(is_ready(run) and run_score(run) == 1 for run in chosen["runs"].values())
-        stalled = (not withheld and streak >= patience and not perfect
+        stalled = (not withheld and not unverified and streak >= patience and not perfect
                    and (weighted or any(not is_ready(run) for run in chosen["runs"].values())))
         # With an exact metric, once every development case matches its reference another round can only
         # re-diagnose solved cases. A semantic rubric can still be amended by a later audit, and a cost search
@@ -1122,7 +1147,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                 "reason": f"지표({cp['spec']['metric']} 점수)가 {streak}회차 연속 개선되지 않아 {shown}회차에서 멈췄습니다. "
                           "사람의 확인이 필요합니다."}
         phase = "finalize" if stop else "swarm"
-        if budget_stopped or (not stop and not fits_round({**cp, "pipeline": chosen["pipeline"],
+        if budget_stopped or unverified or (not stop and not fits_round({**cp, "pipeline": chosen["pipeline"],
                                                            "runs": chosen["runs"], "rounds": rounds,
                                                            "held_scopes": held_scopes})):
             phase = "finalize"
@@ -1245,7 +1270,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         # A single observed output offers no selector choice. Keep it in exports and
         # count it, but do not spend calibration calls unless it is a labeled control.
         comparable = [row for row in pool if len({digest(v) for v in row["outputs"].values()}) >= 2]
-        return commit(cp, "pool_select", frozen_pool=comparable + controls,
+        # Labelled controls first: their grades are reserved and decide the release, the other rows are not.
+        return commit(cp, "pool_select", frozen_pool=controls + comparable,
                       pool_coverage={"development_cases": len(pool), "with_alternatives": len(comparable),
                                      "controls": len(controls)})
 
@@ -1281,6 +1307,10 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             key = control["id"]
             panel = cp["locked_selectors"]["selectors"]["current"][key]
             checks = audit_result["cases"][key]["current"]["checks"]
+            short = sorted(arm for arm, grade in panel["grades"].items() if grade.get("budget_exhausted"))
+            if short:
+                reasons.append(f"control/{key}: 요청 예산이 부족해 {', '.join(short)} 출력의 판정을 독립 라벨로 확인하지 못했습니다.")
+                continue
             if any(check["status"] != "pass" for check in checks):
                 reasons.append(f"control/{key}: 평가기가 사전 지정한 행동 검사를 통과하지 못했습니다.")
             for arm, label in control.get("labels", {}).items():

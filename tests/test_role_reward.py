@@ -150,6 +150,21 @@ class RoleRewardTest(unittest.IsolatedAsyncioTestCase):
                 if expected != "case_regression":
                     self.assertEqual(info["preferences"], [])
 
+    async def test_an_invalid_incumbent_trial_buys_no_candidate_trial(self):
+        report = {"trials": {"R3": [arm("base", [1, 0]), arm("x", [1, 1]), arm("y", [1, 1])]},
+                  "role_parameters": {"R3": cfg("x")}}
+        calls = []
+
+        async def evaluate(params):
+            calls.append(params["R3"])
+            return task_result([1, 1], valid=params["R3"] != cfg("base"))
+        result = await align_roles(report, {"R3": cfg("base")}, evaluate, 2)
+        info = result["alignment"]["roles"]["R3"]
+        self.assertEqual(calls, [cfg("base")])
+        self.assertEqual((info["stop_reason"], info["comparisons"]), ("invalid_incumbent_validation", []))
+        self.assertEqual(info["untested"], [cfg("x"), cfg("y")])
+        self.assertEqual(result["role_parameters"]["R3"], cfg("base"))
+
     async def test_untested_incumbent_generates_no_local_training_signal(self):
         report = {"trials": {"R3": [arm("other", [1, 0])]}, "role_parameters": {"R3": cfg("other")}}
         async def evaluate(params):

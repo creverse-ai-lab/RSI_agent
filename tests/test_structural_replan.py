@@ -133,3 +133,17 @@ class StructuralReplanTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(item["replanning"]["status"], "withheld")
                     self.assertNotIn("incomplete", item["replanning"])
                     self.assertFalse(result.get("incomplete"))
+
+    async def test_too_few_requests_for_a_replan_leave_the_case_incomplete(self):
+        from rsi.replanning import alternative_route
+
+        class Short:
+            remaining = 4
+
+            async def __call__(self, role, payload):
+                raise AssertionError(role)
+        item = {"id": "i1", "step": "copy", "validity": {"status": "confirmed"}, "feasibility": {"status": "impossible"},
+                "plan_review": {"status": "aligned"}, "repair_plan": {"step": "copy"}}
+        self.assertIsNone(await alternative_route(Short(), {}, {}, {}, {}, item, {}, {}, [], {"stage": "feasibility"}))
+        self.assertEqual((item["replanning"]["status"], item["replanning"]["incomplete"]), ("withheld", True))
+        self.assertIn("Too few requests", item["replanning"]["reason"])

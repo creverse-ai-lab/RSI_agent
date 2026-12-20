@@ -105,13 +105,14 @@ def role_case_objects(raw):
     """Every JSON object and array a calibration payload sends, the payload itself included, at any depth.
 
     An input sent whole is the same data under any key or none, so these are compared with case inputs too.
-    Strings and other scalars are not: they occur in unrelated data.
+    Strings and other scalars are not: they occur in unrelated data. Nor are empty objects and arrays.
     """
     found = []
 
     def walk(value):
         if isinstance(value, (dict, list)):
-            found.append(value)
+            if value:
+                found.append(value)
             for item in value.values() if isinstance(value, dict) else value:
                 walk(item)
     cases = raw.get("role_cases") if isinstance(raw, dict) else None

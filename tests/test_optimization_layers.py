@@ -5,7 +5,7 @@ from pathlib import Path
 
 from rsi.joint_search import hierarchical_variants
 from rsi.optimization_layers import layer_budget, layer_enabled, resolve_layers, validate_role_changes
-from rsi.workflow import digest
+from rsi.workflow import digest, validate_manifest
 from .test_role_reward import arm, cfg
 from .test_workflow import RoleFixture
 
@@ -48,7 +48,7 @@ class LayerTests(unittest.TestCase):
                 else:
                     validation["dev"][0]["source_id"] = target["final"][0]["id"]
                 with self.assertRaisesRegex(ValueError, "overlap"):
-                    resolve_layers({**target, "rsi_model_search": ["a"],
+                    validate_manifest({**target, "rsi_model_search": ["a"],
                                     "optimization_layers": {"optimas": {"validation_project": validation}}})
 
     def test_task_budget_follows_the_better_measured_parent(self):
@@ -99,3 +99,29 @@ class GlobalValidationTests(unittest.IsolatedAsyncioTestCase):
         again = await validate_role_changes(manifest, local, incumbent, client, states.append, states[-1])
         self.assertEqual(again, result)
         self.assertFalse(profiles_used)
+
+    async def test_a_trial_a_failed_request_voided_is_reported_but_not_kept_for_resume(self):
+        class Client(RoleFixture):
+            default_parameters = cfg("base")
+            role_parameters = {}
+            remaining = 1000
+            fail = True
+
+            async def validation_call(self, role, payload, profile, *, forms=None):
+                if self.fail:
+                    self.fail = False
+                    raise RuntimeError("Azure HTTP 500")
+                return await self(role, payload)
+
+        project = {**example(), "research_features": "baseline"}
+        manifest = resolve_layers({"rsi_model_search": ["base", "challenger"], "optimization_layers": {
+            "optimas": {"validation_project": project, "max_trials_per_role": 1, "calls_per_trial": 64}}})
+        local = {"trials": {"R7": [arm("base", [0, 1]), arm("challenger", [1, 1])]},
+                 "role_parameters": {"R7": cfg("challenger")}}
+        states = []
+        result = await validate_role_changes(manifest, local, {"R7": cfg("base")}, Client(), states.append, {})
+        [run] = result["global_validation"]["runs"]
+        self.assertEqual((run["result"]["valid"], run["result"]["request_failed"]), (False, True))
+        self.assertEqual(result["alignment"]["roles"]["R7"]["comparisons"], [])
+        self.assertEqual(states, [])
+

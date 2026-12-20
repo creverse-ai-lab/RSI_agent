@@ -8,6 +8,7 @@ from unittest import mock
 
 from rsi import workflow
 from rsi.__main__ import review, run_two_layer
+from rsi.model import BudgetExceeded
 from rsi.reliability import apply_weights, check_weights, grade_output, verify_pair
 from rsi.sandbox import CodeStepError
 from rsi.session import decide
@@ -130,6 +131,38 @@ class TwoPhaseTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(bench["cost"]["shared"]["requests"], 0)
         self.assertEqual((clients[1].max_calls, bench["decisions"]["matched"]), (300 - bench["cost"]["shared"]["requests"], 1))
         self.assertFalse(any(p.get("experience") for role, p in clients[1].calls if role == "R7"))
+
+    async def test_no_proposal_is_bought_when_the_next_phase_cannot_start_a_round(self):
+        class Counted(World):
+            def __init__(self, budget):
+                super().__init__(SMALLEST)
+                self.budget, self.sent = budget, 0
+
+            @property
+            def remaining(self):
+                return self.budget - self.sent
+
+            async def __call__(self, role, p):
+                if self.remaining <= 0:
+                    raise BudgetExceeded("Fixture request budget exhausted")
+                self.sent += 1
+                return await super().__call__(role, p)
+
+        arms = []
+        for budget, expected in ((60, ("skipped", "insufficient_budget")), (70, ("adopted", "quality_improved"))):
+            call = Counted(budget)
+            with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+                rec = store.begin(USER["project"], USER, {})
+                rec = await run_v2(call, USER, store, rec, phases=2, rounds=1, tasks=[BENCH],
+                                   bench_call=lambda: arms.append(World()) or arms[-1])
+            state = rec["checkpoint"]["v2"]
+            with self.subTest(budget=budget):
+                self.assertEqual((state["changes"][0]["status"], state["changes"][0]["outcome"]), expected)
+                if budget == 60:
+                    self.assertEqual((arms, [role for role, _ in call.calls].count("POLICY")), ([], 0))
+                    self.assertIn("requests remain", state["changes"][0]["reason"])
+                else:
+                    self.assertEqual(state["phases"][1]["rounds"], 1)
 
     async def test_interrupted_policy_trial_is_not_submitted_again(self):
         call = World(SMALLEST)

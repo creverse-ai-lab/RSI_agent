@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import json
+import subprocess
 import sys
 from functools import lru_cache
 
@@ -164,6 +165,25 @@ async def run_calls(source, calls):
         await process.wait()
         raise CodeStepError(f"code did not finish within {TIMEOUT_SECONDS} seconds") from None
     return _results(stdout, process.returncode, len(calls))
+
+
+@lru_cache(maxsize=256)
+def _run_now(request, count):
+    try:
+        done = subprocess.run(_command(), input=request, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env={}, cwd="/", timeout=TIMEOUT_SECONDS + 2)
+        return json.dumps(_results(done.stdout, done.returncode, count))
+    except (subprocess.TimeoutExpired, CodeStepError):
+        return None
+
+
+def run_calls_now(source, calls):
+    """run_calls for a caller that cannot await, such as a request count. A failure is kept like an answer, because
+    the count is asked again every round."""
+    rows = _run_now(_request(source, calls), len(calls))
+    if rows is None:
+        raise CodeStepError("code did not produce a result")
+    return json.loads(rows)
 
 
 async def run_policy(source, offered):

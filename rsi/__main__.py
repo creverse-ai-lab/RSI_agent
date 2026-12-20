@@ -150,8 +150,9 @@ def review(record, full=False, fact_labels=None):
 
 
 def import_model(env_file, deployment=MODEL):
-    """A model client for one import: at most one retry, with room for long prompts in the answer."""
-    return AzureModel(env_file=env_file, model=deployment, max_calls=2,
+    """A model client for one import: the second proposal after a rejected one and one retried request, with room
+    for long prompts in the answer."""
+    return AzureModel(env_file=env_file, model=deployment, max_calls=3,
                       role_parameters={"IMPORT": {"max_output_tokens": OUTPUT_TOKENS}})
 
 

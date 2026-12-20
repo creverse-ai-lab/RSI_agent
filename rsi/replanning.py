@@ -141,4 +141,7 @@ async def alternative_route(call, spec, case, pipeline, run, item, route, contra
         return fresh
     except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
         log.update(status="withheld", reason=str(error))
+        # A request that did not complete is no refusal of the replacement; a reply that fails its checks is.
+        if isinstance(error, (RuntimeError, OSError)) or log.get("feasibility", {}).get("incomplete"):
+            log["incomplete"] = True
         return None

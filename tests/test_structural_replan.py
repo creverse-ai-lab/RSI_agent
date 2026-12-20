@@ -7,7 +7,8 @@ from rsi.pipeline import execute
 
 class StructuralReplanTests(unittest.IsolatedAsyncioTestCase):
     async def run_repair(self, *, wrong_patch=False, source="copy", possible=True,
-                         allow=True, accept=True, originally_blocked=False, rewire=False, extra_audit_id=False):
+                         allow=True, accept=True, originally_blocked=False, rewire=False, extra_audit_id=False,
+                         lose=None):
         raw = {"text": "  red blue ", "legacy": " stale "}
         case = {"id": "repair", "input": raw, "expected": "PRIVATE_LABEL"}
         plan = {"steps": [{"id": "copy", "sources": ["input"], "op": "select", "arg": "text"}]}
@@ -29,6 +30,9 @@ class StructuralReplanTests(unittest.IsolatedAsyncioTestCase):
         async def call(role, payload):
             mode = payload.get("mode")
             calls.append((role, mode))
+            replanned = "wiring" in (payload["items"][0]["plan"] if role == "PLAN_REVIEW" else payload)
+            if lose in ((role, mode), (role, None)) and (replanned or role == "R6"):
+                raise RuntimeError("connection reset")
             if role == "R6" and mode == "plan_confirmed_items":
                 return {"repair_plans": {"i1":original_plan}}
             if role == "R6" and mode != "replan_blocked_item":
@@ -42,7 +46,8 @@ class StructuralReplanTests(unittest.IsolatedAsyncioTestCase):
                     candidate["new_component_role"] = "Strip the live selection"
                 return {"decision":"test","plan":candidate}
             if role == "PLAN_REVIEW":
-                return {"items":[{"id":"i1","status":"aligned" if allow else "out_of_scope","reason":"scope"}]}
+                return {"items":[{"id":"i1","status":"aligned" if allow or not replanned else "out_of_scope",
+                                  "reason":"scope"}]}
             if role == "R5":
                 self.assertEqual(payload["source_values"], {"copy":raw["text"]})
                 self.assertNotIn("PRIVATE_LABEL", str(payload))
@@ -109,3 +114,22 @@ class StructuralReplanTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(result["candidate"])
                 self.assertEqual(calls[-1][0],expected_last)
                 self.assertEqual(calls.count(("R6","replan_blocked_item")),1)
+
+    async def test_a_lost_replanning_request_leaves_the_case_incomplete(self):
+        for lose in (("R6", "replan_blocked_item"), ("PLAN_REVIEW", None), ("R5", "trial_feasibility")):
+            for blocked in (False, True):
+                with self.subTest(lose=lose, originally_blocked=blocked):
+                    item, result, _, probes = await self.run_repair(lose=lose, originally_blocked=blocked, rewire=blocked)
+                    self.assertEqual((item["replanning"]["status"], item["replanning"]["incomplete"]), ("withheld", True))
+                    self.assertIsNone(result["candidate"])
+                    self.assertTrue(result["incomplete"])
+                    self.assertFalse(probes)
+
+    async def test_a_received_replanning_refusal_is_settled(self):
+        for kw in ({"source": "finish"}, {"allow": False}, {"possible": False}):
+            for blocked in (False, True):
+                with self.subTest(kw=kw, originally_blocked=blocked):
+                    item, result, _, _ = await self.run_repair(originally_blocked=blocked, rewire=blocked, **kw)
+                    self.assertEqual(item["replanning"]["status"], "withheld")
+                    self.assertNotIn("incomplete", item["replanning"])
+                    self.assertFalse(result.get("incomplete"))

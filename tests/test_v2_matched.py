@@ -21,7 +21,7 @@ from contextvars import ContextVar
 
 from rsi.v2 import MODULES, _benchmark, _inherited, _interrupted, _paired_decisions, _unverified, layer2, run_v2, validate_v2
 from rsi.workflow import digest
-from tests.test_v2 import BENCH as SELECT_BENCH, SMALLEST, USER as SELECT_USER, World
+from tests.test_v2 import BENCH as SELECT_BENCH, SMALLEST, USER as SELECT_USER, World, task as select_task
 from tests.test_v2_modules import (BENCH, JOINT, LATEST, ORDER_BENCH, ORDER_USER, ROOT, USER, Marks, Orders, Phases,
                                    project, propose, run)
 
@@ -212,6 +212,27 @@ class MatchedComparisonTest(unittest.IsolatedAsyncioTestCase):
             record, _, _ = await run(Orders, propose("planning", LATEST), ORDER_USER, [two], arm=arm)
             [change] = record["checkpoint"]["v2"]["changes"]
             self.assertEqual((change["status"], change["outcome"], change["reason"]), ("rejected", "benchmark_failed", "two: incomplete"))
+
+    async def test_an_unsettled_decision_both_arms_received_is_not_their_own(self):
+        """Selection parts after the round's repairs: a repair request lost before that is the same in both arms."""
+        def world(plans):
+            class Lost(World):
+                async def __call__(self, role, p):
+                    if role == "R3" and p.get("mode") == "details" and plans == 2 and "q4x" in json.dumps(p["case"]):
+                        reply = await super().__call__(role, p)
+                        return {"items": [reply["items"][0], {**reply["items"][0], "claim": "second finding"}]}
+                    if (role == "R7" and p.get("mode") == "patch" and "q4x" in json.dumps(p["input"])
+                            and p["authorized_item"]["id"] == f"i{plans}"):
+                        raise RuntimeError("connection reset")
+                    return await super().__call__(role, p)
+            return Lost
+        bench = select_task("bench-task-2", "pq", ["p1", "p2", "q3", "q4x"], ["q7", "q8"], ["q6"])
+        for plans in (1, 2):
+            with self.subTest(plans=plans):
+                row, (proposed, current) = await compare("selection", SMALLEST, world(plans), bench)
+                self.assertFalse(any(role == "R7" for role, _ in current.calls))
+                self.assertEqual((row["status"], row["decisions"]["changed"]), ("improved", 1), row)
+                self.assertNotIn("interrupted", row["decisions"])
 
     def test_inherited_cases_are_those_of_the_shared_state(self):
         def case(key, **fields):

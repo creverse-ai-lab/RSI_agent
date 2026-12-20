@@ -854,6 +854,8 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
         alternative = await alternative_route(call, spec, case, current_plan, current_run, item,
                                               routes[item["id"]], contract, prior, blocker,
                                               verified_items=verified_items, reserve=2 * (len(selected) - index - 1))
+        if item.get("replanning", {}).get("incomplete"):
+            result["incomplete"] = entry["incomplete"] = True
         if alternative:
             routes[item["id"]] = alternative
             reviewed_paths[item["id"]] = release_paths[item["id"]] = item["repair_plan"].get("output_paths", [])
@@ -1374,7 +1376,8 @@ async def stage_route(call, spec, case, base, baseline_run, run_pipeline, routin
             item["repair_planning"] = {"outcome": "queued" if key in plans else "deferred", "reason": item["reason"]}
             if focus.get("frozen_diagnostic"):
                 item["repair_planning"]["diagnostic"] = focus["frozen_diagnostic"]
-            if focus.get("incomplete") or item.get("trial_feasibility", {}).get("incomplete"):
+            if (focus.get("incomplete") or item.get("trial_feasibility", {}).get("incomplete")
+                    or item.get("replanning", {}).get("incomplete")):
                 result["incomplete"] = True
         except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:
             result["incomplete"] = True

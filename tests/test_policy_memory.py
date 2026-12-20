@@ -18,7 +18,7 @@ from rsi.model import AzureModel
 from rsi.optimization_layers import resolve_layers
 from rsi.policy_memory import check_policy_memory, load_policy_memory
 from rsi.store import Store
-from rsi.v2 import fingerprint, incident_pattern, overlaps, run_v2
+from rsi.v2 import fingerprint, incident_pattern, overlaps, replay_v2, run_v2
 from rsi.workflow import digest
 from tests.test_v2 import BENCH as SELECT_BENCH, SMALLEST, USER as SELECT_USER, World, task as select_task
 from tests.test_v2_modules import (BENCH, JOINT, LATEST, ORDER_BENCH, ORDER_COST, ORDER_USER, ROOT, USER, Marks, Orders, project,
@@ -191,6 +191,22 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
         [row] = proposals(call)[0]["transfer"]
         self.assertEqual((row["rolled_back"], row["improved_tasks"], "reuse_id" in row), (1, 0, False))
         self.assertEqual(record["checkpoint"]["v2"]["policy_memory"]["edits"][0]["use"], "warning")
+
+    async def test_an_edit_of_the_version_a_rollback_restored_replays_and_is_a_source(self):
+        broken = JOINT.replace("def run(repairs):\n", "def run(repairs):\n    assert repairs[0]['id'] != 'r1c3'\n")
+        user = project("user-r", ["a--", "h--", "b..", "c!!", "k--x", "m..x", "n!!x"], ["d--..!!"])
+        # Phase 1 adopts the broken code, phase 2 restores version 0 and adopts its replacement as version 2.
+        world = Marks(lambda p: propose("composition", JOINT if p["history"] else broken)(p))
+        old = await self.run_v2(world, user, [BENCH], phases=3)
+        changes = old["checkpoint"]["v2"]["changes"]
+        self.assertEqual([(row["status"], row["from_version"]) for row in changes],
+                         [("adopted", 0), ("rolled_back", 1), ("adopted", 0)])
+        self.assertEqual([row["result"] for row in await replay_v2(old["checkpoint"])], ["changed", "unavailable", "changed"])
+        memory = await load_policy_memory(self.store, [old["id"]], MERGE_TARGET, [MERGE_BENCH])
+        self.assertEqual([(edit["phase"], edit["use"]) for edit in memory["edits"]], [(1, "warning"), (2, "reusable")])
+        # A phase restored to another version than the edit's base is still a mismatch.
+        changes[2]["from_version"] = 1
+        self.assertEqual((await replay_v2(old["checkpoint"]))[2]["result"], "mismatch")
 
     async def test_one_benchmark_counts_once_and_equal_effects_are_one_entry(self):
         renamed = {**ORDER_BENCH, "project": "renamed-bench"}
@@ -491,6 +507,33 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "Policy memory must match"):
             await run_v2(Orders(), leaking, self.store, record, phases=2, rounds=1, tasks=[PLAN_BENCH],
                          bench_call=Orders, memory=await load_policy_memory(self.store, [source], probed(PLAN_TARGET, sent), [PLAN_BENCH]))
+
+    async def test_two_role_searches_may_calibrate_on_the_same_inputs_and_source_ids(self):
+        def probed(data, payload):
+            cases = {"R7": [{"payload": payload, "checks": [{"path": ["ok"], "equals": True}]}]}
+            return {**optimas(data), "rsi_model_search": {"strategy": "exhaustive", "roles": ["R7"], "models": ["one", "two"],
+                                                          "reasoning_efforts": ["low"], "role_cases": cases}}
+        mine = ORDER_USER["dev"][0]
+        for name, payload in (("input", {"mode": "patch", "input": {"text": "calib--"}}),
+                              ("example input", {"examples": [{"sources": {"input": "calib.."}, "output": "calib."}]}),
+                              ("source_id", {"case": {"source_id": "calibration-doc-1"}})):
+            with self.subTest(name):
+                source = await self.searched_source(probed({**ORDER_USER, "project": f"calibrated-{name}"}, payload), [ORDER_BENCH])
+                memory = await load_policy_memory(self.store, [source], probed(PLAN_TARGET, payload), [PLAN_BENCH])
+                self.assertIn("reusable", {edit["use"] for edit in memory["edits"]})
+        source = await self.searched_source(probed({**ORDER_USER, "project": "calibrated"}, {"input": {"text": "calib--"},
+                                                                                             "source_id": "doc-9"}), [ORDER_BENCH])
+        named = {**PLAN_TARGET, "dev": [{**PLAN_TARGET["dev"][0], "id": "doc-9"}]}
+        for name, target, tasks in (
+                ("their calibration input is the target input", {**PLAN_TARGET, "final": [{"id": "x", "input": {"text": "calib--"}}]}, [PLAN_BENCH]),
+                ("their calibration input is a benchmark input", PLAN_TARGET, [{**PLAN_BENCH, "dev": [{"id": "x", "input": {"text": "calib--"}}]}]),
+                ("the calibration input is their case input", probed(PLAN_TARGET, {"input": mine["input"]}), [PLAN_BENCH]),
+                ("the calibration source_id is their case ID", probed(PLAN_TARGET, {"case": {"source_id": mine["id"]}}), [PLAN_BENCH]),
+                ("their calibration source_id is the target case ID", named, [PLAN_BENCH]),
+                ("both calibrate on it and the target holds it", probed({**PLAN_TARGET, "final": [{"id": "x", "input": {"text": "calib--"}}]},
+                                                                        {"input": {"text": "calib--"}}), [PLAN_BENCH])):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "shares"):
+                await load_policy_memory(self.store, [source], target, tasks)
 
     async def test_the_built_in_role_validation_is_shared_by_runs_but_not_with_their_tasks(self):
         builtin = resolve_layers(optimas(PLAN_TARGET))["optimization_layers"]["optimas"]["validation_project"]

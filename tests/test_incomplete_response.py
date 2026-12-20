@@ -9,7 +9,7 @@ from rsi import model
 from rsi.model import AzureModel
 from rsi.reliability import grade_output
 from rsi.v2 import _inherited, _interrupted
-from tests.test_v2_modules import LATEST, ORDER_BENCH, ORDER_USER, Orders, propose, run
+from tests.test_v2_modules import JOINT, LATEST, ORDER_BENCH, ORDER_USER, USER, Marks, Orders, project, propose, run
 
 ENV = {"AZURE_OPENAI_ENDPOINT": "https://example.invalid", "AZURE_OPENAI_API_KEY": "test"}
 
@@ -165,6 +165,50 @@ class RedesignArmTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_interrupted(later, _inherited(start, None)), ["r2:few_shot"])
         start["design_runs"]["runs"] = {"design-0": {"output": "x", "grade": {"score": 0}}}
         self.assertEqual(_interrupted(later, _inherited(start, None)), ["r2:few_shot", "r2:few_shot"])
+
+
+class PairCheckArmTest(unittest.IsolatedAsyncioTestCase):
+    """A blind pair check that one arm lost after the arms parted withholds that candidate, and is no verdict."""
+
+    async def benchmark(self, lose):
+        made = []
+
+        class Lossy(Marks):
+            async def __call__(self, role, p):
+                # The second benchmark client is the current arm.
+                if (lose and made[1:] and self is made[1] and role == "R9" and p.get("mode") == "pair"
+                        and "e-" in (p["A"], p["B"])):
+                    raise RuntimeError("connection reset")
+                return await super().__call__(role, p)
+
+        def arm():
+            made.append(Lossy())
+            return made[-1]
+        bench = {**project("bench-sem", ["e--", "f.."], ["g--"]), "metric": "semantic", "weights": {"G1": 1}}
+        record, _, _ = await run(Marks, propose("composition", JOINT), USER, [bench], arm=arm)
+        [change] = record["checkpoint"]["v2"]["changes"]
+        return change
+
+    async def test_equal_arms_tie(self):
+        change = await self.benchmark(False)
+        self.assertEqual((change["status"], change["benchmark"][0]["status"]), ("rejected", "tie"))
+
+    async def test_a_pair_check_lost_in_one_arm_adopts_nothing(self):
+        change = await self.benchmark(True)
+        self.assertNotEqual(change["status"], "adopted")
+        self.assertNotIn(change["benchmark"][0]["status"], ("improved", "tie"))
+        self.assertIn("interrupted", change["benchmark"][0]["decisions"])
+
+    def test_a_pair_check_lost_before_the_arms_parted_is_inherited(self):
+        lost = {"dev-0": {"status": "error", "reason": "Could not complete both blind judgments."}}
+        stable = {"dev-0": {"status": "stable", "reason": "agree"}}
+        start = {"rounds": [], "cases": [], "candidates": {}, "evaluator_checks": {"shared": lost, "fine": stable}}
+        rounds = [{"round": 1, "cases": [], "candidates": {},
+                   "evaluator_checks": {"shared": lost, "fine": stable, "own": lost}}]
+        self.assertEqual(_interrupted(rounds, _inherited(start, None)), ["r1:candidate/own"])
+        self.assertEqual(_interrupted(rounds, _inherited({"rounds": []}, None)),
+                         ["r1:candidate/own", "r1:candidate/shared"])
+
 
 class FewShotArmTest(unittest.IsolatedAsyncioTestCase):
     """A design run that one arm lost after the arms parted is no verdict on that arm's code, whichever arm lost it."""

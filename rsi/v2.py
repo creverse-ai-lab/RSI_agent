@@ -454,9 +454,11 @@ def _unfinished(case):
 
 def _lost(round_state):
     """What of a round did not finish beyond its cases: a redesign whose request failed, worked examples with a design
-    run or grade request that was lost, and each candidate with a case whose run or grade request was lost. A wrong
-    output is graded and is no loss."""
+    run or grade request that was lost, and each candidate with a case whose run, grade or blind pair-check request was
+    lost. A wrong output is graded and is no loss."""
     found = {(stage,) for stage in ("redesign", "few_shot") if (round_state.get(stage) or {}).get("incomplete")}
+    found |= {("candidate", key) for key, checks in (round_state.get("evaluator_checks") or {}).items()
+              if any(check.get("status") == "error" for check in checks.values())}
     return found | {("candidate", key) for key, arm in (round_state.get("candidates") or {}).items()
                     if any("error" in pair for pair in arm.get("comparison", {}).get("pairs", {}).values())}
 
@@ -544,6 +546,11 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
             logs = {name: decisions(1, cp["rounds"]) for name, cp in (("current", base_cp), ("proposed", trial_cp))}
             # Fallbacks and interrupted audits in either arm can make the other version look better.
             logged = [d for log in logs.values() for entries in log.values() for d in entries]
+            # Not so a decision made before the arms parted that both received as it was. Modules decide in this order.
+            number, stages = len(start.get("rounds", [])) + 1, ["planning", "composition", "selection"]
+            own = [d for arm, log in logs.items() for name, entries in log.items() for d in entries
+                   if not ((_round(d) < number or _round(d) == number and stages.index(name) < stages.index(module))
+                           and d in logs["proposed" if arm == "current" else "current"][name])]
             # A planning repair's candidate is part of its outcome, also in a case that had no order to decide.
             repaired = [{f"phase1.r{rd['round']}c{index}.planning": case.get("candidate") for rd in cp["rounds"]
                          for index, case in enumerate(rd["cases"], 1)} for cp in (base_cp, trial_cp)
@@ -570,7 +577,7 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
             elif any("delta" in pair and (pair["delta"] < 0 or pair["new_violations"] or pair["readiness_regressed"])
                      for pair in pairs):
                 status = "regressed"
-            elif any(d["uncertain"] for d in logged) or any("delta" not in pair for pair in pairs):
+            elif any(d["uncertain"] for d in own) or any("delta" not in pair for pair in pairs):
                 status = "incomplete"
             elif untested:
                 # A higher score is no merit of code that never decided differently on the same input.
@@ -1088,15 +1095,19 @@ async def replay_v2(checkpoint):
     """Check every stored module edit of a run against its recorded development decisions, without a model or a task."""
     if "v2" not in checkpoint:
         raise ValueError("This run has no v2 record")
-    state, versions, report = checkpoint["v2"], {}, []
+    state, versions, report, in_force = checkpoint["v2"], {}, [], {}
     phases = {row["phase"]: row for row in state["phases"]}
     pending = state.get("pending_change")
     for change in [*state["changes"], *([{"status": "running", **pending}] if pending else [])]:
         # The rounds of a phase move to its record only when its proposal is settled.
         phase = phases.get(change["phase"], {})
         rounds = phase.get("round_log") or (checkpoint.get("rounds") if change["phase"] == len(state["phases"]) else None)
+        # A phase records the versions it ran under; a rollback at its end changes the base of its proposal.
+        current = in_force.setdefault(change["phase"], dict(phase.get("policy_versions", {})))
+        if change["status"] == "rolled_back" and "restored_version" in change:
+            current[change["module"]] = change["restored_version"]
         try:
-            result, details = await _replay_change(change, rounds, versions, phase.get("policy_versions", {}))
+            result, details = await _replay_change(change, rounds, versions, current)
         except (KeyError, TypeError, AttributeError, ValueError, StopIteration) as error:
             result, details = "unavailable", {"reason": f"The stored record cannot be read: {type(error).__name__}: {error}"}
         report.append({**{key: change[key] for key in ("phase", "module", "from_version", "to_version", "status", "outcome",

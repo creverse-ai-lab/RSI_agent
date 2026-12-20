@@ -15,6 +15,7 @@ from unittest import mock
 from rsi.__main__ import optimizer_version, review
 from rsi.cases import PLANNING_POLICY, planning_order, planning_rows, review_repair
 from rsi.composition import COMPOSITION_POLICY, compose_candidate, composition_choice, composition_scope
+from rsi import model
 from rsi.model import AzureModel
 from rsi.sandbox import CodeStepError
 from rsi.store import Store
@@ -555,6 +556,7 @@ class JointAuditTest(unittest.IsolatedAsyncioTestCase):
                        "source_evidence": "routing is tested alone", "owner_item": "i1", "frozen_value": "old"}
         self.status = "aligned"
         self.calls = []
+        self.lose = None
 
     def source(self, case_id, step, preserve=()):
         steps = [{**s, "arg": s["arg"] + " || ''"} if s["id"] == step else s for s in self.base["steps"]]
@@ -569,6 +571,8 @@ class JointAuditTest(unittest.IsolatedAsyncioTestCase):
     async def call(self, role, p):
         self.calls.append((role, p))
         if role == "PLAN_REVIEW":
+            if self.lose:
+                self.lose()
             return {"items": [{"id": row["id"], "status": self.status, "reason": "The summary was held only for that test",
                                "released_paths": row["plan"]["release_paths"]} for row in p["items"]]}
         return {"items": [{"id": "i1", "status": "reflected", "reason": "right"}], "side_effects": []}
@@ -607,6 +611,19 @@ class JointAuditTest(unittest.IsolatedAsyncioTestCase):
         report, arms = await self.compose(self.freeze)
         self.assertEqual((report["status"], arms, report["audits"]["1/a"]["preservation_release"]["status"]), ("withheld", {}, "kept"))
         self.assertFalse(report["audits"]["1/a"]["preservation_checks"][0]["passed"])
+
+    async def test_a_release_review_that_never_arrived_decides_nothing(self):
+        def lost():
+            raise RuntimeError("connection reset")
+        cases = [{"case_id": case_id, "route": "change", "candidate": self.source(case_id, step)["candidate"],
+                  "repair_origin": {"parent": self.base, "candidate_id": step}} for case_id, step in (("a", "route"), ("b", "summary"))]
+        for name, lose in (("lost", lost), ("incomplete", lambda: model._content({"model": "stub", "status": "incomplete"}, "stub"))):
+            with self.subTest(name):
+                self.lose = lose
+                report, arms = await self.compose(self.freeze)
+                self.assertEqual((report["status"], arms), ("withheld", {}))
+                [incident] = decisions(1, [{"round": 1, "cases": cases, "candidates": {}, "composition": report}])["composition"]
+                self.assertTrue(incident["uncertain"])
 
     async def test_other_protections_are_never_offered_for_release(self):
         for name, rule in {"user": {**self.freeze, "source": "user_guide"}, "verified": {**self.freeze, "source": "verified_repair"},

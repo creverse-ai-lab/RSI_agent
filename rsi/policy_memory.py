@@ -8,7 +8,9 @@ import math
 from collections import deque
 from copy import deepcopy
 
-from .v2 import PASSING, decisions, incident_pattern, legacy_provenance, overlaps, provenance, replay_v2, sent, shown
+from .role_search import role_case_identities, role_case_objects
+from .v2 import (PASSING, decisions, fingerprint, incident_pattern, legacy_provenance, overlaps, provenance, replay_v2, sent,
+                 shown)
 from .workflow import QUALITY_SIGNALS, digest
 
 MAX_SOURCES = 5
@@ -134,12 +136,22 @@ def _direct(known):
     return [known["target"], *known["meta"], *([known["role_validation"]] if "role_validation" in known else [])]
 
 
-def _conflict(one, other):
-    """Two runs may choose their roles on the same project. Any other shared data would make them dependent.
+def _calibration(project):
+    """Digests of what the role calibration of a task sends and no case of it holds as input, source_id or ID."""
+    raw, cases = project.get("rsi_model_search"), fingerprint({**project, "rsi_model_search": None}, True)
+    return ({digest(value) for _, value in role_case_identities(raw)} | {digest(value) for value in role_case_objects(raw)}
+            ) - {key for field in ("inputs", "source_ids", "case_ids") for key in cases[field]}
+
+
+def _conflict(one, other, calibration=frozenset()):
+    """Two runs may choose their roles on the same project, and calibrate them on the same values (`calibration`, sent
+    by both and held by no case of either). Any other shared data would make them dependent.
 
     A fingerprint recorded before case IDs were kept cannot show whether a source_id names one of its cases, so any
     source_id facing it counts as shared.
     """
+    one, other = ({**task, **{key: [value for value in task[key] if value not in calibration]
+                              for key in ("inputs", "source_ids")}} for task in (one, other))
     unknown = ("case_ids" not in one and other["source_ids"]) or ("case_ids" not in other and one["source_ids"])
     return (overlaps(one, other) or bool(unknown)) and not (one.get("roles_only") and other.get("roles_only"))
 
@@ -149,7 +161,7 @@ async def load_policy_memory(store, run_ids, manifest, tasks):
     if not 1 <= len(run_ids) <= MAX_SOURCES or len(set(run_ids)) != len(run_ids):
         raise ValueError(f"policy memory takes 1 to {MAX_SOURCES} distinct runs")
     own, mine = provenance(manifest, tasks), sent(manifest, *tasks)
-    inputs = {key for task in _direct(own) for key in task["inputs"]}
+    target, inputs = _direct(own)[0], {key for task in _direct(own)[1:] for key in task["inputs"]}
     # The pipeline the run will start from shows its examples too. Kept out of `for_tasks`, which run_v2 recomputes
     # without a store; a source that later reads this run finds them in its approved pipeline.
     showing = (set(mine) | {key for task in _direct(own) for key in task.get("sent", [])}
@@ -168,9 +180,12 @@ async def load_policy_memory(store, run_ids, manifest, tasks):
                 *(shown(pipeline, record["manifest"]) for pipeline in (record["approved_pipeline"], cp.get("initial"),
                                                                         cp["pipeline"])), cp["v2"].get("shown", [])))
             used = [{**known["target"], **({"sent": theirs} if theirs else {})}, *_direct(known)[1:], *known["inherited"]]
-            if (any(_conflict(task, other) for task in used for other in _direct(own))
-                    or showing & {key for task in used for key in task["inputs"]}
-                    or inputs & {key for task in used for key in task.get("sent", [])}):
+            # Only the two targets are read from manifests, so only there can a value be told to be calibration alone.
+            mutual = _calibration(record["manifest"]) & _calibration(manifest)
+            if (any(_conflict(task, other, mutual if task is used[0] and other is target else ()) for task in used
+                    for other in _direct(own))
+                    or showing & ({key for task in used[1:] for key in task["inputs"]} | set(used[0]["inputs"]) - mutual)
+                    or (inputs | set(target["inputs"]) - mutual) & {key for task in used for key in task.get("sent", [])}):
                 raise ValueError("it shares a project, an input or a source_id with this task, its benchmark tasks "
                                  "or its role validation")
             memory["edits"].extend(await _edits(record, known))

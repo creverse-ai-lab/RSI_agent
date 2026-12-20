@@ -296,6 +296,8 @@ async def review_releases(call, spec, key, chosen, scope, run):
         for item_id, paths in owners.items():
             rules = reviewed_preservation(rules, paths, reviews[item_id], item_id, prior)
     except (ValueError, KeyError, TypeError) as error:
+        if isinstance(error, RuntimeError):
+            raise  # A reply that never arrived complete is a lost request, as a failed connection is.
         return row, {**record, "reason": str(error)}
     contract = {**contract, "preserve": rules}
     if "per_item" in contract:

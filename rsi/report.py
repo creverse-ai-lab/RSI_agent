@@ -5,6 +5,7 @@ time from the database alone, by a local dashboard or by any other tool that rea
 """
 from datetime import datetime
 
+from .contrast import directions
 from .replanning import repair_step_id
 from .pipeline import step_shape, trace_task_calls
 from .reliability import is_ready, run_score
@@ -275,6 +276,9 @@ def build_report(record, *, usage=None, requests_by_role=None, versions=(), deci
                       "review": spec.get("axis_review"),
                       "rounds": [{k: rd.get(k) for k in ("round", "rubric_version", "focus_axis", "axis_scores", "axis_regressions")}
                                  for rd in rounds if "axis_scores" in rd]}
+    if checkpoint.get("contrast"):
+        # What separated accepted from rejected design outputs, and the direction each pattern gives a revision.
+        report["contrast"] = {**checkpoint["contrast"], "directions": directions(spec)}
     if "initial_dev" in checkpoint and "runs" in checkpoint:
         before, after = checkpoint["initial_dev"], checkpoint["runs"]
         report["comparison"] += comparison_rows("dev", arm_metrics(before), arm_metrics(after))

@@ -18,18 +18,24 @@ import ast
 import difflib
 import hashlib
 import io
+import re
 import tempfile
 from collections import Counter
 from copy import deepcopy
+from functools import partial
 from itertools import combinations, islice
 from pathlib import Path
 
-from .cases import PLANNING_POLICY, planning_order
+from .case_graph import shared_plans
+from .cases import PLANNING_POLICY, note_gaps, planning_order
 from .composition import AUDITS, COMPOSITION_POLICY, audit_plan, composition_choice
+from .fewshot import check_held_out_examples, held_elsewhere, lost_runs
 from .model import request_reserve
-from .optimization_layers import check_role_validation, configure_run_roles, layer_enabled, resolve_layers
+from .optimization_layers import (_shares_data, check_role_validation, configure_run_roles, layer_enabled, resolve_layers,
+                                  role_validation)
+from .profile_guard import watched_examples
 from .reliability import check_weights, is_ready, run_score
-from .role_search import validate_role_search
+from .role_search import role_case_identities, role_case_objects, validate_role_search
 from .sandbox import CodeStepError, check_source
 from .session import run_to_review
 from .store import Store
@@ -49,7 +55,8 @@ CONTINUE = ("no_improvement", "round_limit")
 MODULES = {"composition": (COMPOSITION_POLICY, composition_choice), "planning": (PLANNING_POLICY, planning_order),
            "selection": (DEFAULT_POLICY, policy_choice)}
 # Where the two arms of a comparison part: the stage of the first round in which the module decides. Planning decides
-# inside the parallel case runs, so its arms part before the round and their inputs are matched afterwards.
+# inside the parallel case runs, so its arms part before the round; the findings and plans of that round are made once
+# for both (rsi.case_graph.shared_plans) and their inputs are matched afterwards.
 FORKS = {"composition": "compose", "planning": "swarm", "selection": "select"}
 # Comparison results that let the remaining tasks run. "unverified" means that no changed decision was tested.
 EXERCISED = ("improved", "tie")
@@ -111,15 +118,52 @@ CONTRACT_INPUTS = {
         _candidates(*((n % 4 / 4, n % 3, n % 2, n % 5, 1 + n % 6) for n in range(16)))]}
 
 
-def fingerprint(project):
-    """What identifies a task, as digests: its name and the inputs and source IDs of every split."""
-    cases = [case for split in ("design", "dev", "final", "frozen_controls") for case in project.get(split, [])]
-    return {"project": digest(project["project"]), "inputs": sorted({digest(case["input"]) for case in cases}),
-            "source_ids": sorted({digest(case["source_id"]) for case in cases if "source_id" in case})}
+def fingerprint(project, case_ids=False):
+    """What identifies a task, as digests: its name and the inputs and source IDs of every split.
+
+    With `case_ids`, also the IDs of the cases without a source_id, which an explicit source_id elsewhere may name.
+    """
+    cases = [case for split in ("design", "dev", "final", "frozen_controls", "design_validation")
+             for case in project.get(split, [])]
+    # Role calibration payloads reach the optimizer roles too. Without them the fingerprint is as before.
+    probes = role_case_identities(project.get("rsi_model_search"))
+    found = {"project": digest(project["project"]),
+             "inputs": sorted({digest(case["input"]) for case in cases} | {digest(v) for k, v in probes if k == "input"}),
+             "source_ids": sorted({digest(case["source_id"]) for case in cases if "source_id" in case}
+                                  | {digest(v) for k, v in probes if k == "source_id"})}
+    if case_ids:
+        found["case_ids"] = sorted({digest(case["id"]) for case in cases if "source_id" not in case})
+    return found
 
 
 def overlaps(one, other):
-    return one["project"] == other["project"] or any(set(one[key]) & set(other[key]) for key in ("inputs", "source_ids"))
+    """The same name, input or source_id, or a source_id of one that names a case of the other. Two case IDs alone are
+    local names, such as dev-0 in two unrelated projects."""
+    return (one["project"] == other["project"] or any(set(one[key]) & set(other[key]) for key in ("inputs", "source_ids"))
+            or bool(set(one["source_ids"]) & set(other.get("case_ids", [])))
+            or bool(set(other["source_ids"]) & set(one.get("case_ids", []))))
+
+
+def legacy_provenance(known):
+    """`known` as runs recorded it before their own fingerprints kept case IDs; inherited ones are kept as received."""
+    def old(task):
+        return {key: value for key, value in task.items() if key != "case_ids"}
+    return {**known, "target": old(known["target"]), "meta": [old(task) for task in known["meta"]],
+            **({"role_validation": old(known["role_validation"])} if "role_validation" in known else {})}
+
+
+def shown(pipeline, project):
+    """Digests of the inputs that a pipeline of `project` shows as worked examples and that are no input of the project.
+    Its own design inputs are in its fingerprint already."""
+    return ({digest(row["sources"]["input"]) for step in (pipeline or {}).get("steps", [])
+             for row in step.get("examples", []) if "input" in row["sources"]} - set(fingerprint(project)["inputs"]))
+
+
+def sent(*projects):
+    """Digests of the objects and arrays that role calibration payloads send whole, and of the other inputs that a
+    supplied pipeline shows (shown). Kept out of the fingerprint, so a project without either has none."""
+    return sorted({digest(value) for project in projects for value in role_case_objects(project.get("rsi_model_search"))}
+                  .union(*(shown(project.get("pipeline"), project) for project in projects)))
 
 
 def provenance(manifest, tasks, memory=None):
@@ -127,20 +171,28 @@ def provenance(manifest, tasks, memory=None):
 
     The project on which Optimas chose the roles is marked: it shaped the run but is no evidence for a change.
     """
-    own = {"target": fingerprint(manifest), "meta": [fingerprint(task) for task in tasks], "inherited": []}
+    def identity(project):
+        """A benchmark or role validation project is not stored with the run, so the inputs its pipeline shows are
+        kept here. The target's are read from its manifest (sent). Without any the record is as before."""
+        found = sorted(shown(project.get("pipeline"), project))
+        return {**fingerprint(project, True), **({"sent": found} if found else {})}
+
+    own = {"target": fingerprint(manifest, True), "meta": [identity(task) for task in tasks], "inherited": []}
     manifest = resolve_layers(manifest)
     if layer_enabled(manifest, "optimas"):
-        project = manifest["optimization_layers"]["optimas"]["validation_project"]
-        own["role_validation"] = {**fingerprint(project), "roles_only": True}
+        own["role_validation"] = {**identity(manifest["optimization_layers"]["optimas"]["validation_project"]),
+                                  "roles_only": True}
     if memory:
         # A caller of run_v2 may preload evidence and then change the tasks before starting the graph.
-        if memory.get("for_tasks") != digest(own):
+        if memory.get("for_tasks") != digest([own, sent(manifest, *tasks)]):
             raise ValueError("Policy memory must match the tasks it was started with")
         own["inherited"] = memory["tasks"]
     return own
 
 
-def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
+def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0, patience=DEFAULT_PATIENCE):
+    if type(patience) is not int or patience < 1:
+        raise ValueError("patience must be a positive number of rounds")
     if type(phases) is not int or not 1 <= phases <= MAX_PHASES:
         raise ValueError(f"phases must be between 1 and {MAX_PHASES}")
     if type(rounds) is not int or not 1 <= rounds <= MAX_PHASE_ROUNDS:
@@ -158,10 +210,10 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
             check_weights([{"id": key, "weight": value} for key, value in data["weights"].items()],
                           [{"id": key} for key in data["weights"]])
     check_role_validation(manifest)
-    known = [fingerprint(manifest)]
+    known = [manifest]
     if layer_enabled(manifest, "optimas"):
         # The roles that work on every task are chosen on this project.
-        known.append(fingerprint(manifest["optimization_layers"]["optimas"]["validation_project"]))
+        known.append(manifest["optimization_layers"]["optimas"]["validation_project"])
     for task in tasks:
         if task.get("pipeline") is None:
             raise ValueError("A benchmark task needs its own starting pipeline")
@@ -175,10 +227,13 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0):
             if (not isinstance(modules, list) or not modules or not all(isinstance(name, str) for name in modules)
                     or len(set(modules)) != len(modules) or not set(modules) <= MODULES.keys()):
                 raise ValueError(f"meta_modules must list distinct modules among: {', '.join(MODULES)}")
-        identity = fingerprint(task)
-        if any(overlaps(identity, other) for other in known):
+        identity = fingerprint(task, True)
+        if any(overlaps(identity, fingerprint(other, True)) or _shares_data(task, other) for other in known):
             raise ValueError("Benchmark tasks must be independent of the optimized task, its role validation and each other")
-        known.append(identity)
+        known.append(task)
+    # A supplied pipeline shows its examples to the roles and the TASK steps of every run of its project.
+    for project in known:
+        check_held_out_examples(project.get("pipeline"), *(other for other in known if other is not project))
 
 
 def _sources(policies):
@@ -270,7 +325,8 @@ def decisions(phase, rounds):
                              **({"conflicts_with_earlier": writer} if writer else {})})
             add("planning", f"r{number}c{index}", case["planning_policy"],
                 {"repairs": rows, "candidate": case.get("candidate") is not None},
-                any(step.get("incomplete") for step in steps))
+                any(step.get("incomplete") for step in steps),
+                **{key: case["planning_policy"][key] for key in ("context",) if key in case["planning_policy"]})
         report = rd.get("composition") or {}
         if "policy" in report:
             audits = report.get("audits", {})
@@ -350,22 +406,39 @@ async def _arm(task, graph, call, store, run_id, rounds, start):
 
 
 
-def _paired_decisions(module, current, proposed):
-    """Compare the decisions that both arms made in the same place, from the same pipeline, on the same input."""
+def _round(decision):
+    return int(re.search(r"(?:^|\.)r(\d+)", decision["id"]).group(1))
+
+
+def _paired_decisions(module, current, proposed, repaired=({}, {})):
+    """Compare the decisions that both arms made in the same place, from the same pipeline, on the same input.
+
+    A planning decision also carries the digest of everything its repair started from (`context`). `unattributed`
+    counts the decisions that differ in input or were reached by one arm, up to and including the round of the first
+    changed decision: nothing the proposed code decided can have caused them, so a gain may come from them instead.
+    `repaired` holds each arm's candidate by the decision ID of its case, whether or not the case had an order to
+    decide. Up to that round, a candidate that differs where no decision changed is unattributed in the same way.
+    """
     old, new = ({row["id"]: row for row in rows} for rows in (current, proposed))
     both = old.keys() & new.keys()
     same = [key for key in both if all(old[key].get(field) == new[key].get(field)
-                                       for field in ("parent", "offered", "merge"))]
-    changed = sum(_decision(module, old[key], old[key]["chosen"]) != _decision(module, new[key], new[key]["chosen"])
-                  for key in same)
+                                       for field in ("parent", "offered", "merge", "context"))]
+    changed = [key for key in same
+               if _decision(module, old[key], old[key]["chosen"]) != _decision(module, new[key], new[key]["chosen"])]
+    first = min((_round(old[key]) for key in changed), default=0)
+    unattributed = {key for rows in (old, new) for key, row in rows.items() if key not in same and _round(row) <= first}
+    unattributed |= {key for key in repaired[0].keys() | repaired[1].keys() if key not in changed
+                     and _round({"id": key}) <= first and repaired[0].get(key) != repaired[1].get(key)}
     return {"module": module, "current": len(old), "proposed": len(new), "matched": len(same),
-            "mismatched": len(both) - len(same), "changed": changed}
+            "mismatched": len(both) - len(same), "changed": len(changed), "unattributed": len(unattributed)}
 
 
 def _unverified(counts, interrupted):
     """Why a comparison says nothing about the proposed code, or None when it tested a changed decision."""
     if interrupted:
         return "interrupted"
+    if counts.get("unattributed"):
+        return "unmatched_before_change"
     if counts["changed"]:
         return None
     if counts["matched"]:
@@ -375,10 +448,54 @@ def _unverified(counts, interrupted):
     return "reached_by_one_arm" if counts["current"] or counts["proposed"] else "not_reached"
 
 
-def _interrupted(rounds):
-    """The records of cases whose diagnosis, planning, repair or audit did not finish, by place."""
-    return {f"r{rd['round']}c{index}": case for rd in rounds for index, case in enumerate(rd["cases"], 1)
-            if case.get("incomplete") or case["route"] == "error"}
+def _unfinished(case):
+    return bool(case.get("incomplete")) or case["route"] == "error"
+
+
+def _lost(round_state):
+    """What of a round did not finish beyond its cases: a redesign whose request failed, worked examples with a design
+    run or grade request that was lost, and each candidate with a case whose run or grade request was lost. A wrong
+    output is graded and is no loss."""
+    found = {(stage,) for stage in ("redesign", "few_shot") if (round_state.get(stage) or {}).get("incomplete")}
+    return found | {("candidate", key) for key, arm in (round_state.get("candidates") or {}).items()
+                    if any("error" in pair for pair in arm.get("comparison", {}).get("pairs", {}).values())}
+
+
+def _interrupted(rounds, inherited, parted=False):
+    """The places of cases whose diagnosis, planning, repair or audit did not finish, and of the redesign or candidate
+    measurements that did not, except those in `inherited`: (round, case id, redesign or candidate id) of what was
+    already unfinished in the state both arms started from. With `parted` the arms parted before the repairs, so an
+    unfinished repair is each arm's own even in an inherited case. Worked examples of a later round that reused the
+    design runs both arms received (("design_runs", pipeline digest) in `inherited`) report that same shared loss."""
+    def own(case):
+        return parted and any(step.get("incomplete") for step in case.get("repair_steps", []))
+
+    def shared(rd, key):
+        return (rd["round"], key) in inherited or (
+            key == ("few_shot",) and ("design_runs", rd.get("exploration_baseline")) in inherited)
+    cases = [f"r{rd['round']}c{index}" for rd in rounds for index, case in enumerate(rd["cases"], 1)
+             if _unfinished(case) and ((rd["round"], case["case_id"]) not in inherited or own(case))]
+    return sorted([*cases, *(f"r{rd['round']}:{'/'.join(key)}" for rd in rounds for key in _lost(rd)
+                             if not shared(rd, key))])
+
+
+def _inherited(start, plans):
+    """The unfinished cases of the round in which the arms part that both arms received as they were."""
+    number = len(start.get("rounds", [])) + 1
+    found = {(number, key) for key in _lost(start)}
+    cache = start.get("design_runs")
+    if cache and lost_runs(cache["runs"]):
+        # A later round on the same pipeline reuses these design runs instead of asking again.
+        found.add(("design_runs", cache["pipeline_id"]))
+    if plans is None:
+        return found | {(number, case["case_id"]) for case in start.get("cases") or [] if _unfinished(case)}
+    for key, entry in plans["cases"].items():
+        result = deepcopy(entry["state"]["result"])
+        if not entry["state"].get("failed"):
+            note_gaps(result)  # What each arm's finish stage marks on the shared findings alone.
+        if result.get("incomplete"):
+            found.add((number, key))
+    return found
 
 
 async def _compare(task, module, current, proposed, bench_call, directory, rounds, patience):
@@ -401,31 +518,55 @@ async def _compare(task, module, current, proposed, bench_call, directory, round
             start = store.get(run_id)["checkpoint"]
             if start.get("phase") != FORKS[module]:
                 raise ValueError(f"the shared part of the benchmark ended before {FORKS[module]}")
-            shared = cost["shared"] = _spent(call)
-            other = clients["current"] = bench_call()
-            if other.remaining != call.remaining:
-                other.max_calls = call.remaining
-            base_id = control.begin(task["project"], task, {"policies": digest(current)})["id"]
-            base_graph = build_graph(other, task, control, base_id, None, rounds, patience=patience,
-                                     policies=current, dev_only=True, weighted=True)
-            trial_cp, trial = await _arm(task, graph, call, store, run_id, rounds, start)
-            searched = _spent(call)
-            cost["proposed"] = _spent(call, shared) if shared else None
-            base_cp, base = await _arm(task, base_graph, other, control, base_id, rounds, start)
-            cost["current"] = _spent(other)
+            plans = {"prepare": True, "cases": {}} if module == "planning" else None
+            token = shared_plans.set(plans)
+            try:
+                if plans:
+                    # The round's findings, reviews and plans: asked once, then copied into both arms.
+                    await graph.ainvoke({"checkpoint": deepcopy(start)}, interrupt_before=["collect"])
+                    plans["prepare"] = False
+                shared = cost["shared"] = _spent(call)
+                other = clients["current"] = bench_call()
+                if other.remaining != call.remaining:
+                    other.max_calls = call.remaining
+                base_id = control.begin(task["project"], task, {"policies": digest(current)})["id"]
+                base_graph = build_graph(other, task, control, base_id, None, rounds, patience=patience,
+                                         policies=current, dev_only=True, weighted=True)
+                trial_cp, trial = await _arm(task, graph, call, store, run_id, rounds, start)
+                searched = _spent(call)
+                cost["proposed"] = _spent(call, shared) if shared else None
+                base_cp, base = await _arm(task, base_graph, other, control, base_id, rounds, start)
+                cost["current"] = _spent(other)
+            finally:
+                shared_plans.reset(token)
             result = comparison(base, trial)
             pairs = result["pairs"].values()
             logs = {name: decisions(1, cp["rounds"]) for name, cp in (("current", base_cp), ("proposed", trial_cp))}
             # Fallbacks and interrupted audits in either arm can make the other version look better.
             logged = [d for log in logs.values() for entries in log.values() for d in entries]
-            counts = row["decisions"] = _paired_decisions(module, logs["current"][module], logs["proposed"][module])
-            stopped = {name: _interrupted(cp["rounds"]) for name, cp in (("current", base_cp), ("proposed", trial_cp))}
-            # Only an interruption that both arms inherited from the shared state affects them equally.
-            if stopped["current"] != stopped["proposed"]:
-                counts["interrupted"] = {name: sorted(places) for name, places in stopped.items()}
+            # A planning repair's candidate is part of its outcome, also in a case that had no order to decide.
+            repaired = [{f"phase1.r{rd['round']}c{index}.planning": case.get("candidate") for rd in cp["rounds"]
+                         for index, case in enumerate(rd["cases"], 1)} for cp in (base_cp, trial_cp)
+                        ] if module == "planning" else ({}, {})
+            counts = row["decisions"] = _paired_decisions(module, logs["current"][module], logs["proposed"][module], repaired)
+            inherited = _inherited(start, plans)
+            stopped = {name: _interrupted(cp["rounds"], inherited, plans is not None) for name, cp in (("current", base_cp), ("proposed", trial_cp))}
+            # Only an interruption that both arms inherited from the shared state affects them equally. Two arms that
+            # stop at the same place after they parted stopped twice.
+            if stopped["current"] or stopped["proposed"]:
+                counts["interrupted"] = stopped
             untested = _unverified(counts, "interrupted" in counts)
+            try:
+                # The ID check of the proposal, on the inputs this task gave the proposed code. No request is made.
+                await _check_relabelled(module, proposed[module],
+                                        [d for d in logs["proposed"][module] if "policy_failed" not in d])
+                renamed = None
+            except (ValueError, OSError) as error:
+                renamed = str(error)
             if any("policy_failed" in d for d in logged):
                 status = "policy_failed"
+            elif renamed:
+                status, row["reason"] = "policy_failed", renamed
             elif any("delta" in pair and (pair["delta"] < 0 or pair["new_violations"] or pair["readiness_regressed"])
                      for pair in pairs):
                 status = "regressed"
@@ -561,6 +702,56 @@ async def _decide_both(module, before, after, incident):
             _decision(module, incident, await _repeated(choose, after, incident["offered"])))
 
 
+# Fields of a policy input that name other rows of the same input.
+LINKS = ("after", "conflicts_with")
+
+
+def _relabel(module, offered):
+    """A copy of one policy input with every opaque ID renamed, and the map back to the recorded IDs.
+
+    Sorted order is kept, so code that breaks ties by ID or by position decides alike. Selection IDs are digests and
+    become other digests in the same order. Planning and composition IDs keep their prefix, which in composition tells
+    the round and a carried phase; their number gets a block of digits in front, so it sorts as before as text and as
+    a number and matches no recorded ID. Encoding each digit as 11..20 preserves both orders while also changing
+    the last digit. A prefix alone would let a rule such as endswith("1") pass.
+    """
+    ids = sorted(row["id"] for row in offered)
+    if module == "selection":
+        names = dict(zip(ids, sorted(digest(["relabel", key]) for key in ids)))
+    else:
+        parts = {key: re.fullmatch(r"(.*?)(\d*)", key).groups() for key in ids}
+        block = "7" * max(len(number) for _, number in parts.values())
+        digits = str.maketrans({str(n): str(11 + n) for n in range(10)})
+        names = {key: prefix + block + number.translate(digits) for key, (prefix, number) in parts.items()}
+    if [names[key] for key in ids] != sorted(names.values()) or set(names.values()) & set(ids):
+        raise ValueError(f"the {module} IDs cannot be renamed in their sorted order")
+    rows = [{**row, "id": names[row["id"]], **{field: [names[key] for key in row[field]] for field in LINKS if field in row}}
+            for row in deepcopy(offered)]
+    return rows, {new: old for old, new in names.items()}
+
+
+def _restore(module, answer, back):
+    """Name a decision made on renamed IDs with the recorded IDs."""
+    if module == "selection":
+        return back[answer]
+    if module == "planning":
+        return [back[key] for key in answer]
+    return {**answer, "repairs": [back[key] for key in answer["repairs"]]}
+
+
+async def _check_relabelled(module, source, incidents):
+    """Refuse code that decides by the opaque IDs of the recorded inputs rather than by what the rows describe.
+
+    Each input is given again with its IDs renamed one to one; the code must make the same decision, checked like any
+    other answer, and in the same order.
+    """
+    choose = MODULES[module][1]
+    for incident in incidents:
+        offered, back = _relabel(module, incident["offered"])
+        if _restore(module, await choose(source, offered), back) != await choose(source, incident["offered"]):
+            raise CodeStepError(f"the decision on {incident['id']} changed when its IDs were renamed")
+
+
 def incident_pattern(module, incident):
     """The structure that two incidents of different tasks must share before one can inform the other."""
     offered, outcome = incident["offered"], incident["outcome"]
@@ -623,6 +814,13 @@ async def _transfers(memory, citable, policies, changes):
             effects = [{"incident": row["id"], "pattern": incident_pattern(module, row), "current": now, "earlier_edit": new}
                        for row, now, new in pairs if new != now]
             if effects:
+                # Historical runs can predate the ID check. Do not spend this phase's only proposal on a known failure.
+                if edit["use"] == "reusable":
+                    try:
+                        await _check_relabelled(module, after, citable[module])
+                    except (ValueError, OSError):
+                        entry["reason"] = "renaming_failed"
+                        continue
                 # Different edits with the same effect here are one piece of advice.
                 groups.setdefault((module, digest(effects)), (effects, []))[1].append((edit, entry))
             else:
@@ -665,10 +863,11 @@ def _decision_input_digest(incident):
 
 
 async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, patience, reserve, *, changes=(),
-                 cost_repeats=0, save=lambda change: None, memory=None):
+                 cost_repeats=0, save=lambda change: None, memory=None, check_memory=lambda: None):
     """At most one proposed change to one module. Returns its record; `to_version` is set only on adoption.
 
     `memory` (rsi.policy_memory) holds verified changes of other runs. They only inform this one proposal.
+    `check_memory` raises ValueError once a source of it was decided against or altered.
     """
     number = phase["phase"]
     found = decisions(number, rounds_log)
@@ -696,10 +895,17 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("skipped", "no_evidence", "No module made a settled decision that had a testable alternative.")
     if not tasks:
         return close("skipped", "no_benchmark", "No independent benchmark task was supplied.")
+    if not any(name in task.get("meta_modules", MODULES) for task in tasks for name in citable):
+        # Any proposal would be held at its benchmark stage, so it is not requested.
+        return close("held", "no_benchmark", f"No independent benchmark task applies to {', '.join(citable)}.")
     # The latest decisions describe the policy's remaining problems best.
     citable = {name: rows[-MAX_INCIDENTS:] for name, rows in citable.items()}
     shown, offers = [], {}
     if memory:
+        try:
+            check_memory()
+        except ValueError as error:
+            return close("skipped", "memory_changed", str(error))
         shown, offers, change["transfer"] = await _transfers(memory, citable, policies, changes)
     token = request_reserve.set(reserve)
     try:
@@ -746,6 +952,11 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("rejected", "invalid_proposal", f"Invalid proposal: {error}")
     if not any(row["changed"] and row["cited"] for row in replay):
         return close("rejected", "decision_unchanged", "Replaying the cited decisions gave the same answers.")
+    try:
+        # Part of the replay stage of a new proposal; replay_v2 does not ask it of stored records.
+        await _check_relabelled(module, after, citable[module])
+    except (ValueError, OSError) as error:
+        return close("rejected", "invalid_proposal", f"Invalid proposal: {error}")
     begin("benchmark")
     tasks = [task for task in tasks if module in task.get("meta_modules", MODULES)]
     if not tasks:
@@ -764,9 +975,18 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
             f"{row['project']} ({row['reason']})" for row in untested) + ".")
     version = 1 + max([policies[module]["version"], *(row["to_version"] for row in changes
                        if row.get("module", "selection") == module and "to_version" in row)])
+
+    def adopt(outcome, reason):
+        if shown:
+            # The proposal saw evidence of other runs; one may have been decided against during the comparison.
+            try:
+                check_memory()
+            except ValueError as error:
+                return close("held", "memory_changed", str(error))
+        return close("adopted", outcome, reason, to_version=version)
     if "improved" in statuses:
-        return close("adopted", "quality_improved", "Held-back cases improved on " + ", ".join(
-            row["project"] for row in results if row["status"] == "improved") + " and none regressed.", to_version=version)
+        return adopt("quality_improved", "Held-back cases improved on " + ", ".join(
+            row["project"] for row in results if row["status"] == "improved") + " and none regressed.")
     # Equal quality: a lower cost counts only where the decision changed, and only if repeating the comparison confirms it.
     exercised = {row["project"] for row in results if row["status"] in EXERCISED}
 
@@ -798,7 +1018,7 @@ async def layer2(call, policies, phase, rounds_log, tasks, bench_call, rounds, p
         return close("rejected", "cost_not_repeated", "The saving did not exceed the variation between repetitions.")
     saving = (f"a cost at least {verdict['reduction']:.6g} USD lower" if verdict.get("unit") == "usd"
               else f"at least {verdict['reduction']} fewer requests")
-    return close("adopted", "cost_reduced", f"Equal quality with {saving} in {len(runs)} comparisons.", to_version=version)
+    return adopt("cost_reduced", f"Equal quality with {saving} in {len(runs)} comparisons.")
 
 
 async def _replay_change(change, rounds, versions, phase_versions):
@@ -927,79 +1147,153 @@ async def run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUN
     """Advance to review. bench_call is a fresh-client factory or one such factory per benchmark project.
 
     `memory` is the result of rsi.policy_memory.load_policy_memory for this manifest and these tasks.
+    No R7 reply of any of its graphs may show a held-out input of the target, a benchmark task or the role validation.
     """
+    with held_elsewhere(manifest, *role_validation(manifest), *tasks):
+        return await _run_v2(call, manifest, store, record, phases=phases, rounds=rounds, tasks=tasks,
+                             bench_call=bench_call, patience=patience, checkpointer=checkpointer,
+                             cost_repeats=cost_repeats, memory=memory)
+
+
+async def _run_v2(call, manifest, store, record, *, phases, rounds=MAX_PHASE_ROUNDS, tasks=(), bench_call=None,
+                  patience=DEFAULT_PATIENCE, checkpointer=None, cost_repeats=0, memory=None):
     manifest = resolve_layers(manifest)
-    validate_v2(manifest, tasks, phases, rounds, cost_repeats)
+    validate_v2(manifest, tasks, phases, rounds, cost_repeats, patience)
     if tasks and phases > 1 and bench_call is None:
         raise ValueError("Benchmark tasks require a separate model client factory")
-    run_id, cp = record["id"], record["checkpoint"]
+    # The stored run, not the caller's copy of it: a record read before an interruption holds an older checkpoint.
+    run_id = record["id"]
+    stored = store.get(run_id)
+    cp = stored["checkpoint"]
     state = _restore_state(cp.get("v2"))
     known = provenance(manifest, tasks, memory)
+
+    def check_memory():
+        """Without a memory there is no other run to look up."""
+    if memory:
+        from .policy_memory import (  # It imports this module.
+            check_policy_memory,
+            check_sources,
+        )
+        # The sources may have been decided or altered since the memory was read.
+        memory = await check_policy_memory(store, memory, manifest, tasks)
+        check_memory = partial(check_sources, store, memory)
+    settings = {"phases": phases, "rounds": rounds, "patience": patience, "cost_repeats": cost_repeats}
+    # Checkpoints before these were kept were started by the command line, which records them in its configuration.
+    config = stored["config"]
+    expected = state.get("settings") or {key: value for key, value in (
+        ("phases", config.get("v2", {}).get("phases")), ("rounds", config.get("rounds")),
+        ("patience", config.get("patience")), ("cost_repeats", config.get("v2", {}).get("meta_cost_repeats")))
+        if value is not None}
+    if any(settings[key] != value for key, value in expected.items()):
+        raise ValueError("A run must continue with the phases, rounds, patience and cost repeats it was started with")
+    # The fingerprints below hold only inputs, so a changed reference answer would pass them.
+    if digest(resolve_layers(stored["manifest"])) != digest(manifest):
+        raise ValueError("A run must continue with the manifest it was started with")
+    # Checked before any request, as the command line does when the run begins.
+    baseline_pipeline(manifest, stored["approved_pipeline"])
+    check_held_out_examples(stored["approved_pipeline"], *tasks)
+    # The memory was read before this run took its approved pipeline, which may show an input of a source's tasks.
+    if memory and shown(stored["approved_pipeline"], manifest) & {key for task in memory["tasks"] for key in task["inputs"]}:
+        raise ValueError("The approved pipeline shows an input of a policy memory source's tasks")
     if "v2" not in cp:
         # Later runs may learn from this one only if they can tell that their tasks are different.
-        state["provenance"] = known
+        # A run the command line started before fingerprints kept case IDs recorded their absence in its configuration.
+        legacy = legacy_provenance(known)
+        state["provenance"] = legacy if stored["config"].get("v2", {}).get("provenance") == digest(legacy) else known
+        state["settings"] = settings
+        state["tasks"] = digest(list(tasks))
         if memory:
             state["policy_memory"] = {"sources": memory["sources"], "edits": [
                 {key: value for key, value in edit.items() if key not in ("after_source", "patterns")} for edit in memory["edits"]]}
-    if (state.get("provenance", known) != known
+    # Runs started before the tasks were recorded here have them only in the configuration of run-v2.
+    recorded = [value for value in (state.get("tasks"), stored["config"].get("v2", {}).get("meta_tasks")) if value]
+    if tasks and not recorded:
+        raise ValueError("This run did not record its benchmark tasks, so it cannot be continued with any; start a new run")
+    if any(value != digest(list(tasks)) for value in recorded):
+        raise ValueError("A run must continue with the tasks and policy memory it was started with")
+    started = state.get("provenance", known)
+    if (started != (known if "case_ids" in started["target"] else legacy_provenance(known))
             or state.get("policy_memory", {}).get("sources") != (memory or {}).get("sources")):
         raise ValueError("A run must continue with the tasks and policy memory it was started with")
-    if "rsi_model_search" in manifest:
-        # Chosen once, before the first phase. Both arms of every comparison and all later phases use the same profiles.
-        cp = await configure_run_roles(call, manifest, store, record, validate_role_search(manifest["rsi_model_search"]))
-        if cp.get("phase") == "rsi_model_search":
-            return store.get(run_id)
-        profiles = cp["effective_role_parameters"]
-        if isinstance(bench_call, dict):
-            bench_call = {name: _with_profiles(factory, profiles) for name, factory in bench_call.items()}
-        elif bench_call:
-            bench_call = _with_profiles(bench_call, profiles)
-    while state["stage"] != "final":
-        if state["stage"] == "layer1":
-            graph = build_graph(call, manifest, store, run_id, record["approved_pipeline"], rounds, patience=patience,
-                                policies=_sources(state["policies"]), dev_only=True, weighted=True)
-            await graph.ainvoke({"checkpoint": {**cp, "v2": state}})
-            cp = store.get(run_id)["checkpoint"]
-            stop = stop_reason(cp, rounds)
-            state["phases"].append({"phase": len(state["phases"]) + 1,
-                                    "policy_version": state["policies"]["selection"]["version"],  # v2.0 readers
-                                    "policy_versions": {k: row["version"] for k, row in state["policies"].items()},
-                                    "stop": stop, "rounds": len(cp["rounds"]), "remaining_requests": call.remaining,
-                                    "dev_mean_score": metrics(cp["runs"])["mean_score"]})
-            _roll_back(state, cp["rounds"])
-            reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
-            if stop in CONTINUE and call.remaining <= reserve:
-                state["phases"][-1]["stop"] = stop = "budget"
-            state["stage"] = "layer2" if len(state["phases"]) < phases and stop in CONTINUE else "final"
-        else:
-            if state["stage"] == "testing_policy":
-                # A previous process may already have paid for this trial. Never submit it twice.
-                change = {"phase": len(state["phases"]), **state.get("pending_change", {}), "status": "rejected",
-                          "outcome": "interrupted", "reason": "Interrupted policy trial; retained the current version."}
-                for row in change.get("verification", []):
-                    if row["status"] == "running":
-                        row["status"] = "interrupted"
-            else:
-                def save(pending=None):
-                    store.save(run_id, {**cp, "v2": {**state, **({"pending_change": pending} if pending else {})}})
-
-                state["stage"] = "testing_policy"
-                save()
-                reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
-                change = await layer2(call, state["policies"], state["phases"][-1], cp["rounds"], tasks, bench_call,
-                                      rounds, patience, reserve, changes=state["changes"], cost_repeats=cost_repeats,
-                                      save=save, memory=memory)
-            state.pop("pending_change", None)
-            state["changes"].append(change)
-            if change["status"] == "adopted":
-                state["policies"][change["module"]] = {"version": change["to_version"], "source": change["after_source"]}
-            # The next phase continues from the best pipeline with a fresh round count; its rounds stay on record.
-            state["phases"][-1]["round_log"] = cp["rounds"]
-            cp = {**{key: value for key, value in cp.items() if key != "human_attention"}, "rounds": [], "phase": "swarm"}
-            state["stage"] = "layer1"
-        cp = {**cp, "v2": state}
+    if "v2" not in cp and stored["status"] == "running":
+        # Kept before the first request, so a run interrupted in its role search or first phase still names its tasks.
+        # A checkpoint without a phase starts at specify, so saying so changes nothing.
+        cp = {"phase": "specify", **cp, "v2": state}
         store.save(run_id, cp)
-    graph = build_graph(call, manifest, store, run_id, record["approved_pipeline"], rounds, checkpointer=checkpointer,
-                        patience=patience)
-    await run_to_review(graph, run_id, cp, persistent=checkpointer is not None)
-    return store.get(run_id)
+    # Inputs that an R7 reply of any graph below shows and that are no input of this run's own tasks are kept, so that a
+    # run reading this one later sees them (rsi.policy_memory). Inputs of a policy memory source's tasks are refused.
+    own = {key for task in (known["target"], *known["meta"], *([known["role_validation"]] if "role_validation" in known else []))
+           for key in task["inputs"]}
+
+    def keep(found):
+        """Saved before the reply is used, so that an interrupted run still names what it showed."""
+        if new := set(found) - own - set(state.get("shown", [])):
+            state["shown"] = sorted({*state.get("shown", []), *new})
+            saved = store.get(run_id)["checkpoint"]
+            if "v2" in saved:
+                store.save(run_id, {**saved, "v2": {**saved["v2"], "shown": state["shown"]}})
+
+    if "v2" in cp:  # A resumed run's role search saves this checkpoint too: it carries what keep adds.
+        cp = {**cp, "v2": state}
+    with watched_examples({key for task in (memory or {}).get("tasks", []) for key in task["inputs"]}, keep):
+        if "rsi_model_search" in manifest:
+            # Chosen once, before the first phase. Both arms of every comparison and all later phases use the same profiles.
+            cp = await configure_run_roles(call, manifest, store, {**stored, "checkpoint": cp},
+                                           validate_role_search(manifest["rsi_model_search"]), weighted=True)
+            if cp.get("phase") == "rsi_model_search":
+                return store.get(run_id)
+            profiles = cp["effective_role_parameters"]
+            if isinstance(bench_call, dict):
+                bench_call = {name: _with_profiles(factory, profiles) for name, factory in bench_call.items()}
+            elif bench_call:
+                bench_call = _with_profiles(bench_call, profiles)
+        while state["stage"] != "final":
+            if state["stage"] == "layer1":
+                graph = build_graph(call, manifest, store, run_id, stored["approved_pipeline"], rounds, patience=patience,
+                                    policies=_sources(state["policies"]), dev_only=True, weighted=True)
+                await graph.ainvoke({"checkpoint": {**cp, "v2": state}})
+                cp = store.get(run_id)["checkpoint"]
+                stop = stop_reason(cp, rounds)
+                state["phases"].append({"phase": len(state["phases"]) + 1,
+                                        "policy_version": state["policies"]["selection"]["version"],  # v2.0 readers
+                                        "policy_versions": {k: row["version"] for k, row in state["policies"].items()},
+                                        "stop": stop, "rounds": len(cp["rounds"]), "remaining_requests": call.remaining,
+                                        "dev_mean_score": metrics(cp["runs"])["mean_score"]})
+                _roll_back(state, cp["rounds"])
+                reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
+                if stop in CONTINUE and call.remaining <= reserve:
+                    state["phases"][-1]["stop"] = stop = "budget"
+                state["stage"] = "layer2" if len(state["phases"]) < phases and stop in CONTINUE else "final"
+            else:
+                if state["stage"] == "testing_policy":
+                    # A previous process may already have paid for this trial. Never submit it twice.
+                    change = {"phase": len(state["phases"]), **state.get("pending_change", {}), "status": "rejected",
+                              "outcome": "interrupted", "reason": "Interrupted policy trial; retained the current version."}
+                    for row in change.get("verification", []):
+                        if row["status"] == "running":
+                            row["status"] = "interrupted"
+                else:
+                    def save(pending=None):
+                        store.save(run_id, {**cp, "v2": {**state, **({"pending_change": pending} if pending else {})}})
+
+                    state["stage"] = "testing_policy"
+                    save()
+                    reserve = final_evaluation_cost(manifest, cp["spec"], cp["initial"], cp["pipeline"])
+                    change = await layer2(call, state["policies"], state["phases"][-1], cp["rounds"], tasks, bench_call,
+                                          rounds, patience, reserve, changes=state["changes"], cost_repeats=cost_repeats,
+                                          save=save, memory=memory, check_memory=check_memory)
+                state.pop("pending_change", None)
+                state["changes"].append(change)
+                if change["status"] == "adopted":
+                    state["policies"][change["module"]] = {"version": change["to_version"], "source": change["after_source"]}
+                # The next phase continues from the best pipeline with a fresh round count; its rounds stay on record.
+                state["phases"][-1]["round_log"] = cp["rounds"]
+                cp = {**{key: value for key, value in cp.items() if key != "human_attention"}, "rounds": [], "phase": "swarm"}
+                state["stage"] = "layer1"
+            cp = {**cp, "v2": state}
+            store.save(run_id, cp)
+        graph = build_graph(call, manifest, store, run_id, stored["approved_pipeline"], rounds, checkpointer=checkpointer,
+                            patience=patience)
+        await run_to_review(graph, run_id, cp, persistent=checkpointer is not None)
+        return store.get(run_id)

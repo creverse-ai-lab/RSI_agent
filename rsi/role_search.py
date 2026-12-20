@@ -2,6 +2,7 @@
 import json
 import math
 
+from .fewshot import canonical, held_out
 from .model import BudgetExceeded, ROLES, call_parameters
 from .parameters import matches
 from .role_bench import builtin_cases, score_case
@@ -74,6 +75,69 @@ def validate_role_search(raw):
               "roles": roles, "role_cases": role_cases, "strategy": strategy, "repeats": repeats, "reuse": reuse}
     _profiles(config)  # Use the same parameter validation as an actual Azure role call.
     return config
+
+
+def role_case_identities(raw):
+    """(key, value) for every value a calibration payload carries under an input or source_id key, at any depth.
+
+    These keys name a case's input and its origin, as in payload.input, case.input and examples[].sources.input.
+    Other text is not searched, and a case's own local id is not an origin.
+    """
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ("input", "source_id"):
+                    found.append((key, item))
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+    cases = raw.get("role_cases") if isinstance(raw, dict) else None
+    if isinstance(cases, dict):
+        walk([case.get("payload") for rows in cases.values() if isinstance(rows, list)
+              for case in rows if isinstance(case, dict)])
+    return found
+
+
+def role_case_objects(raw):
+    """Every JSON object and array a calibration payload sends, the payload itself included, at any depth.
+
+    An input sent whole is the same data under any key or none, so these are compared with case inputs too.
+    Strings and other scalars are not: they occur in unrelated data.
+    """
+    found = []
+
+    def walk(value):
+        if isinstance(value, (dict, list)):
+            found.append(value)
+            for item in value.values() if isinstance(value, dict) else value:
+                walk(item)
+    cases = raw.get("role_cases") if isinstance(raw, dict) else None
+    if isinstance(cases, dict):
+        for rows in cases.values():
+            for case in rows if isinstance(rows, list) else []:
+                if isinstance(case, dict):
+                    walk(case.get("payload"))
+    return found
+
+
+def check_held_out_role_cases(manifest):
+    """Refuse calibration payloads that carry the input of a held-out case, or a source_id naming its source.
+
+    Role candidates receive them before R1, so the held-out cases would no longer be unseen. As in the manifest,
+    a case without a source_id is its own source. An object or array input is also found whole under any key.
+    """
+    held = {}
+    for split, case in held_out(manifest):
+        held.setdefault(("input", canonical(case["input"])), (split, case["id"]))
+        held.setdefault(("source_id", canonical(case.get("source_id", case["id"]))), (split, case["id"]))
+    search = manifest.get("rsi_model_search")
+    for key, value in [*role_case_identities(search), *(("input", value) for value in role_case_objects(search))]:
+        found = held.get((key, canonical(value)))
+        if found:
+            raise ValueError(f"rsi_model_search.role_cases repeats the {key} of {found[0]} case {found[1]!r}")
 
 
 def _profiles(config):

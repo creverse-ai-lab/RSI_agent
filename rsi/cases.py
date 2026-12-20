@@ -1,12 +1,14 @@
 """Case-local optimizer roles. Each call starts with a fresh, explicit input."""
 
 import asyncio
+import hashlib
 import json
 import re
 from collections import deque
 from copy import deepcopy
 from pathlib import Path
 
+from .contrast import DIRECTION, directions
 from .diagnostics import check_intervention, diagnostic_for, diagnostic_min_calls, diagnostic_rules, rejection_evidence, run_frozen_diagnostic
 from .memory import reused_proposal, select_lessons
 from .redesign import restructure_request
@@ -1027,7 +1029,10 @@ async def change_candidate(call, spec, case, base, baseline_run, route, selected
             entry.update(outcome="rejected" if item["repair_attempted"] else "unattempted", reason=item["reason"],
                          failure=failure)
             trial.update(candidate=None, reason=item["reason"])
-            if budget or stage in ("probe", "audit", "diagnostic"):
+            # A proposal request that failed to complete is no rejection of the repair; a reply that fails its checks
+            # raises ValueError instead.
+            if (budget or stage in ("probe", "audit", "diagnostic")
+                    or stage == "proposal" and isinstance(error, (RuntimeError, OSError))):
                 trial["incomplete"] = True
             if stage == "probe":
                 trial["probe_error"] = {"type": type(error).__name__, "reason": str(error)}
@@ -1122,11 +1127,15 @@ async def plan_confirmed_items(call, spec, case, base, run, items):
         item["plan_review"] = {"status": "unavailable", "reason": "No complete plan was reviewed."}
     steps = {s["id"]: s for s in base["steps"]}
     proposals = []
+    # What accepted and rejected design outputs show about the way to move; a hint for the plan, never a finding.
+    hints = directions(spec, ("preference", "scope", *DIRECTION))
     try:
         pending = symptoms
         for attempt in range(2):
             payload = {"mode": "plan_confirmed_items", "guide": spec["guide"], "input": case["input"],
                        "actual": runtime, "pipeline": base, "checklist": pending, "allowed_operation_ids": sorted(OPS)}
+            if hints:
+                payload["directions"] = hints
             if attempt:
                 payload["previous_plan_errors"] = {row["id"]: confirmed[row["id"]]["plan_review"]["reason"]
                                                    for row in pending}
@@ -1138,14 +1147,18 @@ async def plan_confirmed_items(call, spec, case, base, run, items):
                 break
             plans = response.get("repair_plans") if isinstance(response, dict) else None
             requested = {row["id"] for row in pending}
-            malformed = not isinstance(plans, dict) or bool(set(plans) - requested)
+            malformed = not isinstance(plans, dict)
+            # A plan under a key nobody asked for is never used, so it does not cost the requested plans.
+            unrequested = [] if malformed else sorted(str(key) for key in set(plans) - requested)
             missing = []
             for symptom in pending:
                 key = symptom["id"]
                 item = confirmed[key]
                 try:
-                    if malformed:
-                        raise ValueError("R6 plans must be keyed by the requested finding IDs")
+                    if malformed or key not in plans:
+                        raise ValueError("R6 plans must be keyed by the requested finding IDs"
+                                         + ("" if malformed else f": no plan under {key!r}")
+                                         + (f", unrequested keys {unrequested}" if unrequested else ""))
                     plan = read_item_plan(plans.get(key), key, item, steps, base, confirmed)
                     if (item["step"] in steps and plan["step"] != item["step"] and not plan.get("new_component_role")
                             and steps[plan["step"]]["op"] == "llm"):
@@ -1421,7 +1434,12 @@ async def stage_repair(call, spec, case, base, baseline_run, run_pipeline, histo
     items = result["items"]
     by_id = {item["id"]: item for item in items}
     if planning_policy is not None and len(plans) > 1:
-        record = result["planning_policy"] = {"offered": planning_rows(plans, items, base), "chosen": list(plans)}
+        # Everything this repair starts from besides the order. Two arms decided on the same input only if it is equal.
+        context = hashlib.sha256(json.dumps(
+            [spec, case, base, baseline_run, history, result, plans, guards, list(experience), list(regression_checks)],
+            ensure_ascii=False, sort_keys=True, default=repr).encode()).hexdigest()
+        record = result["planning_policy"] = {"offered": planning_rows(plans, items, base), "chosen": list(plans),
+                                              "context": context}
         try:
             record["chosen"] = await planning_order(planning_policy, record["offered"])
         except CodeStepError as error:

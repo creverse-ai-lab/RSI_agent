@@ -171,7 +171,7 @@ class ModuleChangeTest(unittest.IsolatedAsyncioTestCase):
     async def test_joint_composition_is_adopted_and_merges_the_next_phase(self):
         installed = ROOT / "rsi/policies/composition.py"
         stat = installed.stat()
-        record, call, arms = await run(Marks, propose("composition", '"joint"', '"separate"'), USER, [BENCH])
+        record, call, _ = await run(Marks, propose("composition", '"joint"', '"separate"'), USER, [BENCH])
         self.assertEqual((installed.stat().st_mtime_ns, installed.read_text()), (stat.st_mtime_ns, COMPOSITION_POLICY))
         cp = record["checkpoint"]
         state, [change] = cp["v2"], cp["v2"]["changes"]
@@ -188,7 +188,7 @@ class ModuleChangeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cp["final"]["comparison"]["mean_gain"], 1)
         [bench] = change["benchmark"]
         self.assertEqual(bench["decisions"], {"module": "composition", "current": 1, "proposed": 1, "matched": 1,
-                                              "mismatched": 0, "changed": 1})
+                                              "mismatched": 0, "changed": 1, "unattributed": 0})
         # The joint audit names each foreign change with its own case, although every item is called i1.
         scope = next(p["composition_scope"] for role, p in call.calls if role == "R8" and "composition_scope" in p)
         ids = [item["id"] for row in scope["repairs"].values() for item in row["items"]]
@@ -348,6 +348,56 @@ class ModuleChangeTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(name):
                 self.assertIs(cost_saving(data)["saved"], saved)
 
+    async def test_a_repair_no_changed_order_explains_cannot_justify_promotion(self):
+        class Single(Orders):
+            """The y-- case gets one plan, so it has no order to decide."""
+            better = False
+
+            async def __call__(self, role, p):
+                reply = await super().__call__(role, p)
+                if role == "R3" and p.get("mode") == "details" and "y--" in json.dumps(p["case"]):
+                    reply["items"] = reply["items"][:1]
+                return reply
+
+        class Drift(Single):
+            """Only the y-- repair differs between the arms, and the proposed arm's is the right one."""
+            async def __call__(self, role, p):
+                reply = await super().__call__(role, p)
+                if role == "R7" and p.get("mode") == "patch":
+                    reply["edits"][0]["after"]["arg"] = json.dumps(
+                        ["--", "-" if "y--" in json.dumps(p) and self.better else ""])
+                return reply
+
+        class Wired(Drift):
+            """The y-- case keeps two plans, and the proposed code leaves their order as it was."""
+            async def __call__(self, role, p):
+                if role == "R3" and p.get("mode") == "details" and "y--" in json.dumps(p["case"]):
+                    reply = await Orders.__call__(self, role, p)
+                    reply["items"][0]["need"] = "wiring"
+                    return reply
+                return await super().__call__(role, p)
+
+        def better(world):
+            return type(world.__name__, (world,), {"better": True})
+
+        guarded = LATEST.replace("    order, left", '    if any(p["need"] == "wiring" for p in plans):\n'
+                                 '        return [p["id"] for p in plans]\n    order, left')
+        task = {**project("nocause", ["x--", "y--"], ["a-9--"]), "meta_modules": ["planning"]}
+        # The x-- order changes and leaves the same repair in both arms; only the y-- repair decides the held-back case.
+        for world, source, expected in ((Drift, LATEST, ("held", "unverified", "unverified", 1)),
+                                        (Wired, guarded, ("held", "unverified", "unverified", 1)),
+                                        (Single, LATEST, ("adopted", "quality_improved", "improved", 0))):
+            with self.subTest(world.__name__):
+                arms = iter((better(world), world))
+                record, _, _ = await run(Orders, propose("planning", source), ORDER_USER, [task],
+                                         arm=lambda arms=arms: next(arms)())
+                [change] = record["checkpoint"]["v2"]["changes"]
+                [bench] = change["benchmark"]
+                self.assertEqual((change["status"], change["outcome"], bench["status"], bench["decisions"]["unattributed"]),
+                                 expected, bench)
+                self.assertEqual(bench["decisions"]["changed"], 1)
+                self.assertEqual(record["checkpoint"]["v2"]["policies"]["planning"]["version"], int(world is Single))
+
     async def test_interrupted_control_audit_cannot_justify_promotion(self):
         class OfflineControl(Marks):
             async def __call__(self, role, p):
@@ -387,7 +437,7 @@ class ActualMergeTest(unittest.IsolatedAsyncioTestCase):
         record, _, _ = await run(Marks, propose("composition", JOINT), USER, [BENCH], arm=Clash)
         [change] = record["checkpoint"]["v2"]["changes"]
         self.assertEqual(change["benchmark"][0]["decisions"], {"module": "composition", "current": 1, "proposed": 1,
-                                                               "matched": 1, "mismatched": 0, "changed": 0})
+                                                               "matched": 1, "mismatched": 0, "changed": 0, "unattributed": 0})
         self.assertEqual((change["outcome"], change["verification"][-1]), ("unverified", {"stage": "benchmark", "status": "held"}))
 
     def decision(self, repairs, order):

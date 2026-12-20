@@ -1,0 +1,40 @@
+{
+  "project": "order-handoff-validated",
+  "metric": "semantic",
+  "guide": "주문 문의를 처리할 담당자에게 전달할 한국어 메모를 한 줄로 쓴다. 고객이 요청한 조치를 명시하고, 입력에 없는 사실이나 처리 결과를 추가하지 않는다.",
+  "research_features": "baseline",
+  "pipeline_form": "preserve",
+  "prompt_form": "preserve",
+  "case_slots_per_round": 1,
+  "pipeline": {"steps": [
+    {"id": "memo", "op": "llm", "sources": ["input"], "arg": "고객 요청을 한 줄의 한국어 업무 메모로 요약한다. 상품과 요청한 조치를 적는다. 처리 결과는 추측하지 않는다."}
+  ]},
+  "design": [
+    {"id": "design-1", "input": {"message": "앱에서 산 주문 A-1042 스탠드가 파손됐어요. 환불해 주세요."},
+     "expected": "앱 주문 A-1042 스탠드 파손으로 환불 요청.",
+     "rejected": [{"output": "스탠드 파손으로 환불 요청.", "review": "주문번호와 구매 경로를 빠뜨렸다."}]},
+    {"id": "design-2", "input": {"message": "온라인몰 주문 B-2210 의자를 다음 주 월요일에 받고 싶어요."},
+     "expected": "온라인몰 주문 B-2210 의자 배송을 다음 주 월요일로 변경 요청.",
+     "rejected": [{"output": "의자 배송을 다음 주 월요일로 변경 요청.", "review": "주문번호와 구매 경로가 누락됐다."}]}
+  ],
+  "design_validation": [
+    {"id": "check-1", "input": {"message": "전화로 주문한 C-3301 가방을 검정색으로 교환 부탁드립니다."},
+     "expected": "주문 C-3301 가방을 검정색으로 교환 요청.",
+     "rejected": [{"output": "전화로 주문한 가방을 검정색으로 교환 요청."}]},
+    {"id": "check-2", "input": {"message": "매장에서 예약한 D-4417 조명 배송 전에 연락을 부탁해요."},
+     "expected": "주문 D-4417 조명 배송 전 연락 요청.",
+     "rejected": [{"output": "매장 예약 조명 배송 전 연락 요청."}]}
+  ],
+  "dev": [
+    {"id": "dev-1", "input": {"message": "앱에서 주문한 E-5528 키보드 영수증을 다시 보내 주세요."},
+     "expected": "주문 E-5528 키보드 영수증 재발송 요청."},
+    {"id": "dev-2", "input": {"message": "주문 F-6639 수납함을 아직 보내지 않았다면 취소해 주세요."},
+     "expected": "주문 F-6639 수납함이 출고 전이라면 취소 요청."}
+  ],
+  "final": [
+    {"id": "final-1", "input": {"message": "온라인몰 주문 G-7040 책상 배송지를 회사로 바꿔 주세요."},
+     "expected": "주문 G-7040 책상 배송지를 회사로 변경 요청."},
+    {"id": "final-2", "input": {"message": "주문 H-0851 책장 설치 설명서를 이메일로 받을 수 있을까요?"},
+     "expected": "주문 H-0851 책장 설치 설명서를 이메일로 발송 요청."}
+  ]
+}

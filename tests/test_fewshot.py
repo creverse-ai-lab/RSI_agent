@@ -104,6 +104,36 @@ class FewShotGraphTest(unittest.IsolatedAsyncioTestCase):
                 few_shot_config({"few_shot": bad})
 
 
+    async def test_a_lost_design_run_marks_the_trial_incomplete_without_another_request(self):
+        class Lossy(Learner):
+            async def __call__(self, role, payload):
+                if role == "TASK" and payload["instruction"] == "copy":
+                    self.calls.append((role, deepcopy(payload)))
+                    if payload["sources"]["input"] == "x--" and self.lose and not getattr(self, "lost", False):
+                        self.lost = True
+                        raise RuntimeError("network unavailable")
+                    return {"output": payload["sources"]["input"]}
+                return await super().__call__(role, payload)
+
+        runs = {}
+        for lose in (False, True):
+            model = Lossy()
+            model.lose = lose
+            runs[lose] = model, await self.run_graph(model, rounds=2)
+        (clean, _), (model, cp) = runs[False], runs[True]
+        first, second = (rd["few_shot"] for rd in cp["rounds"])
+        # The labeled example still stands in for the lost run, and the loss stays on record without its text.
+        self.assertEqual((first["status"], first["origins"], first.get("incomplete")),
+                         ("compared", {"bootstrapped": 0, "labeled": 2}, True))
+        # Round two reuses the cached design runs as before and reports the same loss.
+        self.assertEqual((second["status"], second.get("incomplete")), ("already_compared", True))
+        self.assertNotIn("network", json.dumps(cp["rounds"]))
+        self.assertFalse(any(rd["few_shot"].get("incomplete") for rd in runs[False][1]["rounds"]))
+        # Recording the loss asks the model nothing more, in the same order.
+        self.assertEqual([role for role, _ in model.calls], [role for role, _ in clean.calls])
+        design = [p for role, p in model.calls if role == "TASK" and p["sources"]["input"] in ("x--", "y..")]
+        self.assertEqual(len(design), 2)
+
 class ExampleFieldTest(unittest.IsolatedAsyncioTestCase):
     async def test_examples_reach_the_model_step_and_are_validated(self):
         seen = []

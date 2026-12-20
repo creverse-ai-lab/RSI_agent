@@ -4,9 +4,10 @@ import hashlib
 import json
 from pathlib import Path
 
+from .fewshot import check_held_out_examples, held_elsewhere
 from .joint_search import validate_joint_search
 from .model import BudgetExceeded
-from .role_search import minimum_trials, search_roles, validate_role_search
+from .role_search import minimum_trials, role_case_identities, role_case_objects, search_roles, validate_role_search
 
 
 def _calibration_project():
@@ -37,10 +38,29 @@ def _key(value):
 
 
 def _identities(project):
-    for split in ("design", "dev", "final", "frozen_controls"):
+    """Inputs and origins of a project's cases, with what its role calibration cases send."""
+    for split in ("design", "dev", "final", "frozen_controls", "design_validation"):
         for case in project.get(split, []):
             yield ("input", _key(case["input"]))
-            yield ("source_id", _key(case.get("source_id", case["id"])))
+            yield ("source_id", _key(case["source_id"])) if "source_id" in case else ("case_id", _key(case["id"]))
+    for key, value in role_case_identities(project.get("rsi_model_search")):
+        yield (key, _key(value))
+    for value in role_case_objects(project.get("rsi_model_search")):
+        yield ("sent", _key(value))
+
+
+def _shares_data(one, other):
+    """The same input, or an explicit source_id that names the other's source or case. Two case IDs alone are
+    local names in unrelated projects, such as dev-0 in both."""
+    mine, theirs = set(_identities(one)), set(_identities(other))
+
+    def named(ids, kinds):
+        return {key for kind, key in ids if kind in kinds}
+    return bool(named(mine, ("input",)) & named(theirs, ("input",))
+                or named(mine, ("sent",)) & named(theirs, ("input",))
+                or named(theirs, ("sent",)) & named(mine, ("input",))
+                or named(mine, ("source_id",)) & named(theirs, ("source_id", "case_id"))
+                or named(theirs, ("source_id",)) & named(mine, ("case_id",)))
 
 
 def _validation(raw, target):
@@ -54,7 +74,7 @@ def _validation(raw, target):
             {"optimization_layers", "rsi_model_search", "joint_search"} & project.keys()):
         raise ValueError("Use an independent exact validation_project without nested search")
     validate_manifest(project)
-    if set(_identities(project)).intersection(_identities(target)):
+    if _shares_data(project, target):
         raise ValueError("Optimas validation examples overlap the target project")
     n, limit = raw.get("max_trials_per_role", 2), raw.get("calls_per_trial", 32)
     if type(n) is not int or n < 1 or type(limit) is not int or limit < 2:
@@ -76,6 +96,8 @@ def check_role_validation(manifest):
     if "spec_from" in project:
         raise ValueError("The Optimas validation_project must derive its own evaluation criteria, without spec_from")
     baseline_pipeline(project, None)
+    # The other way round, baseline_pipeline checks the target's pipeline against this project.
+    check_held_out_examples(project.get("pipeline"), manifest)
 
 
 def resolve_layers(manifest):
@@ -115,8 +137,19 @@ def resolve_layers(manifest):
     return result
 
 
+def setup_requests(manifest, weighted):
+    """Requests before the first round: R1 and R2, or R1 alone in a v2 run without design cases (rsi.workflow)."""
+    return 1 if weighted and not manifest.get("design") else 2
+
+
 def layer_enabled(manifest, name):
     return name in manifest.get("optimization_layers", {}) and manifest["optimization_layers"][name] is not False
+
+
+def role_validation(manifest):
+    """The project on which Optimas chooses the roles, in a list that is empty without Optimas."""
+    manifest = resolve_layers(manifest)
+    return [manifest["optimization_layers"]["optimas"]["validation_project"]] if layer_enabled(manifest, "optimas") else []
 
 
 def layer_budget(manifest):
@@ -204,7 +237,7 @@ async def _global_trial(project, profiles, model, cap):
                 "called": dict(client.called), "reasons": [str(error), *client.failed]}
 
 
-async def validate_role_changes(manifest, report, incumbent, model, save_state, state):
+async def validate_role_changes(manifest, report, incumbent, model, save_state, state, setup=2):
     from .role_reward import align_roles
     cfg = manifest["optimization_layers"]["optimas"]
     trials = dict(state or {})
@@ -212,9 +245,11 @@ async def validate_role_changes(manifest, report, incumbent, model, save_state, 
     async def evaluate(profiles):
         key = _key(profiles)
         if key not in trials:
-            if model.remaining < cfg["calls_per_trial"] + 2:
+            if model.remaining < cfg["calls_per_trial"] + setup:
                 raise BudgetExceeded("Insufficient remaining budget for Optimas validation and target setup")
-            trial = await _global_trial(cfg["validation_project"], profiles, model, cfg["calls_per_trial"])
+            # Its R7 must not show the target's held-out inputs either.
+            with held_elsewhere(manifest):
+                trial = await _global_trial(cfg["validation_project"], profiles, model, cfg["calls_per_trial"])
             trials[key] = {"profiles": dict(profiles), "result": trial}
             save_state(dict(trials))
         return trials[key]["result"]
@@ -239,8 +274,12 @@ def search_fingerprint(model, manifest, config, incumbent):
                  "code": _code_version()})
 
 
-async def configure_run_roles(model, manifest, store, record, config):
-    """Choose the RSI role profiles once per run. The phase stays rsi_model_search when no profile qualifies."""
+async def configure_run_roles(model, manifest, store, record, config, weighted=False):
+    """Choose the RSI role profiles once per run. The phase stays rsi_model_search when no profile qualifies.
+
+    `weighted` is set for a v2 run, whose setup may need one request fewer (setup_requests).
+    """
+    setup = setup_requests(manifest, weighted)
     cp = record["checkpoint"]
     if "effective_role_parameters" in cp:
         model.role_parameters.update(cp["effective_role_parameters"])
@@ -259,7 +298,7 @@ async def configure_run_roles(model, manifest, store, record, config):
         store.save(run_id, cp)
         return cp
     if report is None:
-        reserved = layer_budget(manifest) + 2  # Keep Optimas validation and R1/R2 setup funded.
+        reserved = layer_budget(manifest) + setup  # Keep Optimas validation and R1/R2 setup funded.
         minimum = minimum_trials(config, progress) + reserved
         if model.remaining < minimum:
             raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
@@ -282,7 +321,7 @@ async def configure_run_roles(model, manifest, store, record, config):
             store.save(run_id, {**cp, "role_validation": state})
 
         report = await validate_role_changes(manifest, report, incumbent, model, save_validation,
-                                             cp.get("role_validation", {}))
+                                             cp.get("role_validation", {}), setup)
         cp.pop("role_validation", None)
         cp["rsi_model_search"] = report
     missing = [role for role in config["roles"] if role not in report["role_parameters"]]
@@ -290,7 +329,8 @@ async def configure_run_roles(model, manifest, store, record, config):
         reason = "No eligible measured RSI model profile for " + ", ".join(missing)
         cp.update(phase="rsi_model_search", release_blocked=True,
                   final={"status": "role_search_failed", "release_reasons": [reason]})
-        store.fail_role_search(run_id, cp)
+        # A run that ended here never started its v2 phases; the state run_v2 kept for resuming is not reported.
+        store.fail_role_search(run_id, {k: v for k, v in cp.items() if k != "v2"})
         return cp
     model.role_parameters.update(report["role_parameters"])
     cp.update(phase="specify", effective_role_parameters=dict(model.role_parameters))

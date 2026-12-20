@@ -1,7 +1,18 @@
+import io
+import json
+import os
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import ClassVar
+from unittest import mock
 
+from rsi.__main__ import main
 from rsi.model import BudgetExceeded
-from rsi.role_search import minimum_trials, search_roles, trial_count, validate_role_search
+from rsi.role_search import (check_held_out_role_cases, minimum_trials, role_case_identities, search_roles,
+                             trial_count, validate_role_search)
+from tests.test_v2 import BENCH, USER
 
 
 def priced(value):
@@ -194,3 +205,67 @@ class RoleSearchTest(unittest.IsolatedAsyncioTestCase):
         for value in (1, "false", None):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "reuse"):
                 validate_role_search({**base, "reuse": value})
+
+
+def searching(*payloads):
+    return {"models": ["one"], "roles": ["R7"],
+            "role_cases": {"R7": [{"payload": p, "checks": [{"path": ["ok"], "equals": True}]} for p in payloads]}}
+
+
+class HeldOutObjectTest(unittest.TestCase):
+    """A held-out object or array input sent whole, under any key or as the payload, reaches the role candidates."""
+    HELD: ClassVar[dict] = {"text": "Red  Room\t", "tags": [1, True]}
+
+    def manifest(self, split, *payloads):
+        held = [{"id": "held", "input": self.HELD, "expected": "Red Room"},
+                {"id": "rows", "input": [{"n": 1}, {"n": 2}], "expected": 3}]
+        return {"final": held if split == "final" else [], split: held, "rsi_model_search": searching({"probe": 1}, *payloads)}
+
+    def test_a_whole_input_anywhere_in_a_payload_is_refused_for_every_held_out_split(self):
+        for split in ("final", "design_validation", "frozen_controls"):
+            for payload in (dict(self.HELD), {"case": self.HELD}, {"cases": [{"x": [self.HELD]}]},
+                            {"input": self.HELD}, {"rows": [{"n": 1}, {"n": 2}]}):
+                with self.subTest(split=split, payload=payload), self.assertRaisesRegex(ValueError, f"{split} case"):
+                    check_held_out_role_cases(self.manifest(split, payload))
+
+    def test_similar_values_parts_and_shared_probes_are_kept(self):
+        check_held_out_role_cases(self.manifest("final",
+            {"probe": 1},  # The same probe in another role case is not held-out data.
+            {"note": self.HELD["text"], "tags": [1, True]},  # A string and a component of the input.
+            {"text": self.HELD["text"]}, {**self.HELD, "extra": 1},  # Some keys, or more.
+            {"case": {"text": "Red  Room\t", "tags": [1.0, True]}}, {"case": {"text": "Red  Room\t", "tags": [1, 1]}},
+            {"rows": [{"n": 1}]}, {"rows": [{"n": 2}, {"n": 1}]}, {"n": 1}))
+
+    def test_explicit_inputs_of_any_kind_are_still_refused(self):
+        manifest = {"final": [{"id": "word", "input": "Red", "expected": "Red"}, {"id": "n", "input": 7, "expected": 7}]}
+        for payload in ({"input": "Red"}, {"case": {"input": 7}}, {"case": {"source_id": "word"}}):
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "role_cases repeats"):
+                check_held_out_role_cases({**manifest, "rsi_model_search": searching(payload)})
+        check_held_out_role_cases({**manifest, "rsi_model_search": searching({"note": "Red"}, {"n": 7}, {"input": 7.0})})
+
+    def test_the_explicit_identities_of_the_fingerprint_are_unchanged(self):
+        search = searching({"probe": 1}, {"case": self.HELD}, {"input": "Red", "x": {"source_id": "s"}})
+        self.assertEqual(role_case_identities(search), [("input", "Red"), ("source_id", "s")])
+
+
+class HeldOutObjectCommandTest(unittest.TestCase):
+    def test_run_v2_refuses_before_any_client_or_request(self):
+        payloads = (dict(USER["final"][0]["input"]), {"case": USER["final"][0]["input"]})
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.dict(os.environ, {"AZURE_OPENAI_ENDPOINT": "https://example.invalid", "AZURE_OPENAI_API_KEY": "test"}), \
+                mock.patch("rsi.model._post", side_effect=AssertionError("request")) as post, \
+                mock.patch("rsi.__main__.AzureModel", side_effect=AssertionError("client")) as client:
+            meta = Path(d, "meta.json")
+            meta.write_text(json.dumps(BENCH))
+            for payload in payloads:
+                path = Path(d, "user.json")
+                path.write_text(json.dumps({**USER, "rsi_model_search": searching(payload)}))
+                error = io.StringIO()
+                argv = ["rsi", "--db", str(Path(d, "runs.sqlite")), "run-v2", str(path), "--rounds", "1",
+                        "--model", "stub", "--meta-task", str(meta), "--max-calls", "500"]
+                with self.subTest(payload=payload), mock.patch("sys.argv", argv), redirect_stdout(io.StringIO()), \
+                        redirect_stderr(error), self.assertRaises(SystemExit) as stop:
+                    main()
+                self.assertEqual(stop.exception.code, 1)
+                self.assertIn("role_cases repeats the input of final case 'final-x9'", error.getvalue())
+            self.assertEqual((post.call_count, client.call_count), (0, 0))

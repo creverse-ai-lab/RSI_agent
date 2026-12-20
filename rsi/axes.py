@@ -4,6 +4,7 @@ Nothing here changes what the grader sees. A reviewed criterion stays as written
 because the sheet may only hold what the person's own sources establish.
 """
 
+from .reliability import same_output
 from .rubric import _contains_quote, human_sources
 
 CHECKS = ("alignment", "boundary", "observable")
@@ -17,16 +18,21 @@ def _text(row, name):
     return row[name].strip()
 
 
-def frozen_criteria(record, guide, metric, design):
-    """The criteria of an earlier run, usable only for the guide, design cases and metric they were derived from."""
+def frozen_criteria(record, guide, metric, design, validation=None):
+    """The criteria of an earlier run, usable only for the guide, design cases, held-out validation cases and metric
+    they were derived from."""
     source = record["checkpoint"].get("spec")
     if not isinstance(source, dict) or not isinstance(source.get("requirements"), list) \
             or not isinstance(source.get("preferences"), list):
         raise ValueError("spec_from run has no evaluation specification yet")
     if source.get("guide", "") != guide or source.get("metric") != metric:
         raise ValueError("spec_from run was specified for a different guide or metric")
-    if record["manifest"].get("design", []) != design:
+    # Match the JSON values used by the run fingerprint. Python equality conflates True with 1.
+    if not same_output(record["manifest"].get("design", []), design):
         raise ValueError("spec_from run derived its preferences from different design cases")
+    if not same_output(record["manifest"].get("design_validation"), validation):
+        # A required pattern means what its validation established: none, or these held-out cases.
+        raise ValueError("spec_from run validated its preferences on different design_validation cases")
     frozen = {"requirements": source["requirements"], "preferences": source["preferences"],
               "rubric_version": source.get("rubric_version", 1)}
     frozen.update({key: source[key] for key in CARRIED if key in source})

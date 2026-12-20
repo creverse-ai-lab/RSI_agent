@@ -171,7 +171,12 @@
         document.querySelector(`#cases [data-split="${split}"]`).replaceChildren();
         for (const row of cases[split]) addCase(split, row);
       }
-      note.textContent = `${file.name}: ` + SPLITS.map(([split, title]) => `${title.split(" (")[0]} ${cases[split].length}건`).join(", ") + "을 불러왔습니다.";
+      // Held-out validation cases have no form section: they ride in keptTop, and a file without them clears old ones.
+      const validation = cases.design_validation || [];
+      if (validation.length) keptTop.design_validation = validation; else delete keptTop.design_validation;
+      showKept();
+      note.textContent = `${file.name}: ` + SPLITS.map(([split, title]) => `${title.split(" (")[0]} ${cases[split].length}건`)
+        .concat(validation.length ? [`설계 검증 ${validation.length}건`] : []).join(", ") + "을 불러왔습니다.";
       $("preview").open = false;
     } catch (problem) {
       note.textContent = "";

@@ -10,10 +10,12 @@ from pathlib import Path
 from langsmith import tracing_context
 
 from .cases import repair_record
+from .contrast import directions
 from .frozen_pool import compare_frozen_pool, validate_frozen_pool
 from .history import iter_rounds
 from .model import AzureModel, MODEL, PIPELINE_FORMS, PROMPT_DIR, PROMPT_FORMS
-from .optimization_layers import check_role_validation, configure_run_roles, layer_budget, layer_enabled, resolve_layers
+from .optimization_layers import (check_role_validation, configure_run_roles, layer_budget, layer_enabled, resolve_layers,
+                                  setup_requests)
 from .reliability import build_scoring_sheet, validate_full_score_exception
 from .research_report import round_research_metrics
 from .parameters import calibrate, read_profiles
@@ -25,7 +27,8 @@ from .usage import price_rates
 from .axes import frozen_criteria
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
-from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, provenance, replay_v2, run_v2, validate_v2
+from .fewshot import check_held_out_examples
+from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, legacy_provenance, provenance, replay_v2, run_v2, validate_v2
 from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, frozen_weights, validate_manifest
 
 
@@ -136,6 +139,7 @@ def review(record, full=False, fact_labels=None):
     synthetic = cp.get("synthetic_controls") or {}
     return {**summary, "phase": cp.get("phase"), "rounds": rows,
             "research_features": cp.get("spec", {}).get("research_features", {}),
+            **({"contrast": {**cp["contrast"], "directions": directions(cp.get("spec", {}))}} if cp.get("contrast") else {}),
             "synthetic_controls": {key: synthetic[key] for key in ("status", "reason", "label_source", "audit")
                                    if key in synthetic},
             "pool_coverage": cp.get("pool_coverage"), "selector_summary": audit.get("summary"),
@@ -157,7 +161,7 @@ def optimizer_version():
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
                "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
-               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "history.py", "v2.py", "v2_cost.py", "policy_memory.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
+               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "contrast.py", "history.py", "v2.py", "v2_cost.py", "policy_memory.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({str(p.relative_to(PROMPT_DIR.parent.parent)): p.read_text() for p in files})
@@ -266,7 +270,8 @@ def prepare_run(args, store, *, weighted=False):
     if "spec_from" in manifest:
         # Checked before a run version is created, so a wrong run ID or guide does not leave a failed version.
         frozen = frozen_criteria(store.get(manifest["spec_from"]), manifest.get("guide", ""),
-                                 manifest.get("metric", "semantic"), manifest.get("design", []))
+                                 manifest.get("metric", "semantic"), manifest.get("design", []),
+                                 manifest.get("design_validation"))
         if weighted:
             frozen_weights(manifest, frozen)
     deployment = getattr(args, "model", MODEL)
@@ -307,7 +312,8 @@ def prepare_run(args, store, *, weighted=False):
     if tariffs:
         cfg["model_tariffs"] = tariffs
     if "rsi_model_search" in manifest:
-        minimum = minimum_trials(validate_role_search(manifest["rsi_model_search"])) + layer_budget(manifest) + 2
+        minimum = (minimum_trials(validate_role_search(manifest["rsi_model_search"])) + layer_budget(manifest)
+                   + setup_requests(manifest, weighted))
         if args.max_calls < minimum:
             raise ValueError(f"Role calibration and graph setup require at least {minimum} remaining requests")
     runtime_tariffs = dict(tariffs)
@@ -318,7 +324,7 @@ def prepare_run(args, store, *, weighted=False):
     return manifest, cfg, client
 
 
-def begin_run(client, args, store, manifest, cfg):
+def begin_run(client, args, store, manifest, cfg, tasks=()):
     """Start or resume the run. Returns (record, client of the optimized task), without a client when the run is finished.
 
     The client checks the model name, the endpoint and the key when it is created, without a request. It is created
@@ -328,6 +334,8 @@ def begin_run(client, args, store, manifest, cfg):
 
     def prepare(approved):
         baseline_pipeline(manifest, approved)
+        # The approved pipeline's examples reach the roles of the run, and through them its benchmark tasks.
+        check_held_out_examples(approved, *tasks)
         # Every request is reserved in the store first.
         run["client"] = client(
             max_calls=args.max_calls, prompt_form=cfg.get("prompt_form", "free"),
@@ -382,12 +390,21 @@ async def run_two_layer(args, store):
             used = store.get(latest["id"])["config"].get("v2", {}).get("policy_memory", [])
             if [row["run_id"] for row in used] == sorted(run_ids) and used != memory["sources"]:
                 raise ValueError("The evidence of a policy memory source changed since this run was started")
-    cfg = {**cfg, "patience": args.patience,
-           "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls,
-                  "meta_cost_repeats": args.meta_cost_repeats, "provenance": digest(provenance(manifest, tasks, memory)),
-                  **({"policy_memory": memory["sources"]} if memory else {})}}
+    known = provenance(manifest, tasks, memory)
+
+    def configured(provenance):
+        return {**cfg, "patience": args.patience,
+                "v2": {"phases": args.phases, "meta_tasks": digest(tasks), "meta_max_calls": args.meta_max_calls,
+                       "meta_cost_repeats": args.meta_cost_repeats, "provenance": digest(provenance),
+                       **({"policy_memory": memory["sources"]} if memory else {})}}
+    cfg, legacy = configured(known), configured(legacy_provenance(known))
+    for latest in store.runs(manifest["project"], 1):
+        # An interrupted run started before fingerprints kept case IDs continues if nothing else differs.
+        latest = store.get(latest["id"])
+        if (latest["status"], latest["manifest"], latest["config"]) == ("running", manifest, legacy):
+            cfg = legacy
     client = partial(client, v2_planning=True)
-    record, model = begin_run(client, args, store, manifest, cfg)
+    record, model = begin_run(client, args, store, manifest, cfg, tasks)
     if record["status"] == "running":
         run_id = record["id"]
         print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)

@@ -95,6 +95,16 @@ class AxisScoreTest(unittest.TestCase):
         self.assertEqual([c["id"] for c in exploration_queue(dev, cp, 1)], ["x"])
         self.assertEqual([c["id"] for c in exploration_queue(dev, cp, 1, "G1")], ["y"])
 
+    def test_frozen_criteria_distinguish_boolean_and_numeric_labels(self):
+        spec = {"guide": "g", "metric": "semantic", "requirements": [], "preferences": []}
+        cases = [{"id": "d1", "input": "is available?", "expected": True}]
+        changed = [{**cases[0], "expected": 1}]
+        for split in ("design", "design_validation"):
+            record = {"checkpoint": {"spec": spec}, "manifest": {split: cases}}
+            with self.subTest(split=split), self.assertRaisesRegex(ValueError, split):
+                frozen_criteria(record, "g", "semantic", changed if split == "design" else [],
+                                changed if split == "design_validation" else None)
+
     def test_frozen_criteria_require_the_same_guide_and_metric(self):
         source = {"guide": "g", "metric": "semantic", "requirements": [{"id": "G1"}], "preferences": [], "rubric_version": 3,
                   "rubric_additions": [{"id": "RC-1"}], "scoring_sheet": ["stale"]}

@@ -176,20 +176,31 @@ def _http_message(err, secret, body):
     return " ".join([f"Azure HTTP {err.code}", *details])
 
 
+class IncompleteResponse(RuntimeError, ValueError):
+    """No usable reply arrived. Callers that tell a failed request from a rejected reply see a RuntimeError, as
+    for a failed request; callers that ask once more after an unusable reply still see a ValueError."""
+
+
 def _content(body, model):
-    returned = body.get("model", "")
-    if returned != model and not returned.startswith(model + "-"):
-        raise ValueError("Azure returned an unexpected model")
-    if body.get("status") != "completed":
-        raise ValueError("Azure response did not complete")
-    chunks = [part for message in body.get("output", []) if message.get("type") == "message"
-              for part in message.get("content", [])]
-    if any(part.get("type") == "refusal" for part in chunks):
-        raise ValueError("Azure did not return role content")
-    raw = "".join(part["text"] for part in chunks if part.get("type") == "output_text")
-    result = json.loads(raw)
+    try:
+        returned = body.get("model", "")
+        if returned != model and not returned.startswith(model + "-"):
+            raise IncompleteResponse("Azure returned an unexpected model")
+        if body.get("status") != "completed":
+            raise IncompleteResponse("Azure response did not complete")
+        chunks = [part for message in body.get("output", []) if message.get("type") == "message"
+                  for part in message.get("content", [])]
+        if any(part.get("type") == "refusal" for part in chunks):
+            raise IncompleteResponse("Azure did not return role content")
+        raw = "".join(part["text"] for part in chunks if part.get("type") == "output_text")
+    except (AttributeError, TypeError, KeyError):
+        raise IncompleteResponse("Azure returned a malformed response") from None
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        raise IncompleteResponse("Azure role output is not valid JSON") from None
     if not isinstance(result, dict):
-        raise ValueError("Azure role output must be a JSON object")
+        raise IncompleteResponse("Azure role output must be a JSON object")
     return result
 
 
@@ -422,8 +433,10 @@ class AzureModel:
                     if attempt == attempt_limit:
                         raise RuntimeError(f"Azure connection failed after {attempt_limit} attempt(s)") from None
                     delay = 2 ** attempt
+                except ValueError:
+                    raise IncompleteResponse("Azure returned a body that is not JSON") from None
                 else:
-                    usage = body.get("usage") or {}
+                    usage = (body.get("usage") if isinstance(body, dict) else None) or {}
                     ledger[-1] = self._record_usage(ticket, usage, model)
                     totals = {k: sum(row[k] for row in ledger) for k in ("input_tokens", "output_tokens")}
                     result = RoleResult(_content(body, model), totals, attempt)

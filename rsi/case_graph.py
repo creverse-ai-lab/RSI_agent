@@ -6,7 +6,13 @@
 Each node is one stage of rsi.cases. A node that raises records the failure on the case result and jumps
 to finish, so a case always returns its findings and dispositions. The parent graph starts one instance
 per development case with Send and collects the results.
+
+A v2 planning comparison (rsi.v2) sets `shared_plans`: in one pass, finish keeps each case as route left it instead
+of finishing it; then diagnose hands both arms a copy of what was kept for the same case and inputs, which goes on to
+repair, so the order is the only thing the arms decide apart.
 """
+from contextvars import ContextVar
+from copy import deepcopy
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -37,6 +43,15 @@ class CaseState(TypedDict, total=False):
     plans: dict
     guards: dict
     failed: bool
+    reused: bool
+
+
+# {"prepare": bool, "cases": {case id: {"inputs": ..., "state": ...}}}, or None outside a planning comparison.
+shared_plans = ContextVar("shared_plans", default=None)
+# What a case's findings and plans are made from; the remaining budget and the planning code are not.
+PLAN_INPUTS = ("spec", "case", "base", "baseline_run", "history", "case_facts", "fact_extraction_error", "experience",
+               "regression_checks", "step_rewards")
+PLAN_STATE = ("result", "routing", "actionable_ids", "aligned", "plans", "guards", "failed")
 
 
 def build_case_graph(call, run_pipeline, experience_limit=6):
@@ -50,7 +65,21 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
         node.__name__ = stage.__name__
         return node
 
+    def inputs(state):
+        return {key: state.get(key) for key in PLAN_INPUTS}
+
+    def preparing():
+        shared = shared_plans.get()
+        return bool(shared and shared["prepare"])
+
+    def kept(state):
+        shared = shared_plans.get()
+        entry = shared["cases"].get(state["case"]["id"]) if shared and not shared["prepare"] else None
+        return entry["state"] if entry and entry["inputs"] == inputs(state) else None
+
     async def diagnose(state):
+        if (found := kept(state)) is not None:
+            return {**deepcopy(found), "reused": True}
         result = state["result"]
         routing, ids = await stage_diagnose(
             call, state["spec"], state["case"], state["base"], state["baseline_run"], state["history"],
@@ -85,6 +114,10 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
         return {"result": result}
 
     async def finish(state):
+        if preparing():
+            shared_plans.get()["cases"][state["case"]["id"]] = deepcopy(
+                {"inputs": inputs(state), "state": {key: state[key] for key in PLAN_STATE if key in state}})
+            return {}
         result = state["result"]
         if not state.get("failed"):
             note_gaps(result)
@@ -96,15 +129,19 @@ def build_case_graph(call, run_pipeline, experience_limit=6):
     def after(following):
         return lambda state: "finish" if state.get("failed") else following
 
+    def to_repair(state):
+        # While plans are prepared, finish keeps the case instead of repairing it.
+        return "repair" if not preparing() and not state.get("failed") and state.get("plans") else "finish"
+
     graph = StateGraph(CaseState)
     for stage in (diagnose, plan, route, repair):
         graph.add_node(stage.__name__, guarded(stage))
     graph.add_node("finish", finish)
     graph.add_edge(START, "diagnose")
-    graph.add_conditional_edges("diagnose", after("plan"), ["plan", "finish"])
+    graph.add_conditional_edges("diagnose", lambda state: to_repair(state) if state.get("reused") else after("plan")(state),
+                                ["plan", "repair", "finish"])
     graph.add_conditional_edges("plan", after("route"), ["route", "finish"])
-    graph.add_conditional_edges("route", lambda state: "repair" if not state.get("failed") and state.get("plans")
-                                else "finish", ["repair", "finish"])
+    graph.add_conditional_edges("route", to_repair, ["repair", "finish"])
     graph.add_edge("repair", "finish")
     graph.add_edge("finish", END)
     # A case is never resumed halfway: the parent reruns the whole round, so nothing is checkpointed here.

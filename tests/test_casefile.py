@@ -1,10 +1,18 @@
 """The case file format: the CSV and Excel templates and what an upload is read as."""
+import copy
+import csv
 import io
+import json
 import unittest
 import zipfile
+from pathlib import Path
+from xml.sax.saxutils import escape
 
 from rsi.casefile import (HEADERS, CaseFileError, parse_case_file, parse_rows, parse_value, read_xlsx, template_csv,
                           template_xlsx)
+from rsi.workflow import validate_manifest
+
+VALIDATED = json.loads((Path(__file__).resolve().parents[1] / "examples/contrast-validation.json").read_text())
 
 
 def workbook(sheet, shared=None):
@@ -93,6 +101,52 @@ class ParseTest(unittest.TestCase):
             parse_case_file("x.xlsx", workbook('<!DOCTYPE a [<!ENTITY b "c">]>'))
         with self.assertRaisesRegex(CaseFileError, "첫 시트"):
             parse_case_file("x.xlsx", template_xlsx()[:0] + self.empty_zip())
+
+    @staticmethod
+    def sheet_rows(manifest):
+        """The labelled splits of a manifest as case-file rows, 설계검증 written with a space as people type it."""
+        names = {"design": "설계", "design_validation": "설계 검증", "dev": "개발", "final": "최종"}
+        rows = [list(HEADERS)]
+        for split, name in names.items():
+            for case in manifest[split]:
+                rejected = case.get("rejected", [{}])[0]
+                rows.append([name, case["id"], json.dumps(case["input"], ensure_ascii=False), case["expected"], "",
+                             rejected.get("output", ""), rejected.get("review", "")])
+        return rows
+
+    def test_design_validation_rows_reach_the_manifest_checks_from_csv_and_xlsx(self):
+        rows = self.sheet_rows(VALIDATED)
+        text = io.StringIO()
+        csv.writer(text).writerows(rows)
+        sheet = "".join(f'<row r="{n}">' + "".join(f'<c r="{chr(65 + i)}{n}" t="inlineStr"><is><t>{escape(v)}</t></is></c>'
+                                                     for i, v in enumerate(row) if v) + "</row>" for n, row in enumerate(rows, 1))
+        for name, data in (("v.csv", text.getvalue().encode("utf-8")), ("v.xlsx", workbook(sheet))):
+            with self.subTest(name=name):
+                cases = parse_case_file(name, data)
+                self.assertEqual(cases, {split: VALIDATED[split] for split in ("design", "dev", "final", "design_validation")})
+                manifest = {**copy.deepcopy(VALIDATED), **cases}
+                validate_manifest(manifest)
+                # The shared checks still judge the uploaded validation cases.
+                manifest["design_validation"][1]["input"] = manifest["design"][0]["input"]
+                with self.assertRaisesRegex(ValueError, "across evaluation splits"):
+                    validate_manifest(manifest)
+                del manifest["design_validation"][1]
+                with self.assertRaisesRegex(ValueError, "at least 2 original cases"):
+                    validate_manifest(manifest)
+        legacy = parse_rows([row for row in rows if row[0] != "설계 검증"])
+        self.assertNotIn("design_validation", legacy)
+        self.assertNotIn("design_validation", parse_case_file("t.xlsx", template_xlsx()))
+        unlabelled = parse_rows([["구역", "사례ID", "입력", "반려출력"], ["design_validation", "v", "x", "y"], ["설계검증", "w", "z", "q"]])
+        with self.assertRaisesRegex(ValueError, "needs a reference"):
+            validate_manifest({**copy.deepcopy(VALIDATED), "design_validation": unlabelled["design_validation"]})
+
+    def test_rejected_outputs_stay_with_design_and_validation_ids_stay_unique(self):
+        for message, rows in {
+            "2행: 반려출력은 설계, 설계검증 사례에만": [["구역", "입력", "기대값", "반려출력"], ["개발", "x", "y", "z"]],
+            "3행: 사례ID 'a'가 2행과 겹칩니다": [["구역", "사례ID", "입력"], ["설계", "a", "x"], ["설계검증", "a", "y"]],
+        }.items():
+            with self.subTest(message=message), self.assertRaisesRegex(CaseFileError, message):
+                parse_rows(rows)
 
     @staticmethod
     def empty_zip():

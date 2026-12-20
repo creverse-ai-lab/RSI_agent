@@ -9,15 +9,17 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
 from rsi.__main__ import review, run_two_layer
 from rsi.model import AzureModel
 from rsi.optimization_layers import resolve_layers
-from rsi.policy_memory import load_policy_memory
+from rsi.policy_memory import check_policy_memory, load_policy_memory
 from rsi.store import Store
-from rsi.v2 import incident_pattern, run_v2
+from rsi.v2 import fingerprint, incident_pattern, overlaps, run_v2
+from rsi.workflow import digest
 from tests.test_v2 import BENCH as SELECT_BENCH, SMALLEST, USER as SELECT_USER, World, task as select_task
 from tests.test_v2_modules import (BENCH, JOINT, LATEST, ORDER_BENCH, ORDER_COST, ORDER_USER, ROOT, USER, Marks, Orders, project,
                                    proposals, propose)
@@ -319,12 +321,96 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
                 await load_policy_memory(self.store, [old["id"]], target, tasks)
         self.assertEqual(len((await load_policy_memory(self.store, [old["id"]], PLAN_TARGET, [PLAN_BENCH]))["tasks"]), 2)
 
+    async def test_memory_read_before_its_source_changed_is_refused_before_any_request(self):
+        source = await self.planning_source()
+        fresh = {**PLAN_TARGET, "project": "fresh"}
+        memories = {name: await load_policy_memory(self.store, [source], target, [PLAN_BENCH])
+                    for name, target in (("resumed", PLAN_TARGET), ("new", fresh))}
+        memory = memories["resumed"]
+        # Unchanged, the memory the command line has just loaded is not replayed again.
+        with mock.patch("rsi.policy_memory.replay_v2", side_effect=AssertionError("replay")):
+            self.assertEqual(await check_policy_memory(self.store, memory, PLAN_TARGET, [PLAN_BENCH]), memory)
+        options = {"phases": 2, "rounds": 1, "tasks": [PLAN_BENCH], "bench_call": Orders}
+        record = self.store.begin(PLAN_TARGET["project"], PLAN_TARGET, {})
+        # Edits passed with the memory are compared with what the store gives, not trusted.
+        altered = deepcopy(memory)
+        altered["edits"][0]["improved"] = ["forged"]
+        call = Orders(reuse())
+        with self.assertRaisesRegex(ValueError, "does not match its sources"):
+            await run_v2(call, PLAN_TARGET, self.store, record, memory=altered, **options)
+        self.assertEqual(call.calls, [])
+        with mock.patch("rsi.v2._compare", side_effect=InterruptedError("stop")), self.assertRaises(InterruptedError):
+            await run_v2(Orders(reuse()), PLAN_TARGET, self.store, record, memory=memory, **options)
+        self.store.decide(source, "reject")
+        for name, target in (("resumed", PLAN_TARGET), ("new", fresh)):
+            with self.subTest(name):
+                run = self.store.get(record["id"]) if name == "resumed" else self.store.begin(fresh["project"], fresh, {})
+                call = Orders(reuse())
+                with self.assertRaisesRegex(ValueError, f"Run {source} cannot be a policy memory source"):
+                    await run_v2(call, target, self.store, run, memory=memories[name], **options)
+                self.assertEqual(call.calls, [])
+        self.assertNotIn("transfer", json.dumps(self.store.get(record["id"])["checkpoint"]["v2"]["changes"]))
+
+    async def test_a_source_decided_against_during_the_run_is_no_longer_used(self):
+        store = self.store
+
+        def rejecting(source, world):
+            class Rejecting(world):
+                async def __call__(self, role, p):
+                    if store.get(source)["status"] == "pending":
+                        store.decide(source, "reject")
+                    return await super().__call__(role, p)
+            return Rejecting
+        # Before the phase boundary: no evidence of it reaches the proposer.
+        source = await self.planning_source()
+        call = rejecting(source, Orders)(reuse())
+        record = await self.run_v2(call, PLAN_TARGET, [PLAN_BENCH], sources=[source])
+        [change] = record["checkpoint"]["v2"]["changes"]
+        self.assertEqual((change["status"], change["outcome"], proposals(call)), ("skipped", "memory_changed", []))
+        # During the comparison of an offered edit: the edit is not adopted.
+        source = await self.planning_source(2)
+        call = Orders(reuse())
+        target = {**PLAN_TARGET, "project": "second"}
+        record = await self.run_v2(call, target, [PLAN_BENCH], sources=[source], arm=rejecting(source, Orders))
+        [change] = record["checkpoint"]["v2"]["changes"]
+        self.assertEqual((change["status"], change["outcome"], change["benchmark"][0]["status"]),
+                         ("held", "memory_changed", "improved"))
+        self.assertEqual(record["checkpoint"]["v2"]["policies"]["planning"]["version"], 0)
+
+    async def test_a_source_id_naming_a_case_without_one_is_shared_in_both_directions(self):
+        def named(data, source_id):
+            return {**data, "dev": [{**data["dev"][0], "source_id": source_id}]}
+        # Their target has the plain case dev-0 and their benchmark names doc-9.
+        old = await self.run_v2(Orders(propose("planning", LATEST)), ORDER_USER, [named(ORDER_BENCH, "doc-9")])
+        plain = {**PLAN_TARGET, "dev": [{**PLAN_TARGET["dev"][0], "id": "doc-9"}]}
+        for name, target, tasks in (("mine names their case", named(PLAN_TARGET, "dev-0"), [PLAN_BENCH]),
+                                    ("my benchmark names their case", PLAN_TARGET, [named(PLAN_BENCH, "final-0")]),
+                                    ("theirs names my case", plain, [PLAN_BENCH]),
+                                    ("theirs names my benchmark case", PLAN_TARGET,
+                                     [{**PLAN_BENCH, "dev": [{**PLAN_BENCH["dev"][0], "id": "doc-9"}]}])):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "shares"):
+                await load_policy_memory(self.store, [old["id"]], target, tasks)
+        self.assertTrue(overlaps(fingerprint(named(PLAN_TARGET, "dev-0"), True), fingerprint(ORDER_USER, True)))
+        # The same local IDs on both sides, dev-0 and final-0, are no shared case.
+        self.assertFalse(overlaps(fingerprint(PLAN_TARGET, True), fingerprint(ORDER_USER, True)))
+        await load_policy_memory(self.store, [old["id"]], named(PLAN_TARGET, "doc-1"), [PLAN_BENCH])
+        # A source recorded before fingerprints kept case IDs: any source_id here might name one of its cases.
+        def legacy(cp):
+            known = cp["v2"]["provenance"]
+            for task in [known["target"], *known["meta"]]:
+                task.pop("case_ids")
+        self.edit(old["id"], legacy)
+        memory = await load_policy_memory(self.store, [old["id"]], PLAN_TARGET, [PLAN_BENCH])
+        self.assertIn("reusable", {edit["use"] for edit in memory["edits"]})
+        with self.assertRaisesRegex(ValueError, "shares"):
+            await load_policy_memory(self.store, [old["id"]], named(PLAN_TARGET, "doc-1"), [PLAN_BENCH])
+
     async def searched_source(self, manifest, tasks, sources=()):
         """A run whose role search is settled without requests, so only its records matter."""
         class Profiled(Orders):
             role_parameters = {}
 
-        async def settled(_call, _manifest, _store, record, _config):
+        async def settled(_call, _manifest, _store, record, _config, **_):
             return {**record["checkpoint"], "effective_role_parameters": {}}
         with mock.patch("rsi.v2.configure_run_roles", settled):
             record = await self.run_v2(Profiled(propose("planning", LATEST)), manifest, tasks, sources=sources)
@@ -370,6 +456,42 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "task record"):
             await load(with_roles)
 
+    async def test_role_case_payloads_are_kept_apart_from_case_inputs_in_both_directions(self):
+        def probed(data, payload):
+            cases = {"R7": [{"payload": payload, "checks": [{"path": ["ok"], "equals": True}]}]}
+            return {**optimas(data), "rsi_model_search": {"strategy": "exhaustive", "roles": ["R7"], "models": ["one", "two"],
+                                                          "reasoning_efforts": ["low"], "role_cases": cases}}
+
+        def given(data, split, value):
+            return {**data, split: [{**data[split][0], "input": value}, *data[split][1:]]}
+        sent = {"probe": 1, "text": "y5--"}  # Sent whole, under no input key.
+        source = await self.searched_source(probed(ORDER_USER, sent), [ORDER_BENCH])
+        heir = await self.searched_source(project("user-4", ["q--"], ["r--"]), [project("bench-4", ["s--"], ["t--"])],
+                                          sources=[source])
+        theirs = ORDER_BENCH["final"][0]["input"]
+        for name, run, target, tasks in (
+                ("their payload is the target input", source, given(PLAN_TARGET, "final", sent), [PLAN_BENCH]),
+                ("their payload is a benchmark input", source, PLAN_TARGET, [given(PLAN_BENCH, "dev", sent)]),
+                ("the payload is their benchmark input", source, probed(PLAN_TARGET, theirs), [PLAN_BENCH]),
+                ("the payload nests their input", source, probed(PLAN_TARGET, {"probe": 1, "rows": [theirs]}), [PLAN_BENCH]),
+                ("inherited payload is the target input", heir, given(PLAN_TARGET, "final", sent), [PLAN_BENCH]),
+                ("the payload is an inherited input", heir, probed(PLAN_TARGET, theirs), [PLAN_BENCH])):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "shares"):
+                await load_policy_memory(self.store, [run], target, tasks)
+        # Equal probes of two role searches, and inputs that only resemble a payload, are no shared case.
+        for target in (probed(PLAN_TARGET, sent), probed(PLAN_TARGET, {"probe": 1}), given(PLAN_TARGET, "final", {"text": "y5--"}),
+                       given(PLAN_TARGET, "final", {**sent, "text": "y5-"})):
+            for run in (source, heir):
+                memory = await load_policy_memory(self.store, [run], target, [PLAN_BENCH])
+                self.assertIn("reusable", {edit["use"] for edit in memory["edits"]})
+        self.assertNotRegex(json.dumps(memory), "y5")
+        # Evidence loaded for one payload does not fit a run that sends another.
+        leaking = probed(PLAN_TARGET, theirs)
+        record = self.store.begin(leaking["project"], leaking, {})
+        with self.assertRaisesRegex(ValueError, "Policy memory must match"):
+            await run_v2(Orders(), leaking, self.store, record, phases=2, rounds=1, tasks=[PLAN_BENCH],
+                         bench_call=Orders, memory=await load_policy_memory(self.store, [source], probed(PLAN_TARGET, sent), [PLAN_BENCH]))
+
     async def test_the_built_in_role_validation_is_shared_by_runs_but_not_with_their_tasks(self):
         builtin = resolve_layers(optimas(PLAN_TARGET))["optimization_layers"]["optimas"]["validation_project"]
         source = await self.searched_source(optimas(ORDER_USER), [ORDER_BENCH])
@@ -396,6 +518,9 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
                 "unknown benchmark": bench(project="elsewhere"), "tie": bench(status="tie"), "unverified": bench(status="unverified"),
                 "no quality signal": bench(improvements=["fewer_calls"]), "same decision": counts(changed=0),
                 "inputs differed": counts(matched=0), "interrupted": counts(interrupted={"current": ["r1c1"], "proposed": []}),
+                "unmatched before the change": counts(unattributed=1),
+                # Recorded before each arm received the same plans: the matched order says nothing about the gain.
+                "plans made per arm": lambda change: change["benchmark"][0]["decisions"].pop("unattributed"),
                 "unfinished check": lambda change: change["verification"][-1].update(status="running"),
                 "no rounds": None}.items():
             with self.subTest(name):
@@ -403,6 +528,13 @@ class PolicyMemoryTest(unittest.IsolatedAsyncioTestCase):
                 [edit] = (await load_policy_memory(self.store, [source], PLAN_TARGET, [PLAN_BENCH]))["edits"]
                 self.assertEqual((edit["use"], "after_source" in edit), ("excluded", False), edit)
                 self.edit(source, lambda cp: (cp.clear(), cp.update(saved)))
+
+    async def test_older_composition_comparisons_stay_reusable(self):
+        # Composition and selection part where they decide, so their older counts need no shared plans.
+        old = await self.run_v2(Marks(propose("composition", JOINT)), USER, [BENCH])
+        self.edit(old["id"], lambda cp: cp["v2"]["changes"][0]["benchmark"][0]["decisions"].pop("unattributed"))
+        [edit] = (await load_policy_memory(self.store, [old["id"]], MERGE_TARGET, [MERGE_BENCH]))["edits"]
+        self.assertEqual(edit["use"], "reusable")
 
     async def test_adoption_requires_the_recorded_source_and_next_phase_version(self):
         source = await self.planning_source()
@@ -474,6 +606,30 @@ class CommandTest(unittest.IsolatedAsyncioTestCase):
             plain = await self.command(store, d, abstain, *second)
             self.assertNotEqual(plain["id"], done["id"])
             self.assertNotIn("policy_memory", store.get(plain["id"])["config"]["v2"])
+
+    async def test_a_run_interrupted_before_case_ids_were_kept_resumes_under_its_configuration(self):
+        from rsi.store import _digest, _encode
+        from rsi.v2 import legacy_provenance
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            with mock.patch("rsi.v2._compare", side_effect=InterruptedError("stop")), self.assertRaises(InterruptedError):
+                await self.command(store, d, propose("planning", LATEST), PLAN_TARGET, PLAN_BENCH)
+            [started] = store.runs(PLAN_TARGET["project"])
+            store._release(started["id"])
+            # Written as the earlier version wrote it: no case IDs, no settings, the configuration hashed to match.
+            record = store.get(started["id"])
+            cp, config = record["checkpoint"], record["config"]
+            cp["v2"].pop("settings")
+            cp["v2"]["provenance"] = legacy_provenance(cp["v2"]["provenance"])
+            config["v2"]["provenance"] = digest(cp["v2"]["provenance"])
+            store.db.execute("UPDATE runs SET checkpoint=?, config=?, config_hash=? WHERE id=?",
+                             (json.dumps(cp), _encode(config), _digest(_encode(config)), started["id"]))
+            store.db.commit()
+            done = await self.command(store, d, abstain, PLAN_TARGET, PLAN_BENCH)
+            self.assertEqual((done["id"], done["status"]), (started["id"], "pending"))
+            self.assertEqual(done["v2"]["changes"][0]["outcome"], "interrupted")
+            # Once that run is settled, the next one records case IDs again.
+            again = await self.command(store, d, abstain, {**PLAN_TARGET, "guide": "Collapse every doubled mark!"}, PLAN_BENCH)
+            self.assertIn("case_ids", store.get(again["id"])["checkpoint"]["v2"]["provenance"]["target"])
 
     async def test_a_checkpoint_continues_only_with_its_own_memory(self):
         with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:

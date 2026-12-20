@@ -17,7 +17,10 @@ from unittest import mock
 from rsi.__main__ import main, run_two_layer
 from rsi.model import AzureModel
 from rsi.store import Store
-from rsi.v2 import MODULES, _benchmark, _paired_decisions, _unverified, layer2, run_v2, validate_v2
+from contextvars import ContextVar
+
+from rsi.v2 import MODULES, _benchmark, _inherited, _interrupted, _paired_decisions, _unverified, layer2, run_v2, validate_v2
+from rsi.workflow import digest
 from tests.test_v2 import BENCH as SELECT_BENCH, SMALLEST, USER as SELECT_USER, World
 from tests.test_v2_modules import (BENCH, JOINT, LATEST, ORDER_BENCH, ORDER_USER, ROOT, USER, Marks, Orders, Phases,
                                    project, propose, run)
@@ -76,9 +79,12 @@ class MatchedComparisonTest(unittest.IsolatedAsyncioTestCase):
                 row, (proposed, current) = await compare(module, source)
                 self.assertEqual((row["status"], row["mean_gain"]), ("improved", 1), row)
                 self.assertEqual(row["decisions"], {"module": module, "current": 1, "proposed": 1, "matched": 1,
-                                                    "mismatched": 0, "changed": 1})
-                # Only planning decides inside the round, so only its arms diagnose the cases separately.
-                self.assertEqual(any(role == "R3" for role, _ in current.calls), module == "planning")
+                                                    "mismatched": 0, "changed": 1, "unattributed": 0})
+                # Planning decides inside the round, but its findings and plans are asked once before the arms part.
+                self.assertFalse(any(role in ("R3", "R6") for role, _ in current.calls))
+                if module == "planning":
+                    self.assertEqual(sum(role == "R6" and p.get("mode") == "plan_confirmed_items"
+                                         for role, p in proposed.calls), 1)
                 self.assertFalse(any(role == "R1" for role, _ in current.calls))
                 cost = row["cost"]
                 self.assertEqual(cost["current"]["requests"], len(current.calls))
@@ -89,49 +95,139 @@ class MatchedComparisonTest(unittest.IsolatedAsyncioTestCase):
                 row, _ = await compare(module, SOURCES[module] + "\n# same\n")
                 self.assertEqual((row["status"], row["reason"], row["decisions"]["changed"]), ("unverified", "same_decision", 0))
 
-    async def test_a_higher_score_after_an_unmatched_decision_is_no_gain(self):
+    async def test_both_arms_order_the_same_findings_and_plans(self):
         class NoPlan(Orders):
             async def __call__(self, role, p):
                 if role == "R6" and p.get("mode") == "plan_confirmed_items":
                     raise RuntimeError("connection failed")
                 return await super().__call__(role, p)
 
-        class OneFinding(Orders):
-            async def __call__(self, role, p):
-                reply = await super().__call__(role, p)
-                return {"items": reply["items"][:1]} if role == "R3" and p.get("mode") == "details" else reply
-
         class OtherNeed(Orders):
             async def __call__(self, role, p):
                 reply = await super().__call__(role, p)
-                if role == "R3" and p.get("mode") == "details":
+                if role == "R3" and p.get("mode") == "details" and "y--" in json.dumps(p["case"]):
                     reply["items"][0]["need"] = "wiring"
                 return reply
 
-        for world, reason in ((NoPlan, "interrupted"), (OneFinding, "reached_by_one_arm"), (OtherNeed, "input_mismatch")):
-            with self.subTest(reason):
-                row, _ = await compare("planning", LATEST, (Orders, world), ORDER_BENCH)
-                self.assertEqual((row["mean_gain"], row["status"], row["reason"]), (1, "unverified", reason), row)
-                self.assertEqual(row["decisions"]["changed"], 0)
-        self.assertEqual((await compare("planning", LATEST, Orders, ORDER_BENCH))[0]["status"], "improved")
+        class OtherText(Orders):
+            async def __call__(self, role, p):
+                reply = await super().__call__(role, p)
+                if role == "R6" and p.get("mode") == "plan_confirmed_items" and "y--" in json.dumps(p["input"]):
+                    for plan in reply["repair_plans"].values():
+                        plan["action"] += ", phrased otherwise"
+                return reply
 
-        # End to end, the version in force stays and the failure in the control arm is named.
+        two = project("two", ["x--", "y--"], ["z--"])
+        # What the control arm's model would have said before the order is decided is never asked.
+        for world in (NoPlan, OtherNeed, OtherText):
+            with self.subTest(world.__name__):
+                row, (_, current) = await compare("planning", LATEST, (Orders, world), two)
+                self.assertEqual((row["status"], row["decisions"]["matched"], row["decisions"]["changed"],
+                                  row["decisions"]["unattributed"]), ("improved", 2, 2, 0), row)
+                self.assertFalse(any(role in ("R3", "R6") for role, _ in current.calls))
+        # Without the shared plans each arm asks for its own. A changed order in one case then cannot vouch for a gain
+        # that a different need or a different plan text in the other case may have caused.
+        for world in (OtherNeed, OtherText):
+            with self.subTest(world.__name__, shared=False), mock.patch("rsi.v2.shared_plans", ContextVar("off", default=None)):
+                row, _ = await compare("planning", LATEST, (Orders, world), two)
+                self.assertEqual((row["status"], row["reason"]), ("unverified", "unmatched_before_change"), row)
+                self.assertEqual((row["decisions"]["matched"], row["decisions"]["mismatched"]), (1, 1))
+
+        # End to end, the control arm's model failing at planning no longer decides the comparison.
         arms = iter((Orders, NoPlan))
         record, _, _ = await run(Orders, propose("planning", LATEST), ORDER_USER, [ORDER_BENCH], arm=lambda: next(arms)())
-        state = record["checkpoint"]["v2"]
-        self.assertEqual((state["changes"][0]["status"], state["changes"][0]["outcome"]), ("held", "unverified"))
-        self.assertIn("interrupted", state["changes"][0]["reason"])
-        self.assertEqual(state["policies"]["planning"]["version"], 0)
+        [change] = record["checkpoint"]["v2"]["changes"]
+        self.assertEqual((change["status"], change["outcome"]), ("adopted", "quality_improved"))
 
-    async def test_an_interruption_in_one_arm_outweighs_a_changed_decision(self):
+    async def test_only_an_interruption_of_the_shared_state_is_inherited(self):
         class LosesAnotherCase(Orders):
             async def __call__(self, role, p):
                 if role == "R3" and p.get("mode") == "details" and "y--" in json.dumps(p["case"]):
                     raise RuntimeError("connection failed")
                 return await super().__call__(role, p)
-        row, _ = await compare("planning", LATEST, (Orders, LosesAnotherCase), project("two", ["x--", "y--"], ["z--"]))
+        two = project("two", ["x--", "y--"], ["z--"])
+        # The findings were asked once, so both arms received the same unfinished case.
+        row, _ = await compare("planning", LATEST, (LosesAnotherCase, Orders), two)
+        self.assertEqual((row["status"], row["decisions"]["changed"]), ("improved", 1), row)
+        self.assertNotIn("interrupted", row["decisions"])
+        # The same failure met by each arm on its own, at the same place, is two interruptions, not an inheritance.
+        with mock.patch("rsi.v2.shared_plans", ContextVar("off", default=None)):
+            row, _ = await compare("planning", LATEST, (LosesAnotherCase, LosesAnotherCase), two)
         self.assertEqual((row["decisions"]["changed"], row["status"], row["reason"]), (1, "unverified", "interrupted"))
-        self.assertEqual(row["decisions"]["interrupted"], {"current": ["r1c2"], "proposed": []})
+        self.assertEqual(row["decisions"]["interrupted"], {"current": ["r1c2"], "proposed": ["r1c2"]})
+
+    async def test_a_repair_request_that_did_not_complete_decides_nothing(self):
+        def failing(error, base=Orders):
+            class Late(base):
+                async def __call__(self, role, p):
+                    if role == "R7" and p.get("mode") == "patch" and "y--" in json.dumps(p):
+                        raise error
+                    return await super().__call__(role, p)
+            return Late
+
+        class Gap(Orders):
+            """The shared findings of y-- leave one lens unread, so both arms inherit an unfinished case."""
+            async def __call__(self, role, p):
+                if role == "R3" and "y--" in json.dumps(p["case"]):
+                    if p.get("mode") == "overview":
+                        return {"lenses": ["format", "extra"]}
+                    if p.get("lens") == "extra":
+                        raise RuntimeError("connection failed")
+                return await super().__call__(role, p)
+
+        two = project("two", ["x--", "y--"], ["z--"])
+        for error in (RuntimeError("connection failed"), OSError("connection reset")):
+            late = failing(error)
+            for world, stopped in (((Orders, late), ([], ["r1c2"])), ((late, late), (["r1c2"], ["r1c2"])),
+                                   ((late, Orders), (["r1c2"], []))):
+                with self.subTest(type(error).__name__, proposed=world[0].__name__, current=world[1].__name__):
+                    row, _ = await compare("planning", LATEST, world, two)
+                    self.assertEqual(row["status"], "incomplete", row)
+                    self.assertEqual(row["decisions"]["interrupted"], dict(zip(("proposed", "current"), stopped)))
+        # An unfinished shared diagnosis is inherited; a repair request lost after the arms parted is still each arm's own.
+        row, _ = await compare("planning", LATEST, (Gap, Gap), two)
+        self.assertEqual(row["status"], "improved", row)
+        row, _ = await compare("planning", LATEST, (Gap, failing(RuntimeError("connection failed"), Gap)), two)
+        self.assertEqual((row["status"], row["decisions"]["interrupted"]), ("incomplete", {"current": ["r1c2"], "proposed": []}))
+
+        # A reply that proposes nothing or an edit that cannot apply is a rejected repair, which the arms may differ on.
+        def replying(reply):
+            class Replies(Orders):
+                async def __call__(self, role, p):
+                    if role == "R7" and p.get("mode") == "patch" and "y--" in json.dumps(p):
+                        return reply
+                    return await super().__call__(role, p)
+            return Replies
+        for reply in ({"edits": [], "check": "none", "reason": "nothing to change"},
+                      {"edits": [{"index": 1, "before": {"id": "other"}, "after": {}}], "check": "x", "reason": "y"},
+                      {"edits": [], "check": "x"}):
+            with self.subTest(reply=reply):
+                row, _ = await compare("planning", LATEST, (Orders, replying(reply)), two)
+                self.assertEqual(row["status"], "improved", row)
+                self.assertNotIn("interrupted", row["decisions"])
+
+        # End to end, the lost request in either arm leaves the code in force.
+        arms = iter((Orders, failing(OSError("connection reset"))))
+        for arm in (failing(RuntimeError("connection failed")), lambda: next(arms)()):
+            record, _, _ = await run(Orders, propose("planning", LATEST), ORDER_USER, [two], arm=arm)
+            [change] = record["checkpoint"]["v2"]["changes"]
+            self.assertEqual((change["status"], change["outcome"], change["reason"]), ("rejected", "benchmark_failed", "two: incomplete"))
+
+    def test_inherited_cases_are_those_of_the_shared_state(self):
+        def case(key, **fields):
+            return {"case_id": key, "route": "change", **fields}
+        rounds = [{"round": 1, "cases": [case("a", incomplete=True), case("b", route="error"), case("c")]},
+                  {"round": 2, "cases": [case("a", incomplete=True)]}]
+        start = {"rounds": [], "cases": [case("a", incomplete=True), case("b"), case("c")]}
+        # Composition and selection part after the round's cases: only those unfinished then are inherited.
+        self.assertEqual(_inherited(start, None), {(1, "a")})
+        self.assertEqual(_interrupted(rounds, _inherited(start, None)), ["r1c2", "r2c1"])
+        # Planning parts before them: an unfinished shared diagnosis is inherited, a later failure is not.
+        plans = {"cases": {"a": {"state": {"result": {"items": [], "diagnostic_gaps": [{"lens": "x"}]}}},
+                           "b": {"state": {"result": {"items": [], "incomplete": True}, "failed": True}},
+                           "c": {"state": {"result": {"items": []}}}}}
+        self.assertEqual(_inherited({"phase": "swarm"}, plans), {(1, "a"), (1, "b")})
+        self.assertEqual(_interrupted(rounds, _inherited({}, plans)), ["r2c1"])
 
     def test_decisions_are_matched_by_place_pipeline_and_input(self):
         def decision(key="r1", chosen="a", offered=("a", "b"), parent="p"):
@@ -147,6 +243,25 @@ class MatchedComparisonTest(unittest.IsolatedAsyncioTestCase):
                 found = _paired_decisions("selection", current, proposed)
                 self.assertEqual((found["matched"], found["mismatched"], found["changed"]), counts)
                 self.assertEqual(_unverified(found, False), reason)
+
+    def test_a_difference_before_the_first_changed_decision_leaves_it_untested(self):
+        def plan(case, round_=1, chosen=("i1", "i2"), context="same"):
+            return {"id": f"phase1.r{round_}c{case}.planning", "parent": "p", "chosen": list(chosen), "context": context,
+                    "offered": [{"id": "i1", "after": []}, {"id": "i2", "after": []}]}
+        latest = ("i2", "i1")
+        for name, current, proposed, unattributed in (
+                # Only the order changed in one case; the other case was planned differently in each arm.
+                ("other plan in the same round", [plan(1), plan(2)], [plan(1, chosen=latest), plan(2, context="other")], 1),
+                ("plan text only", [plan(1, context="text")], [plan(1, chosen=latest)], 0),
+                ("reached by one arm in the same round", [plan(1)], [plan(1, chosen=latest), plan(2)], 1),
+                ("a difference that followed the change", [plan(1), plan(1, 2)], [plan(1, chosen=latest), plan(1, 2, context="x")], 0),
+                ("one arm went on", [plan(1)], [plan(1, chosen=latest), plan(1, 2)], 0)):
+            with self.subTest(name):
+                found = _paired_decisions("planning", current, proposed)
+                self.assertEqual(found["unattributed"], unattributed, found)
+                expected = ("unmatched_before_change" if unattributed else
+                            "input_mismatch" if name == "plan text only" else None)
+                self.assertEqual(_unverified(found, False), expected)
 
 
 def outcome(status, current=10, proposed=10, **fields):
@@ -186,10 +301,15 @@ class VerdictTest(unittest.IsolatedAsyncioTestCase):
                 ("a regression rejects", target, {"target": [better], "shared": [worse]}, ("rejected", "benchmark_failed"), 2),
                 ("a tested tie", target, {"target": [tie]}, ("rejected", "no_gain"), 1),
                 ("an unstable gain", target, {"target": [outcome("unconfirmed")]}, ("rejected", "benchmark_failed"), 1),
-                ("only other modules", {"target": ["planning"]}, {"target": [better]}, ("held", "no_benchmark"), 0)):
+                ("only other modules", {"target": ["planning"]}, {"target": [better]}, ("held", "no_benchmark"), 0),
+                ("one of the modules", {"target": ["selection"]}, {"target": [better]}, ("held", "no_benchmark"), 0)):
             with self.subTest(name):
                 change = await self.decide(tags, results)
                 self.assertEqual((change["status"], change["outcome"], len(self.ran)), (*verdict, ran), change["reason"])
+                # No task covers a module with evidence, so no proposal is requested. Otherwise every module is offered.
+                requested = [p for role, p in self.call.calls if role == "POLICY"]
+                self.assertEqual([sorted(p["modules"]) for p in requested],
+                                 [] if name == "only other modules" else [["composition", "selection"]])
                 self.assertEqual("to_version" in change, verdict[0] == "adopted")
                 # The proposer learns neither which tasks exist nor what they cover.
                 seen = json.dumps(self.call.calls)
@@ -210,6 +330,74 @@ class VerdictTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((change["cost"]["reduction"], change["cost"]["totals"]["current"]["requests"]), (10, [20] * 3))
                     self.assertEqual([change["meta_usage"][part]["requests"] for part in ("comparison", "repeats", "total")],
                                      [130, 260, 390])
+
+
+class SettingsTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_run_continues_only_with_the_settings_it_started_with(self):
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            # A patience of zero is refused before the role search spends a request.
+            searched = {**ORDER_USER, "project": "searched", "rsi_model_search": ["one", "two"]}
+            call = Orders()
+            with mock.patch("rsi.v2.configure_run_roles", side_effect=AssertionError("roles")), \
+                    self.assertRaisesRegex(ValueError, "patience"):
+                await run_v2(call, searched, store, store.begin("searched", searched, {}), phases=1, rounds=1, patience=0)
+            self.assertEqual(call.calls, [])
+            # The configuration the command line records for these settings.
+            config = {"rounds": 1, "patience": 2, "v2": {"phases": 2, "meta_cost_repeats": 0}}
+            record = store.begin(ORDER_USER["project"], ORDER_USER, config)
+            options = {"phases": 2, "rounds": 1, "tasks": [ORDER_BENCH], "bench_call": Orders, "patience": 2, "cost_repeats": 0}
+            with mock.patch("rsi.v2.layer2", side_effect=InterruptedError("stop")), self.assertRaises(InterruptedError):
+                await run_v2(Orders(propose("planning", LATEST)), ORDER_USER, store, record, **options)
+            state = store.get(record["id"])["checkpoint"]["v2"]
+            self.assertEqual((state["stage"], state["settings"]),
+                             ("testing_policy", {"phases": 2, "rounds": 1, "patience": 2, "cost_repeats": 0}))
+            changed = {"phases": 1, "rounds": 2, "patience": 3, "cost_repeats": 2}
+
+            async def refused():
+                for name, value in changed.items():
+                    call = Orders()
+                    with self.subTest(name), self.assertRaisesRegex(ValueError, "started with"):
+                        await run_v2(call, ORDER_USER, store, store.get(record["id"]), **{**options, name: value})
+                    self.assertEqual(call.calls, [])
+            await refused()
+            # A checkpoint written before the settings and the case IDs were kept is held to its configuration.
+            cp = store.get(record["id"])["checkpoint"]
+            del cp["v2"]["settings"]
+            for task in [cp["v2"]["provenance"]["target"], *cp["v2"]["provenance"]["meta"]]:
+                del task["case_ids"]
+            store.save(record["id"], cp)
+            await refused()
+            done = await run_v2(Orders(abstain), ORDER_USER, store, store.get(record["id"]), **options)
+            self.assertEqual([phase["phase"] for phase in done["checkpoint"]["v2"]["phases"]], [1, 2])
+            self.assertEqual(done["checkpoint"]["v2"]["changes"][0]["outcome"], "interrupted")
+
+
+class SetupReserveTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_v2_run_without_design_cases_reserves_only_r1(self):
+        from rsi.__main__ import prepare_run
+        from rsi.optimization_layers import configure_run_roles
+        from rsi.role_search import minimum_trials, validate_role_search
+        manifest = {**ORDER_USER, "rsi_model_search": ["one", "two"]}
+        config = validate_role_search(manifest["rsi_model_search"])
+        need = minimum_trials(config) + 1
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            path = Path(d, "user.json")
+            path.write_text(json.dumps(manifest))
+            args = argparse.Namespace(manifest=path, rounds=1, max_calls=need, concurrency=1, env_file=None, model="stub")
+            prepare_run(args, store, weighted=True)
+            for data, weighted in ((manifest, False), ({**manifest, "design": [{"id": "design-0", "input": {"text": "w--"}, "expected": "w-"}]}, True)):
+                path.write_text(json.dumps(data))
+                with self.subTest(weighted=weighted), self.assertRaisesRegex(ValueError, f"at least {need + 1}"):
+                    prepare_run(args, store, weighted=weighted)
+            # The same reserve when the role search starts.
+            model = mock.Mock(remaining=need, role_parameters={}, default_parameters={},
+                              role_search_identity=lambda: "fixture",
+                              measure_role_profile=mock.AsyncMock(side_effect=InterruptedError("searched")))
+            record = store.begin("reserve", manifest, {})
+            with self.assertRaisesRegex(ValueError, f"at least {need + 1}"):
+                await configure_run_roles(model, manifest, store, record, {**config, "reuse": False})
+            await configure_run_roles(model, manifest, store, record, {**config, "reuse": False}, weighted=True)
+            self.assertTrue(model.measure_role_profile.await_count)
 
 
 class ReplayTest(unittest.IsolatedAsyncioTestCase):
@@ -287,6 +475,83 @@ class ReplayTest(unittest.IsolatedAsyncioTestCase):
                         self.assertFalse(row["checks"][detail])
                         self.assertNotIn("decisions", row)  # An edit that fails its own hashes is not executed.
                     self.tamper(path, run_id, lambda v2: (v2.clear(), v2.update(json.loads(saved)["v2"])))
+
+
+class ResumeTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_run_continues_only_with_the_references_it_was_started_with(self):
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            record = store.begin(ORDER_USER["project"], ORDER_USER, {})
+            options = {"phases": 2, "rounds": 1, "tasks": [ORDER_BENCH], "bench_call": Orders}
+            with mock.patch("rsi.v2._compare", side_effect=InterruptedError("stop")), self.assertRaises(InterruptedError):
+                await run_v2(Orders(propose("planning", LATEST)), ORDER_USER, store, record, **options)
+            run_id = record["id"]
+
+            def stored(column, change):
+                [[saved]] = store.db.execute(f"SELECT {column} FROM runs WHERE id=?", (run_id,)).fetchall()
+                data = json.loads(saved)
+                change(data)
+                store.db.execute(f"UPDATE runs SET {column}=? WHERE id=?", (json.dumps(data), run_id))
+
+            async def resume(manifest=ORDER_USER, tasks=(ORDER_BENCH,)):
+                return await run_v2(Orders(abstain), manifest, store, store.get(run_id), **{**options, "tasks": list(tasks)})
+
+            for name, manifest, tasks, message in (("manifest", relabelled(ORDER_USER), [ORDER_BENCH], "manifest"),
+                                                   ("task", ORDER_USER, [relabelled(ORDER_BENCH)], "tasks")):
+                with self.subTest(name), self.assertRaisesRegex(ValueError, message):
+                    await resume(manifest, tasks)
+            # A checkpoint written before the tasks were kept in it cannot show them; refuse rather than guess.
+            stored("checkpoint", lambda cp: cp["v2"].pop("tasks"))
+            with self.assertRaisesRegex(ValueError, "did not record its benchmark tasks"):
+                await resume()
+            # run-v2 kept their digest in the configuration, so its older runs still continue, with those tasks only.
+            stored("config", lambda config: config.update(v2={"meta_tasks": digest([ORDER_BENCH])}))
+            with self.assertRaisesRegex(ValueError, "tasks"):
+                await resume(tasks=[relabelled(ORDER_BENCH)])
+            done = await resume()
+            self.assertEqual((done["status"], done["checkpoint"]["v2"]["changes"][0]["outcome"]), ("pending", "interrupted"))
+
+    async def test_a_copy_of_the_record_read_before_an_interruption_changes_nothing(self):
+        options = {"phases": 2, "rounds": 1, "bench_call": Orders}
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            record = store.begin(ORDER_USER["project"], ORDER_USER, {})
+            with mock.patch("rsi.v2.run_to_review", side_effect=InterruptedError("stop")), self.assertRaises(InterruptedError):
+                await run_v2(Orders(propose("planning", LATEST)), ORDER_USER, store, record, tasks=[ORDER_BENCH], **options)
+            self.assertEqual(record["checkpoint"], {})  # What the caller still holds.
+            call = Orders(abstain)
+            with self.assertRaisesRegex(ValueError, "tasks"):
+                await run_v2(call, ORDER_USER, store, record, tasks=[relabelled(ORDER_BENCH)], **options)
+            self.assertEqual(call.calls, [])
+            # With its own tasks the run goes on from the stored stage: the phases are not run again.
+            done = await run_v2(call, ORDER_USER, store, record, tasks=[ORDER_BENCH], **options)
+            self.assertEqual((done["status"], len(done["checkpoint"]["v2"]["phases"])), ("pending", 2))
+            self.assertFalse(any(role in ("R3", "R6", "R7", "POLICY") for role, _ in call.calls))
+
+    async def test_a_run_stopped_in_its_role_search_keeps_its_tasks(self):
+        manifest = {**ORDER_USER, "rsi_model_search": {
+            "strategy": "exhaustive", "roles": ["R7"], "models": ["one", "two"], "reasoning_efforts": ["low"],
+            "role_cases": {"R7": [{"payload": {"probe": 1}, "checks": [{"path": ["ok"], "equals": True}]}]}}}
+        call = Orders(abstain)
+        call.role_parameters, call.default_parameters, call.role_search_identity = {}, {}, lambda: "fixture"
+        call.measure_role_profile = mock.AsyncMock(side_effect=asyncio.CancelledError)
+        options = {"phases": 2, "rounds": 1, "bench_call": Orders}
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "runs.sqlite")) as store:
+            record = store.begin(manifest["project"], manifest, {})
+            with self.assertRaises(asyncio.CancelledError):
+                await run_v2(call, manifest, store, record, tasks=[ORDER_BENCH], **options)
+            self.assertEqual(store.get(record["id"])["checkpoint"]["phase"], "rsi_model_search")
+            for held in (record, store.get(record["id"])):
+                with self.assertRaisesRegex(ValueError, "tasks"):
+                    await run_v2(call, manifest, store, held, tasks=[relabelled(ORDER_BENCH)], **options)
+            self.assertEqual(call.measure_role_profile.await_count, 1)
+
+
+def relabelled(data):
+    """The same inputs with another reference answer, which the input fingerprints do not tell apart."""
+    return {**data, "final": [{**case, "expected": case["expected"] + "!"} for case in data["final"]]}
+
+
+def abstain(p):
+    return {"module": None, "reason": "no case"}
 
 
 class PlanningInstructionTest(unittest.IsolatedAsyncioTestCase):

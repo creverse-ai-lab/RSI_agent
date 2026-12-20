@@ -83,9 +83,12 @@ def build_scoring_sheet(spec):
                       "scope": row.get("applies_when", ""), "exceptions": row.get("exceptions", [])})
     for row in spec["preferences"]:
         preference = _text(row, "preference")
-        sheet.append({"id": _text(row, "id"), "kind": "preference", "question": preference,
-                      "scoring_rule": preference, "scope": row.get("scope", ""),
-                      "uncertainty": row.get("uncertainty", "")})
+        # A preference the design cases confirmed repeatedly (rsi/contrast.py) is graded as a requirement. Every
+        # check of a required violation reads the kind of the sheet item, so this is the one place that decides it.
+        required = row.get("required") is True
+        sheet.append({"id": _text(row, "id"), "kind": "requirement" if required else "preference",
+                      "question": preference, "scoring_rule": preference, "scope": row.get("scope", ""),
+                      "uncertainty": row.get("uncertainty", ""), **({"origin": "design_contrast"} if required else {})})
     if not sheet:
         sheet.append({"id": "REFERENCE", "kind": "requirement",
                       "question": "What required outcome do the provided guide or reference and the output establish?",
@@ -180,7 +183,7 @@ def _assessed_violations(grade, spec):
     assessments = grade.get("assessments")
     if not isinstance(assessments, list):
         raise ValueError("R9 must assess every scoring sheet ID")
-    seen, unmet = set(), set()
+    seen, unmet, normalized = set(), set(), []
     for row in assessments:
         key = _text(row, "id")
         if key not in requirements or key in seen:
@@ -191,8 +194,12 @@ def _assessed_violations(grade, spec):
         status = _text(row, "status")
         if status not in ("met", "unmet", "cannot_assess", "not_applicable"):
             raise ValueError("Invalid criterion disposition")
+        # Weighting, readiness and repeat checks read the row again: they must see the values checked here.
+        row = {**row, "id": key, "status": status}
+        normalized.append(row)
         if status == "cannot_assess":
             cause, question = _text(row, "cause"), _text(row, "question")
+            row.update(cause=cause, question=question)
             if cause not in ("evidence", "policy"):
                 raise ValueError("Abstention requires an evidence or policy cause")
             field = "evidence_gaps" if cause == "evidence" else "rubric_gaps"
@@ -206,6 +213,7 @@ def _assessed_violations(grade, spec):
             unmet.add(key)
     if seen != set(requirements):
         raise ValueError("Missing scoring sheet assessment")
+    grade["assessments"] = normalized
     if unmet and grade["readiness"] == "ready":
         raise ValueError("A required violation cannot be ready")
     if unmet and grade["score"] == 1 and not spec.get("full_score_exception"):
@@ -341,8 +349,21 @@ async def grade_output(call, spec, case, output, *, evidence=None):
                "expected": case.get("expected"), "output": output}
     if evidence is not None:
         payload["execution"] = evidence
-    reply = await call("R9", payload)
+    from .model import BudgetExceeded  # model imports this module, so the name is resolved at call time
     has_sheet = "scoring_sheet" in spec
+    try:
+        return _checked_grade(spec, case, output, await call("R9", payload), has_sheet)
+    except ValueError as first:
+        # One reply with a wrong or missing criterion ID must not cost the case its grade: ask once more,
+        # naming what was wrong. A second invalid reply is reported as before.
+        try:
+            reply = await call("R9", {**payload, "response_format_error": str(first)})
+        except BudgetExceeded:
+            raise first from None
+        return _checked_grade(spec, case, output, reply, has_sheet)
+
+
+def _checked_grade(spec, case, output, reply, has_sheet):
     grade = reply
     if has_sheet and isinstance(reply, dict):
         # Legacy models may still emit a redundant list. Only validated sheet rows define it.
@@ -429,11 +450,24 @@ async def verify_pair(call, spec, case, before, after):
                    "expected": case.get("expected"), "A": a, "B": b}
         if a_evidence is not None or b_evidence is not None:
             payload["execution"] = {"A": a_evidence, "B": b_evidence}
-        reply = await call("R9", payload)
-        if (not isinstance(reply, dict) or reply.get("winner") not in ("A", "B", "tie", "indeterminate")
-                or any(reply.get(key) not in READINESS for key in ("A", "B"))
-                or not isinstance(reply.get("reason"), str) or not reply["reason"].strip()):
-            raise ValueError("Invalid R9 pair verdict")
+        from .model import BudgetExceeded  # model imports this module, so the name is resolved at call time
+
+        async def verdict(request):
+            reply = await call("R9", request)
+            if (not isinstance(reply, dict) or reply.get("winner") not in ("A", "B", "tie", "indeterminate")
+                    or any(reply.get(key) not in READINESS for key in ("A", "B"))
+                    or not isinstance(reply.get("reason"), str) or not reply["reason"].strip()):
+                raise ValueError("Invalid R9 pair verdict: winner must be A, B, tie or indeterminate, "
+                                 f"A and B must each be one of {', '.join(READINESS)}, and reason must be text")
+            return reply
+        try:
+            reply = await verdict(payload)
+        except ValueError as first:
+            # One malformed verdict must not withhold every candidate of the round: ask once more.
+            try:
+                reply = await verdict({**payload, "response_format_error": str(first)})
+            except BudgetExceeded:
+                raise first from None
         return {"winner": {"A": a_key, "B": b_key, "tie": "tie", "indeterminate": "indeterminate"}[reply["winner"]],
                 a_key: reply["A"], b_key: reply["B"], "reason": reply["reason"]}
 

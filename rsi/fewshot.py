@@ -6,12 +6,109 @@ For a single model step that reads the project input and produces the pipeline o
 design case contributes its reference output directly (labeled).
 """
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
+from types import MappingProxyType
 
 from .pipeline import MAX_EXAMPLES, validate_pipeline
 from .reliability import falls_short, is_ready
 from .trial import LOCKED, case_cost, final_reserve, has_selectable, left, locked, measure
 
 MAX_EXAMPLE_CHARS = 4000
+# Cases a run keeps away from everything it optimizes or calibrates on.
+HELD_OUT = ("final", "design_validation", "frozen_controls")
+# The held-out inputs of the other projects of the run in progress (held_inputs), which its R7 replies must not show.
+# A context variable, so concurrent runs and a run that failed do not see each other's.
+HELD_ELSEWHERE = ContextVar("held_elsewhere", default=MappingProxyType({}))
+
+
+def canonical(value):
+    """Exact JSON identity: 1, 1.0 and true are different inputs."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def held_out(manifest):
+    """(split, case) for every held-out case of a manifest."""
+    for split in HELD_OUT:
+        for case in manifest.get(split) or []:
+            if isinstance(case, dict) and "input" in case:
+                yield split, case
+
+
+def check_held_out_examples(pipeline, *projects):
+    """Refuse a starting pipeline whose worked examples show a held-out case's input with its answer.
+
+    Examples are part of every TASK request of their step and of the pipeline that diagnosis and repair roles read,
+    whether or not this run tries few-shot itself. Only the project input a step reads directly is compared, with the
+    held-out cases of its own project or of the other projects one run optimizes, benchmarks or chooses roles on.
+    """
+    if pipeline is not None and (found := _repeated(validate_pipeline(pipeline)["steps"], held_inputs(*projects))):
+        step, (project, split, case) = found
+        raise ValueError(f"step {step}: a worked example repeats the input of {split} case {case!r} of project {project!r}")
+
+
+@contextmanager
+def held_elsewhere(*projects):
+    """Within this block, every graph built also refuses R7 examples of these projects' held-out inputs."""
+    token = HELD_ELSEWHERE.set({**held_inputs(*projects), **HELD_ELSEWHERE.get()})
+    try:
+        yield
+    finally:
+        HELD_ELSEWHERE.reset(token)
+
+
+def held_inputs(*projects):
+    """{canonical input: (project, split, case id)} of the held-out cases of these projects."""
+    held = {}
+    for project in projects:
+        for split, case in held_out(project):
+            held.setdefault(canonical(case["input"]), (project.get("project"), split, case.get("id")))
+    return held
+
+
+class HeldOutExample(RuntimeError, ValueError):
+    """An R7 reply that cannot be used because it shows a held-out input. Like a request that never completed, it says
+    nothing about the repair or the code being compared: a RuntimeError there, and still a ValueError to a run's start."""
+
+
+def check_generated_examples(proposal, held):
+    """Refuse an R7 reply whose new or edited steps show a held-out input as a worked example.
+
+    Checked as the reply arrives, before it is executed, recorded or quoted back in a retry. Steps come from
+    `pipeline` (initial design, single redesign), `candidates[].pipeline` (redesign) and `edits[].after` (patch).
+    A malformed reply is left to the validation that already reports it. The error names no case: it may be recorded
+    where later roles read it.
+    """
+    if not isinstance(proposal, dict):
+        return
+    steps = []
+    for row in [proposal, *_list(proposal.get("candidates"))]:
+        plan = row.get("pipeline") if isinstance(row, dict) else None
+        steps += _list(plan.get("steps")) if isinstance(plan, dict) else []
+    steps += [edit.get("after") for edit in _list(proposal.get("edits")) if isinstance(edit, dict)]
+    if found := _repeated(steps, held):
+        raise HeldOutExample(f"R7 step {found[0]}: a worked example repeats a held-out input")
+
+
+def _list(value):
+    return value if isinstance(value, list) else []
+
+
+def _repeated(steps, held):
+    """(step id, what `held` says of the input) of the first worked example that shows a held input, or None."""
+    for step in steps:
+        rows = step.get("examples") if isinstance(step, dict) else None
+        for row in _list(rows):
+            sources = row.get("sources") if isinstance(row, dict) else None
+            if not isinstance(sources, dict) or "input" not in sources:
+                continue
+            try:
+                found = held.get(canonical(sources["input"]))
+            except (TypeError, ValueError):
+                continue
+            if found:
+                return step.get("id"), found
+    return None
 
 
 def few_shot_config(manifest):
@@ -68,6 +165,11 @@ def demonstrations(pipeline, design, runs, targets, limit):
     return {key: rows for key, rows in found.items() if rows}, counts
 
 
+def lost_runs(runs):
+    """Whether a design run's request or grade never completed. A wrong or failed output is graded and is no loss."""
+    return any("error" in run for run in runs.values())
+
+
 async def few_shot_candidate(call, cp, manifest, active, evaluate, digest, comparison):
     """Return (report, new arms, design runs to cache)."""
     config = few_shot_config(manifest)
@@ -95,9 +197,13 @@ async def few_shot_candidate(call, cp, manifest, active, evaluate, digest, compa
     try:
         if not known:
             cache = {"pipeline_id": key, "runs": await evaluate(call, spec, pipeline, design)}
+        if lost_runs(cache["runs"]):
+            # Read from the cache too, so a later round reports the same loss without asking again. Whatever the other
+            # design cases or a labeled example still offer, this trial is not the one asked for.
+            report["incomplete"] = True
         examples, counts = demonstrations(pipeline, design, cache["runs"], targets, config["max_examples"])
         if not examples:
-            return {"status": "skipped", "reason": "No design example produced a usable demonstration."}, {}, cache
+            return {**report, "status": "skipped", "reason": "No design example produced a usable demonstration."}, {}, cache
         plan = {"steps": [{**step, "examples": examples[step["id"]]} if step["id"] in examples else step
                           for step in pipeline["steps"]]}
         validate_pipeline(plan)

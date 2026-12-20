@@ -26,7 +26,8 @@ def confirmation_exposure(holdout, history, held, iteration_id, exposure_db=None
     names = sorted(row["manifest"]["project"] for row in holdout)
     fingerprint = _digest(sorted((row["manifest"]["project"],
                                   [(split, input_set(row["manifest"].get(split, [])))
-                                   for split in ("design", "dev", "final")]) for row in holdout))
+                                   for split in ("design", "dev", "final", "design_validation")
+                                   if split != "design_validation" or split in row["manifest"]]) for row in holdout))
     known = {iteration_id}
     legacy = set()
     for prior in history:

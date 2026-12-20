@@ -228,6 +228,9 @@ async def redesign_candidate(call, cp, manifest, active, evaluate, digest, compa
         if len(racing) > 1 and focus and rest:
             # Race on the unsolved cases first, so a weak alternative never spends calls on the controls.
             first = await asyncio.gather(*(evaluate(call, spec, trial["pipeline"], focus) for trial in racing))
+            if any("error" in run for runs in first for run in runs.values()):
+                # A run whose request was lost eliminates its alternative without a verdict on it.
+                report["incomplete"] = True
             focus_base = {case["id"]: base[case["id"]] for case in focus}
             ranked = []
             for trial, runs in zip(racing, first):
@@ -266,4 +269,5 @@ async def redesign_candidate(call, cp, manifest, active, evaluate, digest, compa
         report.update({key: best[key] for key in ("pipeline", "pipeline_id", "changes", "check", "outcome")})
         return {**report, "status": status}, arms
     except (ValueError, KeyError, TypeError, RuntimeError, OSError) as error:
-        return {**report, "reason": str(error)}, {}
+        # A request that never completed (or a reply that could not be used at all) is no declined or rejected redesign.
+        return {**report, "reason": str(error), **({"incomplete": True} if isinstance(error, (RuntimeError, OSError)) else {})}, {}

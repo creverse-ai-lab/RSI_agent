@@ -13,18 +13,20 @@ from .case_graph import build_case_graph
 from .cases import (diagnose_frozen_hold, evaluator_audit, extract_case_facts, extract_required_facts, new_case_result,
                     review_repair)
 from .composition import carry_repairs, compose_candidate
-from .fewshot import few_shot_candidate, few_shot_config
+from .contrast import candidates, check_rejected, check_validation, confirm, induce
+from .fewshot import check_held_out_examples, few_shot_candidate, few_shot_config
 from .history import iter_rounds, round_offset
 from .memory import memory_config, recall, remember, select_lessons
 from .model import BudgetExceeded, PIPELINE_FORMS, PROMPT_FORMS, request_reserve
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
                           select_frozen_pool, validate_frozen_pool)
-from .joint_search import apply_cost_objective, effective_id, hierarchical_variants, joint_rank, profile_variants, validate_joint_search
-from .optimization_layers import layer_enabled, resolve_layers
+from .joint_search import (apply_cost_objective, effective_id, hierarchical_variants, joint_rank, llm_steps, profile_variants,
+                           validate_joint_search)
+from .optimization_layers import layer_enabled, resolve_layers, role_validation
 from .profile_guard import guard_task_profiles
 from .regression_checks import learn_regression_checks, regression_failures
-from .role_search import validate_role_search
+from .role_search import check_held_out_role_cases, validate_role_search
 from .pipeline import PipelineExecutionError, execute, pipeline_structure, structure_locked, trace_task_calls, validate_pipeline
 from .redesign import redesign_candidate, redesign_config, update_frontier
 from .sandbox import CodeStepError, run_policy, verify_new_code
@@ -64,6 +66,8 @@ def research_features(manifest):
 
 def baseline_pipeline(manifest, approved):
     pipeline = approved or manifest.get("pipeline")
+    # An approved pipeline may carry examples from an earlier run whose design cases are held out in this one.
+    check_held_out_examples(pipeline, manifest, *role_validation(manifest))
     route = manifest.get("revise_on_rejection")
     if "revise_on_rejection" not in manifest:
         return pipeline
@@ -129,21 +133,29 @@ def validate_manifest(data):
     slots = data.get("case_slots_per_round", 1)
     if type(slots) is not int or slots < 1:
         raise ValueError("case_slots_per_round must be a positive integer")
+    check_validation(data)
     seen, groups, inputs = set(), {}, {}
-    for split in ("design", "dev", "final"):
+    # Held-out validation cases are labelled like design cases and share no ID, source or input with any split.
+    for split in ("design", "dev", "final", "design_validation"):
+        if split == "design_validation" and split not in data:
+            continue
         cases = data.get(split, [])
         if not isinstance(cases, list) or (not cases and split != "design"):
             raise ValueError(f"{split} must contain evaluation cases")
         for case in cases:
             if not isinstance(case, dict) or not {"id", "input"} <= case.keys():
                 raise ValueError(f"{split} cases need id and input")
-            if "expected" not in case and (split == "design" or data.get("metric") == "exact" or not data.get("guide", "").strip()):
+            labelled = split in ("design", "design_validation")
+            if "expected" not in case and (labelled or data.get("metric") == "exact" or not data.get("guide", "").strip()):
                 raise ValueError(f"{split} case needs a reference for this evaluation")
+            check_rejected(case, "design" if labelled else split)
             key = case["id"]
             if not isinstance(key, str) or not key or key in seen:
                 raise ValueError(f"invalid or duplicate case id: {key!r}")
             seen.add(key)
             for table, fingerprint in ((groups, digest(case.get("source_id", key))), (inputs, digest(case["input"]))):
+                if table is inputs and labelled and "design_validation" in data and table.get(fingerprint) == split:
+                    raise ValueError(f"{split} repeats an input under another ID")
                 if table.setdefault(fingerprint, split) != split:
                     raise ValueError("same source or input occurs across evaluation splits")
     if not data.get("guide", "").strip() and not data.get("design"):
@@ -158,6 +170,8 @@ def validate_manifest(data):
                 raise ValueError("frozen_controls must use independent case IDs, sources and inputs")
     if data.get("pipeline") is not None:
         validate_pipeline(data["pipeline"])
+        check_held_out_examples(data["pipeline"], data)
+    check_held_out_role_cases(data)
 
 
 async def evaluate(call, spec, pipeline, cases):
@@ -325,13 +339,46 @@ async def rescore_outputs(call, spec, dev, arms):
     return updated
 
 
-def exploration_queue(dev, cp, limit, focus=None):
+def stagnant_rounds(cp):
+    """Rounds of earlier v2 phases that the current round continues without any change.
+
+    A new phase restarts `rounds`. Counting these rounds keeps an unchanged phase from re-diagnosing the same cases
+    first. Only the latest contiguous rounds count: from this pipeline and rubric, under the same policy versions,
+    without improvement. Any adoption, rollback, new pipeline or rubric revision ends the chain.
+    """
+    state = cp.get("v2")
+    if not state:
+        return []
+    pipeline, rubric = digest(cp["pipeline"]), cp["spec"].get("rubric_version", 1)
+    versions = {name: row["version"] for name, row in state.get("policies", {}).items()}
+
+    def unchanged(rd):
+        return (rd.get("exploration_baseline") == pipeline and rd.get("selected") in (None, pipeline)
+                and not rd.get("improved") and rd.get("rubric_version", 1) == rubric)
+
+    found = []
+    if not all(map(unchanged, cp["rounds"])):
+        return found
+    for phase in reversed([row for row in state.get("phases", []) if "round_log" in row]):
+        if phase.get("policy_versions") != versions:
+            break
+        for rd in reversed(phase["round_log"]):
+            if not unchanged(rd):
+                return found
+            found.append(rd)
+    return found
+
+
+def exploration_queue(dev, cp, limit, focus=None, *, failures_first=False):
     """Give previously unscheduled cases a turn before repeating a case.
 
-    Among cases that have waited equally long, those failing the focus criterion go first.
+    Among cases that have waited equally long, those failing the focus criterion go first. In v2, the turns of
+    earlier phases count while nothing has changed since (stagnant_rounds). With `failures_first` (v2) every
+    unresolved case goes before any ready one; v1 keeps the plain turn order.
     """
     prior = {case["id"]: [] for case in dev}
-    for previous in cp["rounds"]:
+    earlier = stagnant_rounds(cp)
+    for previous in [*earlier, *cp["rounds"]]:
         for row in previous["cases"]:
             if row["case_id"] in prior and row["route"] not in {"unscheduled", "scope_hold"}:
                 prior[row["case_id"]].append(row)
@@ -339,8 +386,9 @@ def exploration_queue(dev, cp, limit, focus=None):
     def priority(case):
         key = case["id"]
         rows = prior[key]
-        return (len(rows), focus is not None and not fails_axis(cp["runs"][key], focus),
-                readiness(cp["runs"][key]["grade"]) == "ready",
+        ready = readiness(cp["runs"][key]["grade"]) == "ready"
+        # Carrying over a failed attempt must not put an unseen success ahead of the only remaining failure.
+        return (failures_first and ready, len(rows), focus is not None and not fails_axis(cp["runs"][key], focus), ready,
                 sum(bool(row.get("repair_attempted")) for row in rows))
 
     return sorted(dev, key=priority)[:limit]
@@ -448,13 +496,51 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         if features["evalgen"]:
             r1_input["research_features"] = {"evalgen": True}
         metric = manifest.get("metric", "semantic")
-        frozen = None
+        frozen, contrast = None, None
+        designed = pipeline is None
+        # v2 judges design patterns only where a scoring sheet grades the preferences; v1 keeps judging them.
+        judge = metric == "semantic" or features["evalgen"] or not weighted
+        # v2 judges for a pipeline still to be designed once R7 returned it, when there is a pattern to judge.
+        later, defer = weighted and designed and judge, False
+        validation = manifest.get("design_validation")
         if "spec_from" in manifest:
             # Runs that are to be compared must be graded by the same criteria, so R1/R2 are not asked again.
-            frozen = frozen_criteria(store.get(manifest["spec_from"]), guide, metric, examples)
+            frozen = frozen_criteria(store.get(manifest["spec_from"]), guide, metric, examples, validation)
             r1, r2 = frozen, frozen
+        elif weighted and not examples:
+            # v2 without design cases: no analyst output for R2 to ground a preference or a weight in.
+            r1, r2 = await call("R1", r1_input), {"preferences": []}
         else:
-            r1, r2 = await asyncio.gather(call("R1", r1_input), call("R2", {"examples": examples}))
+            # One analyst for every input shape: strengths from the accepted answers, differences where a case
+            # also carries rejected outputs. What the design cases hold decides what comes back.
+            r1_call = asyncio.ensure_future(call("R1", r1_input))
+
+            async def reserve():
+                """Requests the run still needs once R1/R2 are done, kept from the optional judging passes.
+
+                v1 counts a pipeline still to be designed at its minimum: one grade per case. v2 judges for it after R7
+                returned it (`defer`), so its real steps are counted and the checks and facts before R7 are spent.
+                Retried requests are not counted. R1 runs alongside R2, and a client may charge it, or its retries,
+                before it returns, so the count waits for R1 and reads the remaining requests only then.
+                """
+                await r1_call
+                known = pipeline or {"steps": []}
+                sheet = {"metric": metric}
+                facts = features["finesure"] and 1 + sum("reference" in case or "reference_input_path" in manifest
+                                                          for case in dev)
+                semantic = metric == "semantic"
+                return (int(weighted and semantic and manifest.get("weights") is None)
+                        + (0 if defer else int(features["evalgen"]) + facts) + int(pipeline is None)
+                        + int(bool(manifest.get("axis_review")) and semantic)
+                        + len(dev) * case_cost(sheet, known) + final_evaluation_cost(manifest, sheet, known, known))
+
+            r1, (rows, contrast) = await asyncio.gather(
+                r1_call, induce(call, examples, validation, reserve=reserve, judge=judge and not later))
+            r2 = {"preferences": rows}
+            defer = later and bool(candidates(rows))
+            if later and not defer:
+                # Nothing to grade: the record is completed now, and R7 sees the final sheet and weights as before.
+                await confirm(call, rows, contrast, examples, validation, reserve=reserve)
         if not isinstance(r1.get("requirements"), list) or not isinstance(r2.get("preferences"), list):
             raise ValueError("R1/R2 returned invalid lists")
         spec = {"guide": guide, "requirements": r1["requirements"], "preferences": r2["preferences"],
@@ -485,27 +571,45 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                     fact_errors[case["id"]] = str(result)
                 else:
                     case_facts[case["id"]] = result
-        if spec["metric"] == "semantic":
-            spec["scoring_sheet"] = build_scoring_sheet(spec)
-            if weighted:
-                spec["weights"] = await item_weights(call, spec, frozen_weights(manifest, spec), examples)
-        elif features["evalgen"]:
-            try:
+
+        def score_sheet():
+            if spec["metric"] == "semantic":
                 spec["scoring_sheet"] = build_scoring_sheet(spec)
-            except ValueError as error:
-                spec["evalgen_error"] = str(error)
+            elif features["evalgen"]:
+                try:
+                    spec["scoring_sheet"] = build_scoring_sheet(spec)
+                except ValueError as error:
+                    spec["evalgen_error"] = str(error)
+
+        async def weigh():
+            # Weighed once, on the sheet the run is graded by.
+            if spec["metric"] == "semantic" and weighted:
+                spec["weights"] = await item_weights(call, spec, frozen_weights(manifest, spec), examples)
+
+        score_sheet()
+        if not defer:
+            await weigh()
         if "focus_axis" in manifest:
             pick_focus(axis_scores(spec, {}), manifest["focus_axis"])
-        designed = pipeline is None
         if designed:
+            # With `defer`, R7 designs from the criteria as R2 proposed them, none yet required and none weighed.
             proposal = await call("R7", {"mode": "initial", "spec": spec, "examples": examples})
             pipeline = proposal["pipeline"]
         validate_pipeline(pipeline)
         await verify_new_code(None, pipeline, require_tests=designed)
+        if defer:
+            # Judged only now, so the reserve counts the requests of the pipeline R7 designed.
+            await confirm(call, spec["preferences"], contrast, examples, validation, reserve=reserve)
+            score_sheet()
+            await weigh()
+        if contrast is not None and "validation" in contrast:
+            # Which held-out cases confirmed the required patterns, as a digest only.
+            contrast["validation"]["fingerprint"] = digest(manifest["design_validation"])
         # A criteria review carried over by spec_from is not repeated.
         reviewing = manifest.get("axis_review") and metric == "semantic" and "axis_review" not in spec
         return commit(state["checkpoint"], "axis_review" if reviewing else "baseline", spec=spec, initial=pipeline,
-                      pipeline=pipeline, rounds=[], case_required_facts=case_facts, case_fact_errors=fact_errors)
+                      pipeline=pipeline, rounds=[], case_required_facts=case_facts, case_fact_errors=fact_errors,
+                      **({"contrast": contrast} if contrast and examples else {}))
 
     async def axis_review(state):
         """Review the scoring sheet itself once. The verdicts are advisory and never change the sheet."""
@@ -569,7 +673,13 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     async def swarm(state):
         """Prepare what the round's cases share. The cases themselves run as parallel subgraphs."""
         cp = state["checkpoint"]
-        ranked = exploration_queue(active_cases(cp), cp, len(dev), round_focus(cp))
+        if (policies is not None and "v2" in cp and cp["spec"]["metric"] == "exact" and not joint
+                and not llm_steps(cp["pipeline"]) and not cp["spec"].get("frozen_diagnostic") and not cp.get("held_scopes")
+                and all(is_ready(run) and run_score(run) == 1 for run in cp["runs"].values())):
+            # Every development case already matches its reference, and no model step leaves a cost to search or
+            # an audit to run: a round could only re-diagnose solved cases. The phase ends as goal_reached.
+            return {**commit(cp, "finalize"), "round_context": None}
+        ranked = exploration_queue(active_cases(cp), cp, len(dev), round_focus(cp), failures_first=policies is not None)
         carried = carry_repairs(cp, ranked, slots) if policies else {}
         queue = [c["id"] for c in ranked[:slots]]
         if carried:
@@ -1233,7 +1343,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
     graph.add_edge("rescore", "verify_evaluator")
     graph.add_edge("verify_evaluator", "select")
     graph.add_conditional_edges("select", next_stage, {k: k for k in ("swarm", "held_diagnostics", final_stage)})
-    graph.add_conditional_edges("held_diagnostics", next_stage, {k: k for k in ("held_diagnostics", final_stage)})
+    # The node also returns to a new round when a held scope remains and the budget allows it.
+    graph.add_conditional_edges("held_diagnostics", next_stage, {k: k for k in ("swarm", "held_diagnostics", final_stage)})
     graph.add_edge("finalize", "freeze_pool")
     graph.add_edge("freeze_pool", "pool_select")
     graph.add_conditional_edges("pool_select", next_stage, {k: k for k in ("generate_controls", "pool_audit")})

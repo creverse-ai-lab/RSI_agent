@@ -23,6 +23,21 @@ def trim_manifest(**updates):
     return {**manifest, **updates}
 
 
+class EdgeMapTest(unittest.TestCase):
+    def test_every_phase_a_node_commits_has_an_edge(self):
+        # A node that saves a phase its conditional edge does not list fails the run with a KeyError.
+        with tempfile.TemporaryDirectory() as d, Store(Path(d, "db")) as store:
+            graph = build_graph(RoleFixture(), trim_manifest(), store, "run", None, 2).get_graph()
+        edges = {(edge.source, edge.target) for edge in graph.edges}
+        for source, targets in {"specify": ("axis_review", "baseline"), "baseline": ("learn_checks", "swarm"),
+                                "swarm": ("case", "collect", "finalize"), "audit_rubric": ("rescore", "verify_evaluator"),
+                                "select": ("swarm", "held_diagnostics", "finalize"),
+                                "held_diagnostics": ("swarm", "held_diagnostics", "finalize"),
+                                "pool_select": ("generate_controls", "pool_audit")}.items():
+            for target in targets:
+                self.assertIn((source, target), edges)
+
+
 class CaseGraphTest(unittest.IsolatedAsyncioTestCase):
     CASE = {"id": "leading", "input": {"text": "  Blue Door"}, "expected": "Blue Door"}
     BASE = {"steps": [{"id": "draft", "op": "select", "sources": ["input"], "arg": "text"}]}

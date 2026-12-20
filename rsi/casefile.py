@@ -1,11 +1,14 @@
 """One file format for evaluation cases, as CSV or Excel, read and written with the standard library.
 
-Columns (first row):  구역 | 사례ID | 입력 | 기대값 | 검수의견
-  구역      설계, 개발 or 최종 (design, dev, final are accepted too)
+Columns (first row):  구역 | 사례ID | 입력 | 기대값 | 검수의견 | 반려출력 | 반려사유
+  구역      설계, 개발, 최종 or 설계검증 (design, dev, final, design_validation are accepted too).
+            설계검증 rows become `design_validation`, present only when the file has such rows
   사례ID    optional; a blank cell gets "<split>-<n>"
   입력      required. JSON is recognised ({"text": "..."}, [1, 2], 3, true); anything else is the text as written
   기대값    optional, same rule as 입력. A blank cell means the case has no expected value
   검수의견  optional reviewer note or failure reason
+  반려출력  optional, 설계 and 설계검증 rows only: an output a person rejected for this input, same rule as 입력
+  반려사유  optional reason for that rejection
 """
 import csv
 import io
@@ -16,7 +19,7 @@ from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 SPLITS = ("design", "dev", "final")
-HEADERS = ("구역", "사례ID", "입력", "기대값", "검수의견")
+HEADERS = ("구역", "사례ID", "입력", "기대값", "검수의견", "반려출력", "반려사유")
 MAX_ROWS = 2000
 MAX_SHEET_BYTES = 20_000_000
 _COLUMNS = {"구역": "split", "구분": "split", "split": "split",
@@ -24,23 +27,29 @@ _COLUMNS = {"구역": "split", "구분": "split", "split": "split",
             "입력": "input", "input": "input",
             "기대값": "expected", "정답": "expected", "expected": "expected",
             "검수의견": "review", "실패사유": "review", "review": "review",
+            "반려출력": "rejected", "나쁜예시": "rejected", "rejected": "rejected",
+            "반려사유": "rejected_review", "rejectedreview": "rejected_review",
             "sourceid": "source_id", "scope": "scope"}
 _SPLIT_NAMES = {"설계": "design", "골든": "design", "design": "design",
                 "개발": "dev", "실패": "dev", "dev": "dev",
-                "최종": "final", "최종확인": "final", "final": "final"}
+                "최종": "final", "최종확인": "final", "final": "final",
+                "설계검증": "design_validation", "design_validation": "design_validation"}
 EXAMPLE_ROWS = (
-    ("설계", "golden-1", '{"text": "  Home  "}', "Home", "내부 문자는 그대로 두고 양끝 공백만 지운다"),
+    ("설계", "golden-1", '{"text": "  Home  "}', "Home", "내부 문자는 그대로 두고 양끝 공백만 지운다", "home", "대소문자를 바꿨음"),
     ("개발", "fail-1", '{"text": "  Blue Door"}', "Blue Door", "앞쪽 공백이 그대로 남아 있음"),
     ("개발", "ok-1", '{"text": "A  B"}', "A  B", ""),
     ("최종", "check-1", '{"text": "Red  Room "}', "Red  Room", ""),
 )
 GUIDE_ROWS = (
     ("열", "쓰는 법"),
-    ("구역", "설계, 개발, 최종 중 하나. 설계 = 정답이 확정된 골든, 개발 = 실패 사례와 잘 되는 사례, 최종 = 마지막 확인용"),
+    ("구역", ("설계, 설계검증, 개발, 최종 중 하나를 쓴다. 설계는 기준 작성용, 개발은 수정용, 최종은 마지막 확인용이다. "
+             "선택 사항인 설계검증은 의미 채점 기준을 별도로 확인하는 데 쓴다.")),
     ("사례ID", "사례를 구분하는 이름. 비우면 자동으로 붙는다. 파일 안에서 겹치면 안 된다"),
     ("입력", "파이프라인에 넣을 값. 필수. {\"text\": \"...\"}처럼 쓰면 객체로, 그 밖에는 적은 글자 그대로 문자열로 읽는다"),
-    ("기대값", "정답. 입력과 같은 규칙으로 읽는다. 비우면 기대값 없는 사례 (의미 채점에서만 가능)"),
+    ("기대값", "설계와 설계검증에는 정답을 적는다. 개발과 최종은 가이드가 있는 의미 채점에서만 비울 수 있다."),
     ("검수의견", "사람이 본 문제나 실패 사유. 선택"),
+    ("반려출력", "설계와 설계검증에만 쓴다. 기대값과 달라야 한다. 설계검증에는 서로 다른 원본 2건 이상의 반려출력이 필요하다."),
+    ("반려사유", "반려출력을 반려한 이유. 선택"),
     ("", ""),
     ("주의", "첫 시트의 예시 행은 지우고 쓴다. 같은 입력을 두 구역에 함께 넣을 수 없다. "
            "숫자나 true처럼 보이는 문자열은 \"123\"처럼 큰따옴표로 감싼다"),
@@ -103,7 +112,7 @@ def template_xlsx():
         "xl/_rels/workbook.xml.rels": head + f'<Relationships xmlns="{package}/relationships">'
         f'<Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
         f'<Relationship Id="rId2" Type="{rel}/worksheet" Target="worksheets/sheet2.xml"/></Relationships>',
-        "xl/worksheets/sheet1.xml": _sheet((HEADERS, *EXAMPLE_ROWS), (10, 16, 44, 32, 44)),
+        "xl/worksheets/sheet1.xml": _sheet((HEADERS, *EXAMPLE_ROWS), (10, 16, 44, 32, 44, 32, 32)),
         "xl/worksheets/sheet2.xml": _sheet(GUIDE_ROWS, (12, 110)),
     }
     data = io.BytesIO()
@@ -211,7 +220,7 @@ def parse_value(text):
 
 
 def parse_rows(rows):
-    """Turn sheet rows into {"design": [...], "dev": [...], "final": [...]}."""
+    """Turn sheet rows into {"design": [...], "dev": [...], "final": [...]}, plus "design_validation" when used."""
     rows = [[cell if isinstance(cell, str) else "" for cell in row] for row in rows]
     while rows and not any(cell.strip() for cell in rows[0]):
         rows.pop(0)
@@ -229,10 +238,11 @@ def parse_rows(rows):
             continue
         split = _SPLIT_NAMES.get(re.sub(r"\s", "", cell.get("split", "")).lower())
         if split is None:
-            raise CaseFileError(f"{number}행: 구역은 설계, 개발, 최종 중 하나여야 합니다 (지금 값: {cell.get('split', '')!r}).")
+            raise CaseFileError(f"{number}행: 구역은 설계, 개발, 최종, 설계검증 중 하나여야 합니다 (지금 값: {cell.get('split', '')!r}).")
         if cell.get("input", "") == "":
             raise CaseFileError(f"{number}행: 입력이 비어 있습니다.")
-        case = {"id": cell.get("id", "").strip() or f"{split}-{len(cases[split]) + 1}", "input": parse_value(cell["input"])}
+        rows_of_split = cases.setdefault(split, [])
+        case = {"id": cell.get("id", "").strip() or f"{split}-{len(rows_of_split) + 1}", "input": parse_value(cell["input"])}
         if case["id"] in seen:
             raise CaseFileError(f"{number}행: 사례ID {case['id']!r}가 {seen[case['id']]}행과 겹칩니다.")
         seen[case["id"]] = number
@@ -241,7 +251,14 @@ def parse_rows(rows):
         for name in ("review", "source_id", "scope"):
             if cell.get(name, "").strip():
                 case[name] = cell[name]
-        cases[split].append(case)
+        if cell.get("rejected", "") != "":
+            if split not in ("design", "design_validation"):
+                raise CaseFileError(f"{number}행: 반려출력은 설계, 설계검증 사례에만 쓸 수 있습니다.")
+            case["rejected"] = [{"output": parse_value(cell["rejected"]),
+                                 **({"review": cell["rejected_review"]} if cell.get("rejected_review", "").strip() else {})}]
+        elif cell.get("rejected_review", "").strip():
+            raise CaseFileError(f"{number}행: 반려사유만 있고 반려출력이 없습니다.")
+        rows_of_split.append(case)
     if not seen:
         raise CaseFileError("불러올 사례가 없습니다.")
     return cases

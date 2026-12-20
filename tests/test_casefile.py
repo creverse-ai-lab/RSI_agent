@@ -155,8 +155,9 @@ class ParseTest(unittest.TestCase):
         }.items():
             with self.subTest(message=message), self.assertRaisesRegex(CaseFileError, message):
                 parse_rows(rows)
-        cases = parse_rows([["구역", "입력", "source_id"], ["개발", "x", " doc-1 "]])
-        self.assertEqual(cases["dev"][0]["source_id"], "doc-1")
+        cases = parse_rows([["구역", "입력", "source_id", "scope", "검수의견"], ["개발", "x", " doc-1 ", " billing ", " kept "]])
+        self.assertEqual({key: cases["dev"][0][key] for key in ("source_id", "scope", "review")},
+                         {"source_id": "doc-1", "scope": "billing", "review": " kept "})
 
     def test_workbook_rows_keep_their_sheet_numbers_and_only_filled_rows_count(self):
         shared = "<si><t>구역</t></si><si><t>입력</t></si><si><t>개발</t></si><si><t>운영</t></si>"

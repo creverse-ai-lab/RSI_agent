@@ -179,6 +179,10 @@ async def induce(call, design, validation=None, *, reserve=None, judge=True):
     if any(not isinstance(rows, list) for rows in lists):
         raise ValueError("R2 returned invalid lists")
     found, shown, rows = lists
+    # A case ID padded with spaces names the case it names unpadded, as atom and preference IDs do.
+    found, shown = ([{**row, "case_id": row["case_id"].strip()}
+                     if isinstance(row, dict) and isinstance(row.get("case_id"), str) and row["case_id"] not in cases
+                     and row["case_id"].strip() in cases else row for row in atoms] for atoms in (found, shown))
     text = lambda row, names: {name: row[name] for name in names if isinstance(row.get(name), str) and row[name].strip()}
     differences, dropped = _atoms(found, lambda row: _ungrounded(row, pairs), lambda row: {
         "case_id": row["case_id"], "rejected_index": row.get("rejected_index", 0), "property": row["property"].strip(),

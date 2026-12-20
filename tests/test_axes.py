@@ -1,9 +1,11 @@
 """Criteria carried across runs, the advisory review of the scoring sheet, and per-criterion measurement."""
+import argparse
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from rsi.__main__ import prepare_run
 from rsi.axes import axis_regressions, axis_scores, frozen_criteria, pick_focus, review_axes
 from rsi.reliability import semantic_spec
 from rsi.report import build_report
@@ -170,6 +172,17 @@ class AxisWorkflowTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse({"R1", "R2", "AXIS_REVIEW"} & {role for role, _ in second_call.calls})
             self.assertEqual(spec["scoring_sheet"], cp["spec"]["scoring_sheet"])
             self.assertEqual(spec["frozen_from"], {"run_id": first["id"], "rubric_version": cp["spec"]["rubric_version"]})
+
+            # The named criterion is checked against the frozen sheet before any run version is created.
+            path = Path(d, "manifest.json")
+            path.write_text(json.dumps({**manifest, "project": "test"}))
+            for weighted in (False, True):
+                args = argparse.Namespace(manifest=path, rounds=1, max_calls=60, concurrency=1, env_file=None, model="stub",
+                                          spec_from=first["id"], focus_axis="BOGUS")
+                with self.subTest(weighted=weighted), self.assertRaisesRegex(ValueError, "BOGUS"):
+                    prepare_run(args, store, weighted=weighted)
+                args.focus_axis = "G1"
+                self.assertEqual(prepare_run(args, store, weighted=weighted)[0]["focus_axis"], "G1")
 
             other = {**manifest, "guide": manifest["guide"] + " 추가 조건", "spec_from": first["id"]}
             third = store.begin("test-c", other, {"rounds": 3})

@@ -106,7 +106,7 @@ class InduceTest(unittest.IsolatedAsyncioTestCase):
                    "rejected": [{"output": {"status": "refund", "order": ""}}]}, *DESIGN[1:]]
         reply = {"differences": [
             difference("D1", "d1", accepted_quote='"status": "refund", "order": "A-1"', rejected_quote=""),
-            difference(" D2 ", "d2", accepted_quote="B-2", rejected_quote="", rejected_index=0),
+            difference(" D2 ", " d2 ", accepted_quote="B-2", rejected_quote="", rejected_index=0),
             difference("D3", "d1", accepted_quote='"status":"refund","order":"A-1"', rejected_quote=""),
             difference("D4", "d1", accepted_quote="A-1", rejected_quote=None),         # the prompt asks for ""
             difference("D5", "d1", accepted_quote="A-1", rejected_index="0")],         # the prompt asks for a number
@@ -115,6 +115,7 @@ class InduceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["id"] for row in report["differences"]], ["D1", "D2", "D3"])
         self.assertEqual([row["id"] for row in report["ungrounded"]], ["D4", "D5"])
         self.assertEqual(rows[0]["difference_ids"], ["D1", "D2", "D3"])
+        self.assertEqual(report["differences"][1]["case_id"], "d2")
 
     async def test_a_candidate_is_required_only_when_the_labelled_outputs_confirm_it(self):
         differences = [difference("D1", "d1", accepted_quote="A-1"), difference("D2", "d2", accepted_quote="B-2"),

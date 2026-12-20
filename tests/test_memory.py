@@ -5,7 +5,9 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from rsi.memory import lessons_from_round, mechanism, memory_config, repair_template, reused_proposal, select_lessons
+from rsi.__main__ import review
+from rsi.memory import (lessons_from_round, mechanism, memory_config, recall_checked, repair_template, reused_proposal,
+                        select_lessons)
 from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 from .test_redesign import DRAFT, Redesigner, code_step, proposal
@@ -163,6 +165,55 @@ class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
                 await self.run_in(store, other, {**data, "project": "cross-project", "pipeline": {"steps": [renamed]},
                                                  "memory": {"scope": "all", "reuse_repairs": True}})
                 self.assertEqual(other.patches(), [])
+
+
+    async def test_a_lesson_quoting_a_case_now_held_out_is_withheld(self):
+        class Quoting(PunctuationRoles):
+            async def __call__(self, role, payload):
+                reply = await super().__call__(role, payload)
+                if role == "R3" and payload.get("mode") == "details":
+                    for item in reply["items"]:
+                        item["claim"] = "For input 'ALPHA  a--b..' the output keeps the doubled mark; it should read 'alpha a-b.'"
+                return reply
+        with tempfile.TemporaryDirectory() as directory, Store(Path(directory, "db")) as store:
+            first = manifest("alpha", memory=True)
+            await self.run_in(store, Quoting(), first)
+            self.assertIn("a--b..", json.dumps(store.recall("x", 50)))
+            # The next version holds the quoted case out: its lesson must not reach any role of that run.
+            second = deepcopy(first)
+            moved = second["dev"].pop(0)
+            second["final"] = [moved]
+            second["dev"].append({"id": "alpha-new", "input": "alpha g--h..", "expected": "alpha g-h."})
+            reader = PunctuationRoles()
+            run_id, cp = await self.run_in(store, reader, second)
+            for role, payload in reader.calls:
+                if role != "TASK":
+                    self.assertNotIn("a--b..", json.dumps(payload, ensure_ascii=False))
+            withheld = len([row for row in store.recall(run_id, 50) if "a--b.." in json.dumps(row)])
+            self.assertGreater(withheld, 0)
+            self.assertEqual(cp["rounds"][0]["memory_withheld"], withheld)
+            self.assertEqual(review(store.get(run_id))["rounds"][0]["memory_withheld"], withheld)
+            self.assertNotIn("memory_withheld", cp)
+
+    def test_held_out_values_are_matched_in_lesson_text(self):
+        class Lessons:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def recall(self, run_id, limit, project=None):
+                return self.rows
+        data = {"project": "p", "memory": True, "dev": [{"id": "d", "input": "visible dev input"}],
+                "final": [{"id": "f", "input": {"text": "Held Text", "n": 7}, "expected": "no"}],
+                "design_validation": [{"id": "v", "input": "check", "expected": "validated",
+                                       "rejected": [{"output": "bad output"}]}]}
+        rows = [{"problem": "mentions visible dev input"}, {"problem": "saw held   text"}, {"action": 'set {"text": "Held Text", "n": 7}'},
+                {"rationale": "answer was no"}, {"predicted": "Validated"}, {"local_reason": "like bad output"},
+                {"mechanism": ["edit llm instruction"]}]
+        kept, withheld = recall_checked(Lessons(rows), "r", data)
+        # A value shorter than four characters ("no") identifies no case and is not matched.
+        self.assertEqual(kept, [rows[0], rows[3], rows[6]])
+        self.assertEqual(withheld, 4)
+        self.assertEqual(recall_checked(Lessons(rows), "r", {**data, "memory": False}), ([], 0))
 
 
 class LessonTest(unittest.TestCase):

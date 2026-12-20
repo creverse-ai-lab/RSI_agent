@@ -16,7 +16,7 @@ from .composition import carry_repairs, compose_candidate
 from .contrast import candidates, check_rejected, check_validation, confirm, induce
 from .fewshot import check_held_out_examples, few_shot_candidate, few_shot_config
 from .history import iter_rounds, round_offset
-from .memory import memory_config, recall, remember, select_lessons
+from .memory import memory_config, recall, recall_checked, remember, select_lessons
 from .model import BudgetExceeded, PIPELINE_FORMS, PROMPT_FORMS, request_reserve
 from .diagnostics import diagnostic_min_calls, validate_diagnostic
 from .frozen_pool import (audit_frozen_pool, freeze_development_pool, generate_control_pairs,
@@ -92,6 +92,19 @@ def frozen_weights(manifest, spec):
     if "weights" in spec and manifest.get("weights", spec["weights"]) != spec["weights"]:
         raise ValueError("Explicit weights conflict with the frozen evaluation specification")
     return spec.get("weights", manifest.get("weights"))
+
+
+# Every top-level key some part of a run reads. Others are kept with the stored manifest and ignored.
+MANIFEST_KEYS = frozenset((
+    "project", "guide", "metric", "pipeline", "design", "dev", "final", "design_validation", "frozen_controls", "weights",
+    "research_features", "joint_search", "rsi_model_search", "optimization_layers", "reference_input_path",
+    "regression_checks", "full_score_exception", "frozen_diagnostic", "diagnostic_criteria", "redesign", "few_shot",
+    "memory", "step_rewards", "spec_from", "focus_axis", "axis_review", "compare_evaluators", "pipeline_form",
+    "prompt_form", "case_slots_per_round", "revise_on_rejection", "meta_modules"))
+
+
+def unknown_keys(data):
+    return sorted(set(data) - MANIFEST_KEYS) if isinstance(data, dict) else []
 
 
 def validate_manifest(data):
@@ -723,8 +736,9 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         finally:
             request_reserve.reset(token)
         scores = await score_traces(rewards, {key: cp["runs"][key] for key in queue}) if rewards else {}
+        experience, withheld = recall_checked(store, run_id, manifest)
         return {"case_results": None,
-                "round_context": {"experience": recall(store, run_id, manifest), "rewards": rewards,
+                "round_context": {"experience": experience, "memory_withheld": withheld, "rewards": rewards,
                                   "reward_report": reward_report, "step_scores": scores, "queue": queue,
                                   "carried": carried}}
 
@@ -792,6 +806,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
             outcomes.append(result)
         return {**commit(cp, "compare", cases=outcomes, step_rewards=context["rewards"],
                          **({"carried_repairs": context["carried"]} if context.get("carried") else {}),
+                         **({"memory_withheld": context["memory_withheld"]} if context.get("memory_withheld") else {}),
                          step_reward_report=context["reward_report"]), "case_results": None}
 
     async def compare(state):
@@ -1080,6 +1095,8 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
                                   "provisional_comparisons": provisional}]
         if policy_record:
             rounds[-1]["selection_policy"] = policy_record
+        if cp.get("memory_withheld"):
+            rounds[-1]["memory_withheld"] = cp["memory_withheld"]
         if joint:
             winner = results[selected]["comparison"] if selected is not None and not withheld else {}
             rounds[-1]["joint_search"] = {**cp.get("joint_round", {}), "selected": rounds[-1]["selected"],
@@ -1131,7 +1148,7 @@ def build_graph(call, manifest, store, run_id, approved, max_rounds, *, checkpoi
         stop = ((withheld and not held_scopes) or number >= max_rounds or stalled or solved or
                 (not revised and not unresolved and all(r["route"] == "keep" and not r.get("incomplete") for r in cp["cases"])
                  and not (joint and (selected is not None or cp.get("joint_round", {}).get("more_variants")))))
-        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues"}}
+        clean = {k: v for k, v in cp.items() if k not in {"joint_round", "candidates", "composition", "redesign", "few_shot", "step_reward_report", "step_search", "rubric_audit", "proposed_spec", "provisional", "evaluator_checks", "evaluator_issues", "memory_withheld"}}
         # Phases restart the count; what outlives a phase is numbered over the whole run.
         shown = number + round_offset(cp)
         # Candidates that win a case but cannot be selected stay available to the next redesign.

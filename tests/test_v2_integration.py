@@ -84,6 +84,7 @@ class CommandTest(unittest.TestCase):
             except SystemExit as stop:
                 status = stop.code
         self.assertEqual(status, code, error.getvalue())
+        self.stderr = error.getvalue()
         return error.getvalue() if code == 1 else json.loads(output.getvalue())
 
     def v2(self, manifest, *flags, tasks=(BENCH,), **options):
@@ -120,12 +121,19 @@ class CommandTest(unittest.TestCase):
                 ("validation revision", validated_on(revise_on_rejection=["none", "check"]), ["--max-calls", 400], BENCH,
                  "missing from the baseline"),
                 ("patience", {}, ["--patience", 0], BENCH, "patience"),
+                # Options that would be accepted and then do nothing.
+                ("axis review of no sheet", {}, ["--axis-review"], BENCH, "axis_review"),
+                ("empty focus", {}, ["--focus-axis", ""], BENCH, "focus_axis must be a nonempty"),
+                ("empty source", {}, ["--spec-from", ""], BENCH, "spec_from must be a nonempty"),
+                ("exact weights", {"weights": {"G1": "x"}}, [], BENCH, "exact metric"),
+                ("benchmark exact weights", {}, [], {**BENCH, "weights": {"G1": 1}}, "exact metric"),
+                ("memory without benchmark", {}, ["--policy-memory-from", source], None, "needs --meta-task"),
                 ("benchmark form", {}, [], {**BENCH, "prompt_form": "strict"}, "prompt_form"),
                 ("benchmark revision", {}, [], {**BENCH, "revise_on_rejection": ["none", "check"]}, "missing from the baseline"),
                 ("benchmark weights", {}, [], {**BENCH, "metric": "semantic", "weights": {"G1": 2}}, "nonnegative"),
                 ("benchmark search", {}, [], {**BENCH, **JOINT_SEARCH}, "search of their own")):
             with self.subTest(name):
-                self.assertIn(reason, self.v2({**USER, **change}, *flags, tasks=[meta], code=1))
+                self.assertIn(reason, self.v2({**USER, **change}, *flags, tasks=[meta] if meta else [], code=1))
         with Store(self.db, read_only=True) as store:
             self.assertEqual(store.runs(USER["project"]), before)
         self.assertEqual((before[0]["status"], self.sent, self.clients), ("pending", [], []))
@@ -180,6 +188,38 @@ class CommandTest(unittest.TestCase):
                 self.assertEqual((len(self.sent), len(self.clients)), count)
         for path in self.path.rglob("*"):
             self.assertFalse(path.is_file() and b"never-stored-key" in path.read_bytes(), path)
+
+    def test_the_run_id_is_printed_also_when_an_existing_run_is_returned(self):
+        self.good = None
+        for command in ("run", "run-v2"):
+            with self.subTest(command):
+                flags = [command, self.file({**USER, "project": command}), "--rounds", 1, "--model", "stub"]
+                done = self.command(*flags)
+                self.assertEqual(self.stderr.splitlines()[0], f"run {done['id']} · version 1")
+                count = len(self.sent)
+                self.assertEqual(self.command(*flags)["id"], done["id"])
+                self.assertEqual(self.stderr.splitlines(), [
+                    f"run {done['id']} · version 1 · pending: the same manifest and options returned this existing run;"
+                    " nothing was run"])
+                self.assertEqual(len(self.sent), count)
+
+    def test_unknown_keys_and_weights_of_run_are_reported_before_the_run(self):
+        self.good = None
+        target = self.file({**USER, "pipline_form": "preserve", "bogus": 1})
+        bench = self.file({**BENCH, "extra": True}, "meta-bench")
+        self.command("run", target, "--rounds", 1, "--model", "stub")
+        warning, started = self.stderr.splitlines()[:2]
+        self.assertEqual(warning, f"RSI warning: {target}: unknown manifest keys, ignored: bogus, pipline_form")
+        self.assertTrue(started.startswith("run "))
+        self.command("run-v2", target, "--meta-task", bench, "--rounds", 1, "--model", "stub")
+        self.assertEqual(self.stderr.splitlines()[:3], [
+            f"RSI warning: {target}: unknown manifest keys, ignored: bogus, pipline_form",
+            f"RSI warning: {bench}: unknown manifest keys, ignored: extra", self.stderr.splitlines()[2]])
+        self.assertTrue(self.stderr.splitlines()[2].startswith("run "))
+        self.command("run", self.file({**USER, "project": "weighed", "weights": {"G1": 1}}), "--rounds", 1, "--model", "stub")
+        self.assertEqual(self.stderr.splitlines()[0], "RSI warning: weights are used by run-v2 only; run ignores them")
+        self.command("run", self.file({**USER, "project": "plain"}), "--rounds", 1, "--model", "stub")
+        self.assertNotIn("RSI warning", self.stderr)
 
     def test_role_validation_follows_the_forms_of_its_own_project(self):
         forms = {"prompt_form": "preserve", "pipeline_form": "preserve"}

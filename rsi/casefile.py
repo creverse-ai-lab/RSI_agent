@@ -287,8 +287,8 @@ def parse_rows(rows, numbers=None):
             case["expected"] = _cell_value(number, cell["expected"])
         for name in ("review", "source_id", "scope"):
             if cell.get(name, "").strip():
-                # A source ID is matched across splits, like the case ID it may name.
-                case[name] = cell[name].strip() if name == "source_id" else cell[name]
+                # A source ID is matched across splits, like the case ID it may name, and a scope is matched by name.
+                case[name] = cell[name] if name == "review" else cell[name].strip()
         if cell.get("rejected", "") != "":
             if split not in ("design", "design_validation"):
                 raise CaseFileError(f"{number}행: 반려출력은 설계, 설계검증 사례에만 쓸 수 있습니다.")

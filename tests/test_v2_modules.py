@@ -530,6 +530,22 @@ class PolicySourceTest(unittest.IsolatedAsyncioTestCase):
                     seen.add(optimizer_version())
         self.assertEqual(len(seen), 8)
 
+    def test_every_module_a_run_executes_is_part_of_the_optimizer_version(self):
+        # Converting input before a run, presenting runs and the benchmark tool are not part of a run.
+        outside = {"__init__.py", "importer.py", "casefile.py", "report.py", "research_report.py", "dashboard.py",
+                   "scenario_benchmark.py"}
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copytree(ROOT / "rsi", Path(d, "rsi"), ignore=shutil.ignore_patterns("__pycache__"))
+            for name in ("requirements.txt", "constraints.txt"):
+                shutil.copy(ROOT / name, d)
+            with mock.patch("rsi.__main__.PROMPT_DIR", Path(d, "rsi/prompts")):
+                for path in sorted(Path(d, "rsi").glob("*.py")):
+                    before = optimizer_version()
+                    with path.open("a") as file:
+                        file.write("# changed\n")
+                    with self.subTest(path.name):
+                        self.assertEqual(optimizer_version() == before, path.name in outside)
+
 
 class PlanningRuleTest(unittest.IsolatedAsyncioTestCase):
     async def test_an_order_keeps_every_plan_and_each_stated_dependency(self):

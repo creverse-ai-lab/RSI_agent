@@ -24,12 +24,13 @@ from .role_search import minimum_trials, validate_role_search
 from .pipeline import execute
 from .store import Store
 from .usage import price_rates
-from .axes import frozen_criteria
+from .axes import axis_scores, frozen_criteria, pick_focus
 from .importer import OUTPUT_TOKENS, import_pipeline
 from .session import decide, open_checkpointer, run_to_review
 from .fewshot import check_held_out_examples
 from .v2 import COST_REPEATS, MAX_PHASE_ROUNDS, MAX_PHASES, legacy_provenance, provenance, replay_v2, run_v2, validate_v2
-from .workflow import DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, frozen_weights, validate_manifest
+from .workflow import (DEFAULT_PATIENCE, MAX_ROUNDS, baseline_pipeline, build_graph, checkpoint_pool, digest, frozen_weights,
+                       unknown_keys, validate_manifest)
 
 
 def load(path):
@@ -130,6 +131,7 @@ def review(record, full=False, fact_labels=None):
                              if k in r["redesign"]}} if r.get("redesign") else {}),
             **({"frontier": r["frontier"]} if r.get("frontier") else {}),
             **({"few_shot": r["few_shot"]} if r.get("few_shot") else {}),
+            **({"memory_withheld": r["memory_withheld"]} if r.get("memory_withheld") else {}),
             **({"step_rewards": r["step_rewards"]} if (r.get("step_rewards") or {}).get("steps") else {}),
             **({"step_search": r["step_search"]} if (r.get("step_search") or {}).get("status") not in (None, "skipped", "disabled") else {}),
             "comparisons": {k: v["comparison"] for k, v in r["candidates"].items()},
@@ -162,7 +164,10 @@ def optimizer_version():
                "composition.py", "scope.py", "codechecks.py", "frozen_pool.py", "diagnostics.py", "choice_context.py", "judgment.py", "usage.py", "parameters.py", "joint_search.py", "profile_guard.py",
                "role_search.py", "search_policy.py", "role_bench.py", "role_reward.py", "optimization_layers.py",
                "sandbox.py", "redesign.py", "fewshot.py", "memory.py", "step_reward.py", "meta.py", "case_graph.py",
-               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "contrast.py", "history.py", "v2.py", "v2_cost.py", "policy_memory.py"))]  # importer.py converts a pipeline before a run and is not part of the optimizer
+               "session.py", "trial.py", "regression_checks.py", "exposure.py", "axes.py", "contrast.py", "history.py", "v2.py", "v2_cost.py", "policy_memory.py",
+               "store.py", "__main__.py"))]
+    # Left out: importer.py and casefile.py convert input before a run (the manifest itself is in the run identity),
+    # report.py, research_report.py and dashboard.py present runs, and scenario_benchmark.py is a tool of its own.
     files.append(PROMPT_DIR.parent / "strategy.json")
     files.extend(PROMPT_DIR.parent.parent / name for name in ("requirements.txt", "constraints.txt"))
     return digest({str(p.relative_to(PROMPT_DIR.parent.parent)): p.read_text() for p in files})
@@ -245,6 +250,17 @@ async def check_pool(args):
     return {**report, "requests": model.stats["attempts"] if model else 0}
 
 
+def warn(text):
+    print(f"RSI warning: {text}", file=sys.stderr, flush=True)
+
+
+def read_manifest(path):
+    data = load(path)
+    if unknown := unknown_keys(data):
+        warn(f"{path}: unknown manifest keys, ignored: {', '.join(unknown)}")
+    return resolve_layers(data)
+
+
 def prepare_run(args, store, *, weighted=False):
     """Settings that run and run-v2 share. Whatever is invalid fails here, before a run version replaces an earlier one.
 
@@ -254,13 +270,13 @@ def prepare_run(args, store, *, weighted=False):
         raise ValueError("max-calls and concurrency must be positive integers")
     if type(args.rounds) is not int or not 1 <= args.rounds <= MAX_ROUNDS:
         raise ValueError(f"rounds must be between 1 and {MAX_ROUNDS}")
-    manifest = resolve_layers(load(args.manifest))
+    manifest = read_manifest(args.manifest)
     # Recorded in the stored manifest, so a resumed run keeps the criteria choices it was started with.
-    if getattr(args, "spec_from", None):
+    if getattr(args, "spec_from", None) is not None:
         manifest["spec_from"] = args.spec_from
     if getattr(args, "axis_review", False):
         manifest["axis_review"] = True
-    if getattr(args, "focus_axis", None):
+    if getattr(args, "focus_axis", None) is not None:
         manifest["focus_axis"] = args.focus_axis
     if getattr(args, "pipeline_form", "free") == "preserve":
         manifest["pipeline_form"] = "preserve"
@@ -268,6 +284,10 @@ def prepare_run(args, store, *, weighted=False):
         manifest["revise_on_rejection"] = args.revise_on_rejection
     validate_manifest(manifest)
     check_role_validation(manifest)
+    if manifest.get("axis_review") and manifest.get("metric") == "exact":
+        raise ValueError("axis_review reviews the semantic scoring sheet; an exact metric grades by the reference output")
+    if manifest.get("weights") is not None and not weighted:
+        warn("weights are used by run-v2 only; run ignores them")
     if "spec_from" in manifest:
         # Checked before a run version is created, so a wrong run ID or guide does not leave a failed version.
         frozen = frozen_criteria(store.get(manifest["spec_from"]), manifest.get("guide", ""),
@@ -275,6 +295,8 @@ def prepare_run(args, store, *, weighted=False):
                                  manifest.get("design_validation"))
         if weighted:
             frozen_weights(manifest, frozen)
+        if manifest.get("focus_axis", "auto") != "auto":
+            pick_focus(axis_scores({"scoring_sheet": build_scoring_sheet(frozen)}, {}), manifest["focus_axis"])
     deployment = getattr(args, "model", MODEL)
     rates = price_rates(getattr(args, "usd_per_million", None), getattr(args, "cache_write_usd_per_million", None))
     long_prices = getattr(args, "long_usd_per_million", None)
@@ -351,6 +373,14 @@ def begin_run(client, args, store, manifest, cfg, tasks=()):
     return record, run.get("client")
 
 
+def announce(record):
+    """The run ID on stderr before anything runs. The dashboard reads the first two words of this line."""
+    line = f"run {record['id']} · version {record['version']}"
+    if record["status"] != "running":
+        line += f" · {record['status']}: the same manifest and options returned this existing run; nothing was run"
+    print(line, file=sys.stderr, flush=True)
+
+
 def run_summary(record, store):
     return {**review(record), "usage": store.usage_report(record), "requests": store.attempts(record["id"]),
             "requests_by_role": store.requests_by_role(record["id"])}
@@ -359,10 +389,10 @@ def run_summary(record, store):
 async def run(args, store):
     manifest, cfg, client = prepare_run(args, store)
     record, model = begin_run(client, args, store, manifest, cfg)
+    announce(record)
     if record["status"] == "running":
         manifest = record["manifest"]
         run_id = record["id"]
-        print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
         with tracing_context(enabled=False):
             cp = record["checkpoint"]
             if "rsi_model_search" in manifest:
@@ -379,12 +409,14 @@ async def run(args, store):
 
 async def run_two_layer(args, store):
     manifest, cfg, client = prepare_run(args, store, weighted=True)
-    tasks = [resolve_layers(load(path)) for path in args.meta_task]
+    tasks = [read_manifest(path) for path in args.meta_task]
     validate_v2(manifest, tasks, args.phases, args.rounds, args.meta_cost_repeats)
     if type(args.meta_max_calls) is not int or args.meta_max_calls < 1:
         raise ValueError("--meta-max-calls must be positive")
     memory = None
-    if run_ids := getattr(args, "policy_memory_from", None):
+    if (run_ids := getattr(args, "policy_memory_from", None)) and not tasks:
+        raise ValueError("--policy-memory-from needs --meta-task: without benchmark tasks no policy change is proposed")
+    if run_ids:
         # Checked before a run version is created, so a wrong source neither starts nor supersedes a run.
         memory = await load_policy_memory(store, run_ids, manifest, tasks)
         for latest in store.runs(manifest["project"], 1):
@@ -406,9 +438,9 @@ async def run_two_layer(args, store):
             cfg = legacy
     client = partial(client, v2_planning=True)
     record, model = begin_run(client, args, store, manifest, cfg, tasks)
+    announce(record)
     if record["status"] == "running":
         run_id = record["id"]
-        print(f"run {run_id} · version {record['version']}", file=sys.stderr, flush=True)
         # Each arm gets a fresh budget and the prompt and structure constraints of its own task.
         bench_call = {task["project"]: partial(
             client, max_calls=args.meta_max_calls, prompt_form=task.get("prompt_form", "free"),

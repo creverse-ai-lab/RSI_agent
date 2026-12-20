@@ -3,18 +3,22 @@
 The optimizer repairs one pipeline per run and needs nothing from other runs to do so. With
 `memory: true` a run also reads what earlier runs of the same project tried; `{"scope": "all"}` extends
 that to every project in the database. Each lesson records the kind of problem, the mechanism that was changed and why, what was predicted,
-and what was measured: the local audit and the cross-case comparison. It never stores case inputs,
-outputs or reference answers. A later run reads lessons from other runs as a prior on which mechanism
+and what was measured: the local audit and the cross-case comparison. It stores no case fields, but the roles'
+free text may quote a case: a lesson quoting a held-out value of the reading run is withheld. A later run reads lessons from other runs as a prior on which mechanism
 to try; the current case's own verification still decides what may be edited.
 Opt-in repair reuse also retains structural arguments from eligible deterministic repairs.
 """
+import json
 import re
 
+from .fewshot import held_out
 from .replanning import repair_step_id
 from .pipeline import _expression, step_shape
 
 TEXT_LIMIT = 300
 RECALL_WINDOW = 200
+# A held-out value shorter than this (after folding case and spaces) names no particular case and is not matched.
+MIN_HELD_TEXT = 4
 
 
 def memory_config(manifest):
@@ -224,15 +228,53 @@ def select_lessons(lessons, needs, limit, *, kinds=("item_repair", "redesign", "
     return [lesson for _, lesson in ranked[:limit]]
 
 
-def recall(store, run_id, manifest):
-    """Lessons from other runs, newest first. A store without memory yields none."""
+def _fold(text):
+    return " ".join(text.split()).casefold()
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def held_texts(manifest):
+    """Folded text of every held-out input, reference answer and rejected output of this manifest: a string value
+    itself, a structured value as its JSON text (compact and spaced) and each string inside it."""
+    texts = set()
+    for _, case in held_out(manifest):
+        values = [case["input"], *([case["expected"]] if "expected" in case else []),
+                  *(row["output"] for row in case.get("rejected") or () if isinstance(row, dict) and "output" in row)]
+        for value in values:
+            found = {value} if isinstance(value, str) else {*_strings(value), json.dumps(value, ensure_ascii=False),
+                                                            json.dumps(value, ensure_ascii=False, separators=(",", ":"))}
+            texts.update(text for text in map(_fold, found) if len(text) >= MIN_HELD_TEXT)
+    return texts
+
+
+def recall_checked(store, run_id, manifest):
+    """(lessons from other runs, newest first, number withheld). A store without memory yields none. Lessons are role
+    text about other runs' cases; one that quotes a held-out value of this manifest is withheld whole."""
     config = memory_config(manifest)
     if config is None:
-        return []
+        return [], 0
     project = manifest["project"]
     lessons = store.recall(run_id, RECALL_WINDOW, project=project if config["scope"] == "project" else None)
+    held = held_texts(manifest)
+    kept = [lesson for lesson, folded in ((row, _fold("\n".join(_strings(row)))) for row in lessons)
+            if not any(text in folded for text in held)]
     return [lesson if (config.get("reuse_repairs") and lesson.get("metric") == manifest.get("metric", "semantic"))
-            else {key: value for key, value in lesson.items() if key != "repair_template"} for lesson in lessons]
+            else {key: value for key, value in lesson.items() if key != "repair_template"}
+            for lesson in kept], len(lessons) - len(kept)
+
+
+def recall(store, run_id, manifest):
+    return recall_checked(store, run_id, manifest)[0]
 
 
 def remember(store, run_id, manifest, rd, metric, parent):

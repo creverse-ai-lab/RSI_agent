@@ -203,6 +203,8 @@ def validate_v2(manifest, tasks, phases, rounds, cost_repeats=0, patience=DEFAUL
     manifest, tasks = resolve_layers(manifest), [resolve_layers(task) for task in tasks]
     for data in (manifest, *tasks):
         validate_manifest(data)
+        if data.get("weights") is not None and data.get("metric") == "exact":
+            raise ValueError("weights weigh the semantic scoring sheet; an exact metric grades by the reference output")
         if data.get("weights") is not None and data.get("metric", "semantic") == "semantic":
             if not isinstance(data["weights"], dict):
                 raise ValueError("weights must map scoring sheet IDs to numbers")

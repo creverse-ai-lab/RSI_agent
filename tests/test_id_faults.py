@@ -5,7 +5,8 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from rsi.cases import read_audit, verdict
+from rsi.cases import atomic_claims, operational_prerequisites, read_audit, verdict
+from rsi.judgment import _read_judgment
 from rsi.store import Store
 from rsi.workflow import build_graph
 from .test_workflow import RoleFixture
@@ -151,6 +152,26 @@ class PaddedStatusTest(unittest.IsolatedAsyncioTestCase):
                                               ("R4", r4, "confirm ed", "unknown")):
             row = await verdict(reply, role, {"status": status}, allowed)
             self.assertEqual((row["status"], "incomplete" in row), (stored, status == "confirm ed"))
+
+    async def test_a_padded_status_agrees_with_the_evidence_read_from_the_same_reply(self):
+        async def reply(role, payload):
+            return payload
+        needs = {"subgoal": "read the field", "runtime_fact": "the field is present", "fact_status": " available\n",
+                 "operation": "none", "operation_status": "not_needed "}
+        row = await verdict(reply, "R5", {"status": " possible\n", "reason": "seen", "prerequisites": needs},
+                            {"possible", "impossible", "unknown"}, operational_prerequisites)
+        self.assertEqual((row["status"], "incomplete" in row, row["prerequisites"]["fact_status"]), ("possible", False, "available"))
+        claims = [{"claim": "the date is given", "status": " insufficient ", "output_location": {"path": [], "excerpt": "out"},
+                   "reference_locations": []}]
+        row = await verdict(reply, "R4", {"status": "confirmed ", "reason": "seen", "atomic_claims": claims},
+                            {"confirmed", "rejected", "unknown"}, lambda data: atomic_claims(data, "out", "ref"))
+        self.assertEqual((row["status"], row.get("reason")), ("confirmed", "seen"), row)
+
+    def test_a_padded_diagnostic_judgment_counts_like_a_clean_one(self):
+        reply = {"status": " inconclusive\n", "reason": "the trace does not show it", "citations": [], "request_verification": False}
+        self.assertEqual(_read_judgment(reply, {})[0]["status"], "inconclusive")
+        with self.assertRaisesRegex(ValueError, "Unexpected diagnostic judgment"):
+            _read_judgment({**reply, "status": "in conclusive"}, {})
 
     def test_a_padded_r8_status_counts_like_a_clean_one(self):
         reply = {"items": [{"id": "I1", "status": " reflected\n", "reason": "the output changed as planned"}], "side_effects": []}

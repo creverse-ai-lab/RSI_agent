@@ -45,8 +45,9 @@ async def verdict(call, role, payload, allowed, evidence=None):
         status = required_text(data, "status").strip()
         if status not in allowed:
             raise ValueError(f"Invalid {role} status")
+        # The evidence reader compares this status with what the reply says elsewhere, so it gets the trimmed one.
         return {"status": status, "reason": required_text(data, "reason"),
-                **(evidence(data) if evidence else {})}
+                **(evidence({**data, "status": status}) if evidence else {})}
     except Exception as error:
         return {"status": "unknown", "reason": f"{role} unavailable: {error}", "incomplete": True}
 
@@ -312,7 +313,7 @@ def atomic_claims(data, output, reference):
         raise ValueError("R4 needs at most eight atomic claims for the contested part")
     claims = []
     for row in rows:
-        status = required_text(row, "status")
+        status = required_text(row, "status").strip()
         if status not in {"supported", "contradicted", "insufficient"}:
             raise ValueError("Unknown atomic claim status")
         locations = row.get("reference_locations")
@@ -328,7 +329,7 @@ def atomic_claims(data, output, reference):
 
 def operational_prerequisites(data):
     row = data.get("prerequisites")
-    details = {key: required_text(row, key) for key in
+    details = {key: required_text(row, key).strip() if key.endswith("_status") else required_text(row, key) for key in
                ("subgoal", "runtime_fact", "fact_status", "operation", "operation_status")}
     statuses = {details["fact_status"], details["operation_status"]}
     if not statuses <= {"available", "missing", "unknown", "not_needed"}:

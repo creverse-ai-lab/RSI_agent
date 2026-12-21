@@ -45,6 +45,8 @@ def _citation_span(evidence, citation):
 
 
 def _read_judgment(reply, evidence):
+    if isinstance(reply, dict) and isinstance(reply.get("status"), str):
+        reply = {**reply, "status": reply["status"].strip()}  # surrounding spaces are no different answer
     if not isinstance(reply, dict) or reply.get("status") not in ("supported", "not_supported", "inconclusive"):
         raise ValueError("Unexpected diagnostic judgment")
     reason = reply.get("reason")

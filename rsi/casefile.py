@@ -4,7 +4,10 @@ Columns (first row):  구역 | 사례ID | 입력 | 기대값 | 검수의견 | �
   구역      설계, 개발, 최종 or 설계검증 (design, dev, final, design_validation are accepted too).
             설계검증 rows become `design_validation`, present only when the file has such rows
   사례ID    optional; a blank cell gets "<split>-<n>"
-  입력      required. JSON is recognised ({"text": "..."}, [1, 2], 3, true); anything else is the text as written
+  입력      required. JSON is recognised ({"text": "..."}, [1, 2], 3, true); anything else is the text as written.
+            TRUE and FALSE, as Excel writes boolean cells to CSV, are booleans too; "TRUE" in double quotes is text.
+            An Excel cell formatted as a date or time is read as ISO text (YYYY-MM-DD, HH:MM:SS or both joined by T),
+            not as Excel's serial number
   기대값    optional, same rule as 입력. A blank cell means the case has no expected value
   검수의견  optional reviewer note or failure reason
   반려출력  optional, 설계 and 설계검증 rows only: an output a person rejected for this input, same rule as 입력
@@ -16,10 +19,13 @@ import json
 import math
 import re
 import zipfile
+from datetime import date, datetime, timedelta
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape
 
 SPLITS = ("design", "dev", "final")
+# Excel's built-in number formats that show a date or a time.
+DATE_FORMATS = {*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59)}
 HEADERS = ("구역", "사례ID", "입력", "기대값", "검수의견", "반려출력", "반려사유")
 MAX_ROWS = 2000
 MAX_SHEET_BYTES = 20_000_000
@@ -53,7 +59,8 @@ GUIDE_ROWS = (
     ("반려사유", "반려출력을 반려한 이유. 선택"),
     ("", ""),
     ("주의", "첫 시트의 예시 행은 지우고 쓴다. 같은 입력을 두 구역에 함께 넣을 수 없다. "
-           "숫자나 true처럼 보이는 문자열은 \"123\"처럼 큰따옴표로 감싼다"),
+           "숫자나 true처럼 보이는 문자열은 \"123\"처럼 큰따옴표로 감싼다. TRUE와 FALSE도 참·거짓 값으로 읽으므로 "
+           "글자로 쓰려면 \"TRUE\"처럼 감싼다. 엑셀의 날짜 칸은 일련번호가 아니라 2024-01-31 같은 YYYY-MM-DD 글자로 읽는다"),
 )
 
 
@@ -139,6 +146,48 @@ def _text(node, ns):
                    if not any(t in list(ph.iter()) for ph in node.iter(f"{ns}rPh")))
 
 
+def _date_styles(archive, names):
+    """Indexes of the cell styles whose number format shows a date or time. Unusable styles give none, so the cells
+    read as numbers as they did before styles were read."""
+    if "xl/styles.xml" not in names:
+        return set()
+    try:
+        styles = _xml(archive, "xl/styles.xml")
+        ns = styles.tag[:styles.tag.index("}") + 1] if styles.tag.startswith("{") else ""
+        custom = {}
+        for fmt in styles.iter(f"{ns}numFmt"):
+            # Quoted text, [colour] or [condition] sections, escaped and padding characters show no date part.
+            code = re.sub(r'"[^"]*"|\[[^\]]*\]|\\.|[_*].', "", fmt.get("formatCode") or "")
+            custom[int(fmt.get("numFmtId"))] = code.lower() != "general" and re.search(r"[ymdhs]", code, re.I) is not None
+        xfs = styles.find(f"{ns}cellXfs")
+        return {index for index, xf in enumerate(xfs if xfs is not None else ())
+                if custom.get(int(xf.get("numFmtId") or 0), int(xf.get("numFmtId") or 0) in DATE_FORMATS)}
+    except (CaseFileError, ValueError, TypeError, ElementTree.ParseError):
+        return set()
+
+
+def _excel_date(text, date1904):
+    """ISO text of an Excel date serial: a whole day is a date, a value below 1 a time, anything else both."""
+    try:
+        serial = float(text)
+        if not math.isfinite(serial) or serial < 0:
+            raise ValueError
+        # A time just before midnight stays a time instead of rounding up to the next day.
+        days, seconds = divmod(min(round(serial * 86400), 86399) if serial < 1 else round(serial * 86400), 86400)
+        clock = f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+        if serial < 1:
+            return clock
+        if date1904:
+            day = (date(1904, 1, 1) + timedelta(days=days)).isoformat()
+        else:
+            # Serial 1 is 1900-01-01, and Excel counts a 1900-02-29 that never was as serial 60.
+            day = ("1900-02-29" if days == 60
+                   else (date(1899, 12, 31 if days < 60 else 30) + timedelta(days=days)).isoformat())
+        return day if not seconds else f"{day}T{clock}"
+    except (ValueError, OverflowError):
+        raise CaseFileError(f"날짜 칸의 값 {text!r}는 날짜로 바꿀 수 없습니다. 엑셀에서 날짜를 고치거나 칸 서식을 일반으로 바꾸세요.") from None
+
+
 def read_xlsx(data):
     """Rows of the first sheet as lists of strings."""
     return _sheet_rows(data)[0]
@@ -162,12 +211,16 @@ def _sheet_rows(data):
             sheet = _xml(archive, path)
             strings = ([_text(item, ns) for item in _xml(archive, "xl/sharedStrings.xml")]
                        if "xl/sharedStrings.xml" in names else [])
+            setting = workbook.find(f"{ns}workbookPr")
+            date1904 = setting is not None and setting.get("date1904") in ("1", "true")
         except CaseFileError:
             raise
         except (KeyError, IndexError, StopIteration, ValueError, ElementTree.ParseError):
             raise CaseFileError("엑셀 파일에서 첫 시트를 찾을 수 없습니다.") from None
+        dates = _date_styles(archive, names)
         rows, numbers, number = [], [], 0
         for row in sheet.iter(f"{ns}row"):
+            number = int(row.get("r")) if (row.get("r") or "").isdecimal() else number + 1
             cells = []
             for cell in row.iter(f"{ns}c"):
                 ref = re.match(r"[A-Z]+", cell.get("r") or "")
@@ -188,11 +241,15 @@ def _sheet_rows(data):
                     text = strings[int(value.text)]
                 elif kind == "b":
                     text = "true" if value.text == "1" else "false"
+                elif kind in (None, "n") and (cell.get("s") or "").isdecimal() and int(cell.get("s")) in dates:
+                    try:
+                        text = _excel_date(value.text, date1904)
+                    except CaseFileError as error:
+                        raise CaseFileError(f"{number}행: {error}") from None
                 else:
                     text = value.text
                 cells.extend([""] * (index - len(cells) + 1))
                 cells[index] = text
-            number = int(row.get("r")) if (row.get("r") or "").isdecimal() else number + 1
             if not any(cell.strip() for cell in cells):
                 continue  # a formatted but empty row
             rows.append(cells)
@@ -231,7 +288,10 @@ def _finite(token):
 
 
 def parse_value(text):
-    """JSON when the cell is valid JSON, otherwise the text exactly as written."""
+    """JSON when the cell is valid JSON, otherwise the text exactly as written. TRUE and FALSE are booleans: Excel
+    writes a boolean cell so in CSV, and the same sheet must read alike as .xlsx and as .csv."""
+    if text in ("TRUE", "FALSE"):
+        return text == "TRUE"
     try:
         return json.loads(text, parse_constant=_reject, parse_float=_finite)
     except CaseFileError:

@@ -377,10 +377,12 @@ def begin_run(client, args, store, manifest, cfg, tasks=()):
 
 
 def announce(record):
-    """The run ID on stderr before anything runs. The dashboard reads the first two words of this line."""
-    line = f"run {record['id']} · version {record['version']}"
+    """The run ID on stderr before anything runs: `run <id> · version <n> · status <status>`. The dashboard reads the
+    first two words and the third field; any status but running means an existing run was returned and nothing ran.
+    The explanation for a person follows on its own line, so its wording decides nothing."""
+    line = f"run {record['id']} · version {record['version']} · status {record['status']}"
     if record["status"] != "running":
-        line += f" · {record['status']}: the same manifest and options returned this existing run; nothing was run"
+        line += "\nthe same manifest and options returned this existing run; nothing was run"
     print(line, file=sys.stderr, flush=True)
 
 

@@ -8,5 +8,7 @@ Give every criterion id exactly one weight. Do not add, remove, merge or rename 
 
 Write every free-text value in English, even when the guide or the cases use another language.
 
+If response_format_error is present, an earlier answer to this same request was rejected for the reason in response_format_error. Assign the weights again by the same rules, and return an answer that corrects that reason. List under weights one entry for every id of criteria exactly once, copied character for character, and use no other id. Give each entry a weight that is a number from 0 to 1, and make all weights together sum to exactly 1.
+
 Return only a JSON object.
 {"weights":[{"id":"the criterion id","weight":0.5,"reason":"the statement in the guide or the design cases that supports this weight"}]}

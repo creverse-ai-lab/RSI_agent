@@ -150,11 +150,16 @@ class StoreTimeTest(unittest.TestCase):
 
 
 def fake_command(db, manifest_path, options, env_file):
-    script = "import sys; sys.stderr.write('run abc123 · version 1\\n'); print('{}')"
-    if json.loads(Path(manifest_path).read_text())["project"] == "again":  # rsi.__main__.announce
-        script = ("import sys; sys.stderr.write('run abc123 · version 1 · pending: the same manifest and options returned"
-                  " this existing run; nothing was run\\n'); print('{}')")
-    if json.loads(Path(manifest_path).read_text())["project"] == "fails":
+    script = "import sys; sys.stderr.write('run abc123 · version 1 · status running\\n'); print('{}')"
+    project = json.loads(Path(manifest_path).read_text())["project"]
+    if project in ("again", "reworded"):  # rsi.__main__.announce
+        explanation = ("the same manifest and options returned this existing run; nothing was run" if project == "again"
+                       else "an earlier run had these inputs")
+        script = f"import sys; sys.stderr.write('run abc123 · version 1 · status pending\\n{explanation}\\n'); print('{{}}')"
+    if project == "resumed":
+        script = ("import sys; sys.stderr.write('run abc123 · version 2 · status running\\n"
+                  "returned this existing run\\n'); print('{}')")
+    if project == "fails":
         script = "import sys; sys.stderr.write('ValueError: no credentials\\n'); sys.exit(2)"
     return [sys.executable, "-c", script]
 
@@ -271,12 +276,17 @@ class ServerTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(job["existing"])
         job = self.wait(json.loads(self.call("/api/run", {"manifest": {**trim_manifest(), "project": "again"}}, token=self.token)[1])["job_id"])
         self.assertEqual((job["state"], job["run_id"], job["existing"]), ("done", "abc123", True))
+        # The flag is the status field: a reworded explanation keeps it, and a running run's own text cannot set it.
+        for project, existing in (("reworded", True), ("resumed", False)):
+            job = self.wait(json.loads(self.call("/api/run", {"manifest": {**trim_manifest(), "project": project}},
+                                                 token=self.token)[1])["job_id"])
+            self.assertEqual((job["run_id"], job["existing"]), ("abc123", existing), project)
         failing = {**trim_manifest(), "project": "fails"}
         job = self.wait(json.loads(self.call("/api/run", {"manifest": failing}, token=self.token)[1])["job_id"])
         self.assertEqual((job["state"], job["returncode"]), ("failed", 2))
         self.assertIn("no credentials", job["error"])
         saved = list(Path(self.directory.name, "dashboard-jobs").glob("*/manifest.json"))
-        self.assertEqual(len(saved), 3)
+        self.assertEqual(len(saved), 5)
 
     def wait(self, job_id):
         for _ in range(100):

@@ -41,9 +41,11 @@ def required_text(data, key):
 async def verdict(call, role, payload, allowed, evidence=None):
     try:
         data = await call(role, payload)
-        if required_text(data, "status") not in allowed:
+        # Surrounding spaces are no different answer, as with the IDs of other roles.
+        status = required_text(data, "status").strip()
+        if status not in allowed:
             raise ValueError(f"Invalid {role} status")
-        return {"status": data["status"], "reason": required_text(data, "reason"),
+        return {"status": status, "reason": required_text(data, "reason"),
                 **(evidence(data) if evidence else {})}
     except Exception as error:
         return {"status": "unknown", "reason": f"{role} unavailable: {error}", "incomplete": True}
@@ -529,10 +531,10 @@ def read_audit(response, items):
         raise ValueError("R8 did not return one disposition for each checklist item")
     keyed = {}
     for row in rows:
-        key = required_text(row, "id").strip()
-        if key in keyed or required_text(row, "status") not in {"reflected", "deferred", "regressed"}:
+        key, status = required_text(row, "id").strip(), required_text(row, "status").strip()
+        if key in keyed or status not in {"reflected", "deferred", "regressed"}:
             raise ValueError("Invalid R8 item ID or status")
-        keyed[key] = {"status": row["status"], "reason": required_text(row, "reason")}
+        keyed[key] = {"status": status, "reason": required_text(row, "reason")}
     if set(keyed) != {item["id"] for item in items}:
         raise ValueError("R8 checklist IDs do not match")
     return keyed, strings(response.get("side_effects"), "side_effects")
@@ -1199,7 +1201,7 @@ async def plan_confirmed_items(call, spec, case, base, run, items):
         if len(rows) != len(reviewed) or set(reviewed) != {p["id"] for p in proposals}:
             raise ValueError("Scope review IDs do not match the proposed plans")
         for key, row in reviewed.items():
-            status = row.get("status")
+            status = row["status"].strip() if isinstance(row.get("status"), str) else None
             if status in ("aligned", "out_of_scope", "unclear") and isinstance(row.get("reason"), str) and row["reason"].strip():
                 confirmed[key]["plan_review"] = {"status": status, "reason": row["reason"]}
     except (ValueError, TypeError, KeyError, RuntimeError, OSError) as error:

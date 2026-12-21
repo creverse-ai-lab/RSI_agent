@@ -15,19 +15,22 @@ from rsi.workflow import validate_manifest
 VALIDATED = json.loads((Path(__file__).resolve().parents[1] / "examples/contrast-validation.json").read_text())
 
 
-def workbook(sheet, shared=None):
-    """An .xlsx as another program would write it: shared strings, typed cells, a phonetic run."""
+def workbook(sheet, shared=None, styles=None, settings=""):
+    """An .xlsx as another program would write it: shared strings, typed cells, a phonetic run, optional cell styles
+    and workbook settings."""
     main = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as archive:
-        archive.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}"><sheets>'
+        archive.writestr("xl/workbook.xml", f'<workbook xmlns="{main}" xmlns:r="{rel}">{settings}<sheets>'
                          '<sheet name="x" sheetId="7" r:id="rId9"/></sheets></workbook>')
         archive.writestr("xl/_rels/workbook.xml.rels", '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                          '<Relationship Id="rId9" Target="worksheets/data.xml"/></Relationships>')
         archive.writestr("xl/worksheets/data.xml", f'<worksheet xmlns="{main}"><sheetData>{sheet}</sheetData></worksheet>')
         if shared is not None:
             archive.writestr("xl/sharedStrings.xml", f'<sst xmlns="{main}">{shared}</sst>')
+        if styles is not None:
+            archive.writestr("xl/styles.xml", styles if styles.startswith("<?") else f'<styleSheet xmlns="{main}">{styles}</styleSheet>')
     return data.getvalue()
 
 
@@ -51,6 +54,15 @@ class TemplateTest(unittest.TestCase):
     def test_cells_follow_the_same_value_rule_as_the_form(self):
         self.assertEqual([parse_value(text) for text in ('{"a": 1}', "[1, 2]", "12", "true", "null", '"12"', "hello", " x ", "NaN")],
                          [{"a": 1}, [1, 2], 12, True, None, "12", "hello", " x ", "NaN"])
+
+    def test_csv_booleans_read_like_excel_boolean_cells(self):
+        # Excel saves a boolean cell to CSV as TRUE or FALSE; only those exact words are booleans.
+        text = '구역,입력,기대값\r\n개발,TRUE,FALSE\r\n개발,"""TRUE""",true\r\n개발,True,FALSE \r\n'
+        self.assertEqual([(case["input"], case["expected"]) for case in parse_case_file("b.csv", text.encode())["dev"]],
+                         [(True, False), ("TRUE", True), ("True", "FALSE ")])
+        sheet = ('<row r="1"><c r="A1" t="inlineStr"><is><t>구역</t></is></c><c r="B1" t="inlineStr"><is><t>입력</t></is></c></row>'
+                 '<row r="2"><c r="A2" t="inlineStr"><is><t>개발</t></is></c><c r="B2" t="b"><v>1</v></c></row>')
+        self.assertEqual(parse_case_file("b.xlsx", workbook(sheet))["dev"][0]["input"], True)
 
 
 class ParseTest(unittest.TestCase):
@@ -170,6 +182,37 @@ class ParseTest(unittest.TestCase):
         for index in ("99", "x", "-1"):
             with self.subTest(index=index), self.assertRaisesRegex(CaseFileError, "엑셀"):
                 parse_case_file("x.xlsx", workbook(head + f'<row r="2"><c r="A2" t="s"><v>{index}</v></c></row>', shared))
+
+    def test_date_cells_read_as_iso_text_and_numbers_stay_numbers(self):
+        styles = ('<numFmts count="4"><numFmt numFmtId="164" formatCode="yyyy\\-mm\\-dd"/>'
+                  '<numFmt numFmtId="165" formatCode="0.0&quot; d&quot;"/><numFmt numFmtId="166" formatCode="[Red]0.00;[Blue]-0.00"/>'
+                  '<numFmt numFmtId="167" formatCode="General"/></numFmts>'
+                  '<cellXfs count="8"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="22"/>'
+                  '<xf numFmtId="21"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="167"/></cellXfs>')
+        head = '<row r="1"><c r="A1" t="inlineStr"><is><t>구역</t></is></c><c r="B1" t="inlineStr"><is><t>입력</t></is></c></row>'
+
+        def cells(*values):
+            return head + "".join(f'<row r="{n}"><c r="A{n}" t="inlineStr"><is><t>개발</t></is></c><c r="B{n}"{attrs}><v>{v}</v></c></row>'
+                                  for n, (attrs, v) in enumerate(values, 2))
+        rows = cells(('', 45292), (' s="1"', 45292), (' s="2" t="n"', 45322), (' s="3"', 45292.75), (' s="4"', 0.5),
+                     (' s="5"', 3), (' s="6"', 2.5), (' s="7"', 7), (' s="1"', 1), (' s="1"', 61), (' s="4"', 0.99999999))
+        inputs = [case["input"] for case in parse_case_file("d.xlsx", workbook(rows, styles=styles))["dev"]]
+        # A plain number, a quoted "d" and a [Red] section stay numbers; built-in and custom date formats become text.
+        self.assertEqual(inputs, [45292, "2024-01-01", "2024-01-31", "2024-01-01T18:00:00", "12:00:00", 3, 2.5, 7,
+                                  "1900-01-01", "1900-03-01", "23:59:59"])
+        for setting in ('<workbookPr date1904="1"/>', '<workbookPr date1904="true"/>'):
+            with self.subTest(setting=setting):
+                cases = parse_case_file("d.xlsx", workbook(cells((' s="1"', 1), (' s="1"', 43830)), styles=styles,
+                                                           settings=setting))
+                self.assertEqual([case["input"] for case in cases["dev"]], ["1904-01-02", "2024-01-01"])
+        # Without usable styles the cells read as numbers, as they did before.
+        for broken in (None, "<styleSheet", '<?xml version="1.0"?><!DOCTYPE a><a/>', "<cellXfs><xf numFmtId=\"x\"/></cellXfs>"):
+            with self.subTest(styles=broken):
+                cases = parse_case_file("d.xlsx", workbook(cells((' s="1"', 45292)), styles=broken))
+                self.assertEqual(cases["dev"][0]["input"], 45292)
+        for bad in ("-1", "1e300", "x"):
+            with self.subTest(serial=bad), self.assertRaisesRegex(CaseFileError, "^3행: 날짜 칸의 값"):
+                parse_case_file("d.xlsx", workbook(cells(('', 1), (' s="1"', bad)), styles=styles))
 
     @staticmethod
     def empty_zip():

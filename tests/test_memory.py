@@ -6,8 +6,8 @@ from copy import deepcopy
 from pathlib import Path
 
 from rsi.__main__ import review
-from rsi.memory import (_clip, _fold, _strings, held_texts, lessons_from_round, mechanism, memory_config, recall_checked,
-                        repair_template, reused_proposal, select_lessons)
+from rsi.memory import (_clip, _fold, _strings, case_key, held_texts, lessons_from_round, mechanism, memory_config,
+                        recall_checked, remember, repair_template, reused_proposal, select_lessons)
 from rsi.store import Store
 from rsi.workflow import build_graph, validate_manifest
 from .test_redesign import DRAFT, Redesigner, code_step, proposal
@@ -279,6 +279,60 @@ class MemoryGraphTest(unittest.IsolatedAsyncioTestCase):
                 kept, withheld = recall_checked(Lessons(rows), "r", data)
                 self.assertEqual(withheld, matched_whole)
                 self.assertLess(withheld, len(rows))
+
+    def test_a_lesson_from_a_run_that_saw_a_case_held_out_here_is_withheld_however_worded(self):
+        class Lessons:
+            def __init__(self):
+                self.rows = []
+
+            def remember(self, run_id, round_number, project, lessons):
+                self.rows.extend(deepcopy(lessons))
+
+            def recall(self, run_id, limit, project=None):
+                return deepcopy(self.rows)
+        trial = {"outcome": "eliminated_on_unsolved_cases", "pipeline": {"steps": [DRAFT]}, "changes": ["split the step"],
+                 "reason": "the second mark of a doubled pair survived", "check": "one mark remains", "pipeline_id": "p"}
+        rd = {"round": 1, "cases": [], "candidates": {}, "redesign": {"trigger": "no_repair", "trials": [trial]}}
+        writer = {"project": "p", "memory": True, "design": [{"id": "e", "input": "shown example", "expected": "x"}],
+                  "dev": [{"id": "d", "input": {"text": "Order  G-7 arrived late"}, "expected": "y"}],
+                  "final": [{"id": "f", "input": "writer final", "expected": "z"}]}
+        store = Lessons()
+        remember(store, "w", writer, rd, "exact", {"steps": [DRAFT]})
+        lesson, = store.rows
+        seen = ("shown example", {"text": "Order  G-7 arrived late"})
+        self.assertEqual(lesson["sources"], sorted(case_key(value, exact=exact) for value in seen for exact in (True, False)))
+        self.assertEqual(case_key(seen[1]), case_key({"text": "order g-7 ARRIVED late"}))
+        self.assertFalse({case_key("writer final"), case_key("writer final", exact=True)} & set(lesson["sources"]))
+        # The same manifest read again withholds nothing, and no returned lesson carries its sources.
+        kept, withheld = recall_checked(store, "r", writer)
+        self.assertEqual((len(kept), withheld), (1, 0))
+        self.assertNotIn("sources", kept[0])
+        for held in ({"text": "Order  G-7 arrived late"}, {"text": "order g-7\tARRIVED late "}):
+            with self.subTest(held=held):
+                # The lesson paraphrases the case; its text quotes nothing, yet the writing run saw that input.
+                reader = {"project": "p", "memory": True, "dev": [{"id": "n", "input": "new dev"}],
+                          "final": [{"id": "f", "input": held, "expected": "y"}]}
+                self.assertEqual(recall_checked(store, "r", reader), ([], 1))
+        # A manifest whose own cases differ by spacing or letter case only (a trimming task) keeps its own lessons, and
+        # still loses those of a run that saw its held-out input as written.
+        trim = {"project": "p", "memory": True, "dev": [{"id": "d", "input": "Hello"}],
+                "final": [{"id": "f", "input": " hello", "expected": "hello"}]}
+        mine, theirs = Lessons(), Lessons()
+        remember(mine, "w", trim, rd, "exact", {"steps": [DRAFT]})
+        remember(theirs, "w", {**trim, "dev": [{"id": "d", "input": " hello"}], "final": []}, rd, "exact", {"steps": [DRAFT]})
+        self.assertEqual([recall_checked(rows, "r", trim)[1] for rows in (mine, theirs)], [0, 1])
+        # A lesson written before sources were kept is judged by its text alone, as before.
+        old = {key: value for key, value in lesson.items() if key != "sources"}
+        store.rows = [old, {**old, "rationale": "saw order g-7 arrived late"}]
+        reader = {"project": "p", "memory": True, "dev": [{"id": "n", "input": "new dev"}],
+                  "final": [{"id": "f", "input": {"text": "Order G-7 arrived late"}, "expected": "y"}]}
+        self.assertEqual(recall_checked(store, "r", reader), ([old], 1))
+        # A held-out value that happens to occur in a hex key is not a quotation.
+        piece = lesson["sources"][0][:4]
+        reader["final"] = [{"id": "f", "input": piece, "expected": "y"}]
+        store.rows = [lesson]
+        kept, withheld = recall_checked(store, "r", reader)
+        self.assertEqual((kept, withheld), ([old], 0))
 
 
 class LessonTest(unittest.TestCase):

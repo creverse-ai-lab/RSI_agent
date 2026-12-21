@@ -112,9 +112,12 @@ class Jobs:
         log = (job["folder"] / "err.log").read_text(errors="replace")
         line = next((line for line in log.splitlines() if line.startswith("run ") and "version" in line), None)
         run_id = line.split()[1] if line else None
+        fields = line.split(" · ") if line else []
+        status = fields[2].removeprefix("status ") if len(fields) > 2 and fields[2].startswith("status ") else None
         state = {"id": job_id, "project": job["project"], "options": job["options"], "run_id": run_id,
-                 # The CLI returned a finished run with the same manifest and options instead of running.
-                 "existing": bool(line and "returned this existing run" in line),
+                 # rsi.__main__.announce: any status but running means the CLI returned the existing run with the same
+                 # manifest and options instead of running.
+                 "existing": status is not None and status != "running",
                  "state": "running" if code is None else "done" if code == 0 else "failed", "returncode": code,
                  "elapsed_seconds": round((job["finished"] or time.time()) - job["started"], 1),
                  "error": log.strip().splitlines()[-1][:600] if code not in (None, 0) and log.strip() else None}

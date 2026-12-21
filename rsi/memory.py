@@ -3,11 +3,16 @@
 The optimizer repairs one pipeline per run and needs nothing from other runs to do so. With
 `memory: true` a run also reads what earlier runs of the same project tried; `{"scope": "all"}` extends
 that to every project in the database. Each lesson records the kind of problem, the mechanism that was changed and why, what was predicted,
-and what was measured: the local audit and the cross-case comparison. It stores no case fields, but the roles'
-free text may quote a case: a lesson quoting a held-out value of the reading run, whole or in part, is withheld. A later run reads lessons from other runs as a prior on which mechanism
-to try; the current case's own verification still decides what may be edited.
+and what was measured: the local audit and the cross-case comparison. It stores no case fields, only `sources`:
+short keys of every design and development input the writing run saw, as written and with spacing and letter case
+folded. A run withholds a lesson whose sources include one of its own held-out inputs, so a lesson from a run that saw
+a case held out here never reaches it, paraphrased or not. The roles' free text may also quote a case: a lesson quoting a held-out
+value of the reading run, whole or in part, is withheld. A paraphrase of a held-out case whose input differs from every
+case the writing run saw by more than spacing and letter case is not caught. A later run reads lessons from other runs
+as a prior on which mechanism to try; the current case's own verification still decides what may be edited.
 Opt-in repair reuse also retains structural arguments from eligible deterministic repairs.
 """
+import hashlib
 import json
 import re
 
@@ -246,6 +251,29 @@ def _strings(value):
             yield from _strings(item)
 
 
+def case_key(value, *, exact=False):
+    """A short stable key of a case input: `=` and the input as written, or `~` and the input with its string values
+    folded, which an edit of spacing or letter case keeps."""
+    def folded(item):
+        if isinstance(item, str):
+            return _fold(item)
+        if isinstance(item, dict):
+            return {key: folded(child) for key, child in item.items()}
+        return [folded(child) for child in item] if isinstance(item, list) else item
+    text = json.dumps(value if exact else folded(value), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return ("=" if exact else "~") + hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def _keys(cases, *, exact):
+    return {case_key(case["input"], exact=exact) for case in cases if isinstance(case, dict) and "input" in case}
+
+
+def _seen(manifest):
+    """The cases a run of this manifest could see. One manifest never shares an input between splits, so read again it
+    keeps its own lessons."""
+    return [case for split in ("design", "dev") for case in manifest.get(split) or []]
+
+
 def held_texts(manifest):
     """(whole, pieces) of every held-out input, reference answer and rejected output of this manifest, folded. `whole`
     holds a string value itself, a structured value as its JSON text (compact and spaced) and each string inside it;
@@ -272,16 +300,25 @@ def quotes(folded, held):
 
 
 def recall_checked(store, run_id, manifest):
-    """(lessons from other runs, newest first, number withheld). A store without memory yields none. Lessons are role
-    text about other runs' cases; one that quotes a held-out value of this manifest, whole or a MIN_SHARED_TEXT-character
-    piece of it, is withheld whole. A paraphrase is not detected."""
+    """(lessons from other runs, newest first, number withheld). A store without memory yields none. A lesson whose
+    `sources` include the key of a held-out input of this manifest came from a run that saw that case and is withheld,
+    paraphrased or not. Lessons are also role text about other runs' cases; one that quotes a held-out value of this
+    manifest, whole or a MIN_SHARED_TEXT-character piece of it, is withheld whole. A lesson written before sources were
+    kept is judged by its text alone. Not caught: a paraphrase of a held-out case whose input differs from every case
+    the writing run saw by more than spacing and letter case. No returned lesson carries its sources."""
     config = memory_config(manifest)
     if config is None:
         return [], 0
     project = manifest["project"]
     lessons = store.recall(run_id, RECALL_WINDOW, project=project if config["scope"] == "project" else None)
-    held = held_texts(manifest)
-    kept = [row for row in lessons if not quotes(_fold("\n".join(_strings(row))), held)]
+    held, hidden = held_texts(manifest), [case for _, case in held_out(manifest)]
+    # A folded key that this manifest also shows in design or dev separates two of its own cases by spacing or letter
+    # case only, as in a trimming task: there only the input as written names the held-out case.
+    held_keys = _keys(hidden, exact=True) | _keys(hidden, exact=False) - _keys(_seen(manifest), exact=False)
+    # The keys are hex text, which could contain a short held-out value; the quote filter reads only the role text.
+    kept = [{key: value for key, value in row.items() if key != "sources"} for row in lessons
+            if not held_keys & set(row.get("sources") or ())]
+    kept = [row for row in kept if not quotes(_fold("\n".join(_strings(row))), held)]
     return [lesson if (config.get("reuse_repairs") and lesson.get("metric") == manifest.get("metric", "semantic"))
             else {key: value for key, value in lesson.items() if key != "repair_template"}
             for lesson in kept], len(lessons) - len(kept)
@@ -292,5 +329,7 @@ def remember(store, run_id, manifest, rd, metric, parent):
     if config is None:
         return
     scopes = {case["id"]: case.get("scope") for case in manifest["dev"]} if config.get("reuse_repairs") else None
+    sources = sorted(_keys(_seen(manifest), exact=True) | _keys(_seen(manifest), exact=False))
     store.remember(run_id, rd["round"], manifest["project"],
-                   lessons_from_round(rd, manifest["project"], metric, parent, repair_scopes=scopes))
+                   [{**lesson, "sources": sources}
+                    for lesson in lessons_from_round(rd, manifest["project"], metric, parent, repair_scopes=scopes)])

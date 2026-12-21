@@ -5,6 +5,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
+from rsi.cases import read_audit, verdict
 from rsi.store import Store
 from rsi.workflow import build_graph
 from .test_workflow import RoleFixture
@@ -115,7 +116,7 @@ class IdFaultTest(unittest.IsolatedAsyncioTestCase):
 def padded_case_ids(role, payload, reply):
     if role in ("PLAN_REVIEW", "R8"):
         for row in reply["items"]:
-            row["id"] = f" {row['id']} "
+            row["id"], row["status"] = f" {row['id']} ", f" {row['status']}\n"
     if role == "R6" and "mode" not in payload and reply.get("ids"):
         reply["ids"] = [f" {key} " for key in reply["ids"]]
 
@@ -139,6 +140,24 @@ class PaddedCaseIdTest(unittest.IsolatedAsyncioTestCase):
         for role in ("PLAN_REVIEW", "R6", "R8"):
             _, cp, error = await run(ids_repeated_after_trimming(role), 99)
             self.assertEqual((error, cp["pipeline"]), (None, cp["initial"]), role)
+
+
+class PaddedStatusTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_padded_r4_or_r5_status_counts_like_a_clean_one(self):
+        async def reply(role, payload):
+            return {"status": payload["status"], "reason": "observed in the trace", "prerequisites": []}
+        r4, r5 = {"confirmed", "rejected", "unknown"}, {"possible", "impossible", "unknown"}
+        for role, allowed, status, stored in (("R4", r4, " confirmed ", "confirmed"), ("R5", r5, "possible\n", "possible"),
+                                              ("R4", r4, "confirm ed", "unknown")):
+            row = await verdict(reply, role, {"status": status}, allowed)
+            self.assertEqual((row["status"], "incomplete" in row), (stored, status == "confirm ed"))
+
+    def test_a_padded_r8_status_counts_like_a_clean_one(self):
+        reply = {"items": [{"id": "I1", "status": " reflected\n", "reason": "the output changed as planned"}], "side_effects": []}
+        self.assertEqual(read_audit(reply, [{"id": "I1"}])[0]["I1"]["status"], "reflected")
+        reply["items"][0]["status"] = "re flected"
+        with self.assertRaisesRegex(ValueError, "Invalid R8 item ID or status"):
+            read_audit(reply, [{"id": "I1"}])
 
 
 def padded_assessment_fields(role, payload, reply):

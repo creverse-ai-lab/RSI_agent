@@ -196,12 +196,12 @@ class CommandTest(unittest.TestCase):
             with self.subTest(command):
                 flags = [command, self.file({**USER, "project": command}), "--rounds", 1, "--model", "stub"]
                 done = self.command(*flags)
-                self.assertEqual(self.stderr.splitlines()[0], f"run {done['id']} · version 1")
+                self.assertEqual(self.stderr.splitlines()[0], f"run {done['id']} · version 1 · status running")
                 count = len(self.sent)
                 self.assertEqual(self.command(*flags)["id"], done["id"])
                 self.assertEqual(self.stderr.splitlines(), [
-                    f"run {done['id']} · version 1 · pending: the same manifest and options returned this existing run;"
-                    " nothing was run"])
+                    f"run {done['id']} · version 1 · status pending",
+                    "the same manifest and options returned this existing run; nothing was run"])
                 self.assertEqual(len(self.sent), count)
 
     def test_the_dashboard_report_holds_every_phase_and_every_request(self):
